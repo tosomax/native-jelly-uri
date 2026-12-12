@@ -25,7 +25,31 @@
 //! sequence of calls with no locking behind it) — and that surface is not this module's.
 
 use super::engine::Engine;
+use super::uri_route::{UriGlue, UriPlayback, Which};
 use nj_base::task::MainThread;
+
+/// The one live native session, as a sum type (plan v5 D1): the type IS the state, so
+/// no `kind` flag can disagree with what is actually in the slot. The `Uri` arm carries
+/// the route attempt beside the session because the foreground/double-start guards
+/// compare attempt identity, not engine type — an `Engine`-only guard reading a Uri
+/// slot as "nothing live" would happily start a second load over a live URI play.
+pub(crate) enum Session {
+    Feed(Engine),
+    Uri {
+        attempt: crate::route::RouteStartAttempt,
+        session: UriPlayback,
+        glue: UriGlue,
+    },
+}
+
+/// The pump's one borrow of the slot: session and seam token from disjoint fields, so
+/// the match in `pump` is exhaustive and no feed-only arm is reachable from a Uri play
+/// (and vice versa). The Uri arm carries the glue state the pump's URI driver owns.
+pub(crate) enum PumpArm<'a> {
+    Feed(&'a mut Engine, &'a MainThread),
+    Uri(&'a mut UriPlayback, &'a mut UriGlue, &'a MainThread),
+    None,
+}
 
 /// The `ENGINE` slot and its confinement, as one owned value (`App.adapters.player`).
 pub(crate) struct PlayerAdapter {
@@ -33,7 +57,7 @@ pub(crate) struct PlayerAdapter {
     /// is what makes `&mut PlayerAdapter` mean "the main thread, exclusively".
     mt: MainThread,
     /// The live native session, or `None` between playbacks.
-    engine: Option<Engine>,
+    session: Option<Session>,
     repair: Option<(u64, std::sync::mpsc::Receiver<Result<(), nj_platform::tv::sandbox::Failure>>)>,
     /// A timed-out native `Load` whose media thread had not returned when its Engine was torn
     /// down. Owned here, not by a static, for the same reason the Engine is: releasing it calls
@@ -60,7 +84,7 @@ impl PlayerAdapter {
     pub(crate) fn new(mt: MainThread) -> Self {
         Self {
             mt,
-            engine: None,
+            session: None,
             repair: None,
             abandoned_load: None,
             pending_release: std::cell::RefCell::new(None),
@@ -168,31 +192,112 @@ impl PlayerAdapter {
         changed
     }
 
-    /// The live session, borrowed mutably.
+    /// The live FEED session, borrowed mutably — `None` on the Uri arm, which is the
+    /// right answer for every feed-only guard (they no-op: there is no Engine to
+    /// release, suspend or follow). Signature deliberately unchanged from the
+    /// pre-sum-type slot so the ~20 feed call sites compile untouched.
     #[inline]
     pub(crate) fn engine(&mut self) -> Option<&mut Engine> {
-        self.engine.as_mut()
+        match self.session.as_mut() {
+            Some(Session::Feed(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The live URI (TV-player) session, borrowed mutably.
+    #[inline]
+    pub(crate) fn uri(&mut self) -> Option<&mut UriPlayback> {
+        match self.session.as_mut() {
+            Some(Session::Uri { session, .. }) => Some(session),
+            _ => None,
+        }
+    }
+
+    /// Is the live session a URI play?
+    #[inline]
+    pub(crate) fn is_uri(&self) -> bool {
+        matches!(self.session, Some(Session::Uri { .. }))
+    }
+
+    /// The live session's route attempt, either arm — the identity the
+    /// double-start/foreground guards compare (see [`Session`]).
+    #[inline]
+    pub(crate) fn live_attempt(&self) -> Option<crate::route::RouteStartAttempt> {
+        match self.session.as_ref() {
+            Some(Session::Feed(e)) => Some(e.route_start),
+            Some(Session::Uri { attempt, .. }) => Some(*attempt),
+            None => None,
+        }
+    }
+
+    /// Which backend is live — a pure projection of the sum type for the HUD badge,
+    /// never a stored flag that could drift from it.
+    #[inline]
+    pub(crate) fn which(&self) -> Option<Which> {
+        match self.session {
+            Some(Session::Feed(_)) => Some(Which::Feed),
+            Some(Session::Uri { .. }) => Some(Which::Uri),
+            None => None,
+        }
+    }
+
+    /// The whole slot, borrowed mutably (teardown's exhaustive match).
+    #[inline]
+    pub(crate) fn session_mut(&mut self) -> Option<&mut Session> {
+        self.session.as_mut()
     }
 
     /// Is a session live? Distinct from [`engine`](Self::engine) because it answers without taking
     /// the exclusive borrow — `start_bufferfeed`'s double-start guard only needs to ask.
+    /// Both arms count: a live URI session is a live session for every guard.
     #[inline]
     pub(crate) fn is_live(&self) -> bool {
-        self.engine.is_some()
+        self.session.is_some()
     }
 
-    /// Install the freshly-built session. Overwriting a live slot would DROP an Engine whose
+    /// Install the freshly-built FEED session. Overwriting a live slot would DROP an Engine whose
     /// workers hold raw pointers into the boxes it owns; `start_bufferfeed` guards on
     /// [`is_live`](Self::is_live) first.
     #[inline]
     pub(crate) fn install(&mut self, e: Engine) {
-        self.engine = Some(e);
+        self.session = Some(Session::Feed(e));
     }
 
-    /// Take the session out of the slot; the caller then joins its workers and drops it.
+    /// Install a freshly-built session of either arm (the URI start).
+    #[inline]
+    pub(crate) fn install_session(&mut self, s: Session) {
+        debug_assert!(self.session.is_none(), "installing over a live session");
+        self.session = Some(s);
+    }
+
+    /// Take the FEED session out of the slot; the caller then joins its workers and drops
+    /// it. On the Uri arm this is `None` and leaves the slot intact — teardown takes the
+    /// whole slot ([`take_session`](Self::take_session)) to match exhaustively.
     #[inline]
     pub(crate) fn take(&mut self) -> Option<Engine> {
-        self.engine.take()
+        if !matches!(self.session, Some(Session::Feed(_))) {
+            return None;
+        }
+        match self.session.take() {
+            Some(Session::Feed(e)) => Some(e),
+            _ => unreachable!("arm just matched"),
+        }
+    }
+
+    /// Take whichever session is live out of the slot.
+    #[inline]
+    pub(crate) fn take_session(&mut self) -> Option<Session> {
+        self.session.take()
+    }
+
+    /// The pump's one borrow: live session and seam token split from disjoint fields.
+    #[inline]
+    pub(crate) fn pump_arm(&mut self) -> PumpArm<'_> {
+        match self.session.as_mut() {
+            Some(Session::Feed(e)) => PumpArm::Feed(e, &self.mt),
+            Some(Session::Uri { session, glue, .. }) => PumpArm::Uri(session, glue, &self.mt),
+            None => PumpArm::None,
+        }
     }
 
     /// Park a still-in-flight Load for a later main-thread release. At most one can exist: the
@@ -237,7 +342,11 @@ impl PlayerAdapter {
     /// which was a COMMENT for as long as the slot handed out `&'static mut`.
     #[inline]
     pub(crate) fn split(&mut self) -> (Option<&mut Engine>, &MainThread) {
-        (self.engine.as_mut(), &self.mt)
+        let eng = match self.session.as_mut() {
+            Some(Session::Feed(e)) => Some(e),
+            _ => None,
+        };
+        (eng, &self.mt)
     }
 }
 

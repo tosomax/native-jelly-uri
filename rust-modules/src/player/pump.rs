@@ -83,7 +83,7 @@ fn native_load_gate_ready(epoch: u32) -> bool {
 /// Publish the one value the HUD renders from. Pure derivation off signals the workers already
 /// maintain — no new cross-thread plumbing, and it runs on every path out of `pump` (including
 /// the early returns) so the state can never go stale behind a spinner that never resolves.
-fn set_state(s: super::shared::PlaybackState) {
+pub(crate) fn set_state(s: super::shared::PlaybackState) {
     SHARED.pb_state.store(s as u8, Relaxed);
 }
 
@@ -1005,13 +1005,31 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // that replaces the session (`reload_*`) takes `pa` back, which the borrow checker only allows
     // where neither half is read afterwards — the "`eng` dangles after it, return immediately"
     // rule this function used to state in three comments and enforce by hand.
-    let (eng, mut mt) = pa.split();
-    let mut eng = match eng {
-        Some(e) => e,
-        None => {
+    //
+    // The sum type decides the frame: a URI play goes to its own driver whole (no
+    // feed-only arm below — silent-route, DV landing, stall and seek watchdogs,
+    // claim holds — is reachable from it), and a handoff it produces is run here,
+    // after the borrows end and the adapter is this function's again.
+    if pa.is_uri() {
+        let outcome = {
+            let (u, glue, mt) = match pa.pump_arm() {
+                super::adapter::PumpArm::Uri(u, glue, mt) => (u, glue, mt),
+                _ => unreachable!("is_uri just matched"),
+            };
+            super::uri_route::uri_pump(ps, u, glue, mt, super::uri_route::uri_now_ms())
+        };
+        if let super::uri_route::UriPumpOutcome::HandedOff { position_ms, reason } = outcome {
+            super::uri_route::run_handoff(ps, pa, position_ms, reason);
+        }
+        return;
+    }
+    let (mut eng, mut mt): (&mut Engine, &MainThread) = match pa.pump_arm() {
+        super::adapter::PumpArm::Feed(e, m) => (e, m),
+        super::adapter::PumpArm::None => {
             set_state(PlaybackState::Idle);
             return;
         }
+        super::adapter::PumpArm::Uri(..) => unreachable!("the Uri arm returned above"),
     };
     // Republish the Engine-confined values the diagnostics read-out needs, BEFORE the early
     // returns below. Placed here, immediately after the borrow, for two reasons: it is the one

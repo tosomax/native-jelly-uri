@@ -1450,7 +1450,10 @@ pub(crate) fn start_bufferfeed_tracked(ps: &mut crate::route::PlaybackSession, p
     if pa.engine().is_none() {
         super::set_native_seek_refused(false);
     }
-    if let Some(existing) = pa.engine().map(|engine| engine.route_start) {
+    // Either arm's attempt answers the live-start guards (plan v5 D1): a live URI
+    // session must read as "this Load is already running", never as an empty slot
+    // inviting a second load over it.
+    if let Some(existing) = pa.live_attempt() {
         match crate::route::classify_live_engine_start(existing) {
             crate::route::LiveEngineStartRelation::CurrentAttempt => {
                 // The exact Load is already in flight. Return its identity so foreground can
@@ -1676,6 +1679,14 @@ fn start_bufferfeed_inner(
         return Err(crate::route::RouteStartResult::StartFailed);
     }
     let stream = sample.is_none();
+    // THE backend choice (docs/uri-engine-plan.md): every load enters through here —
+    // fresh play, reload, transcode restart, foreground restore — so the choice is
+    // made once per play, never per seek. Only a streamed (URL) play can be offered
+    // to the TV's pipeline; a local sample always feeds. The route transaction is
+    // already prepared above, which is what the URI arm claims.
+    if stream && matches!(super::uri_route::choose_backend(ps), super::uri_route::BackendChoice::Uri) {
+        return super::uri_route::start_uri_inner(ps, pa, route_start);
+    }
     // For a streamed direct-play/transcode, pick the Load codecs from the item: video H264 vs
     // H265 (native HEVC direct-play), audio AC3/EAC3/AAC/DTS. (The local sample paths keep their
     // fixed payloads.)
@@ -2268,6 +2279,15 @@ pub(super) static RELOAD_AT_LOG: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::
 pub(crate) fn reload_at(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, target_ns: i64) -> ReloadOutcome {
     #[cfg(test)]
     RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(target_ns);
+    // In URI there is no reload_at (plan v2 §1): a seek is `UriSession::seek` under
+    // the same session, and a fresh Load would be a second URI play. The one caller
+    // allowed past this guard is the handoff, which empties the slot first
+    // (`uri_route::run_handoff` suspends, then reloads) — by the time it gets here
+    // the slot is empty and this refuses nothing.
+    if pa.is_uri() {
+        log("reload_at: refused on a TV-player (URI) session — a URI seek is not a reload");
+        return ReloadOutcome::StartFailed;
+    }
     if crate::route::url(ps).is_empty() {
         log("reload_at: no url (ignored)");
         settle_missing_route_start();
@@ -2291,6 +2311,19 @@ pub(crate) fn reload_at(ps: &mut crate::route::PlaybackSession, pa: &mut super::
 /// decoder). desired_audio_idx persists across the reload, so the demuxer keeps feeding the
 /// chosen stream and the choice survives later seeks.
 pub(crate) fn switch_audio_native(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, audio_idx: i32, pos_ns: i64) -> ReloadOutcome {
+    // On a URI play the switch is the session's verified selectTrack, never a
+    // reload: map the container ordinal to a service index and let the session
+    // confirm it (a mapping refusal keeps the current track — see uri_route).
+    if pa.is_uri() {
+        SHARED.desired_audio_idx.store(audio_idx, Ordering::Relaxed);
+        let now = super::uri_route::uri_now_ms();
+        if let Some(u) = pa.uri() {
+            if let Err(e) = super::uri_route::switch_audio_uri(ps, u, i64::from(audio_idx), now) {
+                log(e.as_log_reason());
+            }
+        }
+        return ReloadOutcome::Started;
+    }
     SHARED.desired_audio_idx.store(audio_idx, Ordering::Relaxed);
     log(&format!(
         "switch_audio_native: audio_idx={audio_idx} at {}s",
@@ -2387,6 +2420,46 @@ pub(crate) fn suspend_bufferfeed_if_attempt(
     owns_attempt
 }
 
+/// Teardown of a live URI (TV-player) session — the exhaustive match's second arm.
+///
+/// `stop()` (unload → fence → window destroy, driven to its release) runs FIRST, on
+/// every path: there is no return from here that leaves the system pipeline or the
+/// exported window alive. A reload keeps the session (URL, duration) and applies
+/// the reload reset; a real stop runs the same reporting tail as the feed's, with
+/// the reporter stopped and its thread handed to the scrobble worker.
+fn teardown_uri(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, for_reload: bool) {
+    let Some(super::adapter::Session::Uri { session: mut session, mut glue, .. }) = pa.take_session() else {
+        return;
+    };
+    session.stop(super::uri_route::uri_now_ms());
+    super::uri_route::drive_to_release(&mut session, pa.mt());
+    let report_th = super::uri_route::take_reporter(&mut glue);
+    if for_reload {
+        crate::route::begin_engine_teardown(true);
+        SHARED.reset_session_for_reload();
+        TX.reset_for_reload();
+        return;
+    }
+    crate::route::begin_engine_teardown(false);
+    crate::player::report::ended(
+        ps,
+        SHARED.playpos_ns.load(Ordering::Relaxed),
+        SHARED.duration_ns.load(Ordering::Relaxed),
+    );
+    let presented = SHARED.seen_frame.load(Ordering::Relaxed);
+    let dur = SHARED.duration_ns.load(Ordering::Relaxed);
+    let rk = crate::route::cur_rk(ps);
+    let final_report = (!rk.is_empty() && dur > 0)
+        .then(|| (rk, SHARED.playpos_ns.load(Ordering::Relaxed) / 1_000_000, dur / 1_000_000));
+    crate::route::scrobble_stop(ps, final_report, report_th, presented);
+    crate::route::drop_original_recovery(ps);
+    crate::route::clear_url(ps);
+    SHARED.reset_session();
+    TX.reset();
+    super::claim_hold::clear();
+    crate::route::finish_engine_teardown();
+}
+
 /// The teardown body. `for_reload` = this is a direct-play seek reload (reload_at), NOT a real
 /// stop: preserve the playback session so start_bufferfeed can restart the SAME item — skip
 /// the "stopped" timeline scrobble, the server transcode stop, and the URL clear.
@@ -2398,6 +2471,13 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     // Always sent: the machine owns whether anything is queued (a no-op otherwise), and no copy of
     // that fact in the session can go stale across a landing that replaced the session.
     cancel_queued_start(ps, pa);
+    // The URI arm, matched exhaustively BEFORE the early return below: for a live
+    // UriSession `!pa.is_live()` used to mean "nothing to close" and BACK never
+    // unloaded (plan v2 §1). stop() runs before every return from here.
+    if pa.is_uri() {
+        teardown_uri(ps, pa, for_reload);
+        return;
+    }
     // A prepared route whose native start failed has no Engine but still owns its exact PMS
     // resource and Session projection. A real stop must retire that ownership exactly once;
     // returning here used to leak the candidate forever while the reducer remained Failed.
