@@ -392,3 +392,31 @@ table audio rows + bind presence, lgroute.log and legacy-log tails, and the
 `com.webos.audioStatus` TO-MEASURE capture. Every driver/service read is
 timeout-bounded (LG's audio driver can hang); the only file touched is a
 scratch file in /tmp, removed on exit.
+
+## Owner's configuration (measured 2026-12-12)
+
+Recorded because it decides how every DTS test must be read:
+
+| Item | Value |
+|---|---|
+| DTS Enabler (`dts_restore_plus`) | latest version |
+| **Sound to your receiver** | **DTS-HD and TrueHD** (HD bitstream mode) |
+| **My receiver plays DTS-HD anyway** | **ON** (`rx-plays-dtshd` present) |
+| **Send decoded sound as 5.1 PCM** | **OFF** |
+| Receiver | Samsung HW-Q70T on eARC (advertises no DTS-HD, plays DTS:X — the model `dts_restore_plus` documents as issue #71) |
+
+What follows from it, and must not be re-derived:
+
+1. **`decode-dts` is not written.** The `rx-plays-dtshd` marker suppresses it, so DTS tracks go to
+   the receiver as a bitstream rather than being decoded on the TV. A `dts-verify` run showing
+   `dts_route=decode` on this set is a **finding**, not the expected state.
+2. **The display is silent for anything that is not DTS:X or Atmos** — including the DTS core and
+   DTS-HD MA, which this configuration does send. Silence on the soundbar is therefore not a
+   failure signal, and must never be recorded as one.
+3. **`DTS:X` on the display is positive evidence** of a DTS:X bitstream (the display does not label
+   upmixed or non-X input), which is why a DTS:X file is the primary acceptance case for the URI
+   path.
+4. **The "DTS:X to the receiver" toggle is irrelevant here**: it sets a bit on a DTS-HD descriptor
+   the soundbar does not advertise.
+5. Negative control N2 (`decode-dts` present) does **not** apply to this set; the useful control is
+   N1 (AC-3 file): no `DTS:X`/`Atmos` on the display, `sndout` showing the native AC-3 route.
