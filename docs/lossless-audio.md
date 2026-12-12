@@ -25,6 +25,11 @@ TV's ordinary audio path is used.
 | DTS:X | its DTS-HD MA or DTS core layers, as above | DTS:X |
 | Dolby TrueHD / Atmos | converted to Dolby Digital on the TV | TrueHD and Atmos |
 
+On webOS 25 the full DTS-HD/TrueHD carrier is not used (it stays webOS 6 only): with **DTS to
+receiver** on, the sound output on a receiver and *Digital Sound Output* on Pass Through (or
+Auto), only the DTS 5.1 core is sent, as IEC 61937 bursts in stereo PCM — **experimental and
+unverified** on webOS 25, and it should show as **DTS** (not DTS-HD MA) at the receiver.
+
 A TV that had the earlier single *Lossless audio to receiver* setting on starts with both turned on.
 
 **HBR on rooted TVs.** Full-rate DTS-HD MA, DTS:X and TrueHD/Atmos need the TV's HDMI eARC link in

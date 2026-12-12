@@ -68,7 +68,11 @@ C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected.
 a PCM decoder instead, and a receiver set to passthrough sees DTS. Only the 5.1 core is sent, so the
 receiver shows DTS, not DTS-HD MA. A core that does not fit the burst period (1536 kb/s at 512
 samples per frame needs 2044 of 2040 bytes) is refused before any audio is fed, so the open recovery
-converts it on the server.
+converts it on the server. On webOS 25 this core is the only DTS route (the DD+ carrier stays gated
+on webOS 6 in `es_carrier::firmware_measured`) and it is unverified there: the armed log line reads
+`audio: core iec61937 on webos 25 (unverified)`, and the `/tmp/nativejelly-nocore25` developer
+trigger (a debug build) disarms it on that major alone, leaving the declaration as plain `DTS` for
+the open recovery to convert if LG refuses it.
 
 **The DD+ carrier** (`player/es_carrier.rs`). LG's own audio library (liblxa, with libkadaptor and
 libpf) runs inside this process, and for a Dolby Digital Plus title it packs each E-AC-3 frame into
