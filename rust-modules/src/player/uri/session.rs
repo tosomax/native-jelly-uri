@@ -1053,6 +1053,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     done: true,
                     target_ms: pos,
                     got_ms: Some(pos),
+                    ms: Some(now_ms.saturating_sub(sent)),
                     discarded: None,
                     after_ms: None,
                 }

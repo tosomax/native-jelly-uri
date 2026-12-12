@@ -358,7 +358,8 @@ impl Clock {
             self.discarded = self.discarded.saturating_add(1);
             return false;
         }
-        self.accept(s, t)
+        self.accept(s, t);
+        true
     }
 
     fn recover_from_stale(&mut self, s: i64, t: u64, frozen_at: i64) -> bool {
