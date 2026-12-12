@@ -9337,6 +9337,10 @@ fn uri_freeze_at_resolve() -> (bool, bool) { (uri_engine().is_on(), false) }
 pub(crate) fn uri_frozen_on(ps: &PlaybackSession) -> bool { ps.uri_engine }
 /// Whether this playback's one URI-to-feed handoff is already spent.
 pub(crate) fn uri_spent(ps: &PlaybackSession) -> bool { ps.uri_spent }
+/// Test-only: freeze the opt-in into a session the way `apply_plan` does (the field
+/// is private to this module; the route tests that need a frozen play set it here).
+#[cfg(test)]
+pub(crate) fn set_uri_frozen_for_test(ps: &mut PlaybackSession, on: bool) { ps.uri_engine = on; }
 /// Spend this playback's handoff: the backend choice reads it before every offer.
 pub(crate) fn mark_uri_spent(ps: &mut PlaybackSession) { ps.uri_spent = true; }
 /// The carried audio track's demuxer-facing ordinal (`-1` server default/unknown):

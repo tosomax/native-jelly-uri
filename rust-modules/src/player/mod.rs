@@ -57,6 +57,8 @@ pub(crate) mod threads;
 #[allow(dead_code)]
 pub(crate) mod uri;
 pub(crate) mod uri_route;
+#[cfg(test)]
+mod uri_route_tests;
 pub(crate) mod video_geometry;
 pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, written into the sourceInfo envelope ACB is sent
 

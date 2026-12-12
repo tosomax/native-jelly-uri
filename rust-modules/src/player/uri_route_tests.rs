@@ -1,0 +1,707 @@
+//! L2 conformance for the URI route lane (plan v5 D7/D8): the same start → seek →
+//! track → end → stop sequence against both engines — the feed through the host
+//! sink/clocksink rig the pump tests use, the URI play through a scripted fake
+//! transport — asserting the SHARED facts both must publish. Plus the lane's own
+//! contracts: one handoff at confirmed − 1.5 s, the confirmed-only reporter
+//! position, a seek refusal that abandons the spinner, exhaustive teardown, and
+//! the opaque-surface bit (plan v6 E1).
+//!
+//! DEVICE NOTE: `DefaultTransport` is `UnavailableTransport` in every host build,
+//! so the production wiring (adapter slot, teardown drive) is exercised here only
+//! to the extent a refused registration allows; the sequencing itself is proven
+//! against the fake, exactly as the core session's tests prove theirs.
+
+use super::adapter::{PlayerAdapter, Session};
+use super::shared::PlaybackState;
+use super::uri::session::{SessionState, UriSession, SEEK_TIMEOUT_MS};
+use super::uri::tracks::TrackMapError;
+use super::uri_route::{
+    choose_backend, drive_to_release, surface_bound, switch_audio_uri, uri_now_ms,
+    uri_preflight_input, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
+};
+use super::{SHARED, TX};
+use nj_base::task::MainThread;
+use nj_platform::tv::uri::{
+    ExportedWindow, Inbound, RequestId, SessionId, Shape, SinkExportedWindow, TransportError,
+    UriMedia,
+};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+fn new_log() -> Log {
+    Rc::new(RefCell::new(Vec::new()))
+}
+
+/// A scripted bus: register auto-answers, every call is recorded (also into the
+/// shared order log), inbound messages are queued by the test, close proves its
+/// release. Modelled on `player::uri::session`'s own test fake.
+#[derive(Default)]
+struct FakeMedia {
+    sent: Vec<(u64, String, String)>,
+    inbound: VecDeque<(u64, String, String)>,
+    released_sessions: Vec<u64>,
+    next_session: u64,
+    fail_seek: bool,
+    log: Option<Log>,
+}
+
+impl FakeMedia {
+    fn queue(&mut self, request: u64, method: &str, payload: &str) {
+        self.inbound.push_back((request, method.into(), payload.into()));
+    }
+    fn methods(&self) -> Vec<&str> {
+        self.sent.iter().map(|(_, m, _)| m.as_str()).collect()
+    }
+    fn request_of(&self, method: &str) -> u64 {
+        self.sent
+            .iter()
+            .rev()
+            .find(|(_, m, _)| m == method)
+            .map(|(r, _, _)| *r)
+            .expect("call sent")
+    }
+    fn note(&self, what: &str) {
+        if let Some(log) = &self.log {
+            log.borrow_mut().push(what.to_string());
+        }
+    }
+}
+
+impl UriMedia for FakeMedia {
+    fn register(&mut self, _shape: Shape) -> Result<SessionId, TransportError> {
+        self.next_session += 1;
+        self.queue(0, "register", "");
+        Ok(SessionId(self.next_session))
+    }
+    fn call(
+        &mut self,
+        _session: SessionId,
+        request: RequestId,
+        method: &str,
+        payload: &str,
+    ) -> Result<(), TransportError> {
+        if self.fail_seek && method == "seek" {
+            return Err(TransportError::Gone);
+        }
+        self.note(&format!("call:{method}"));
+        self.sent.push((request.0, method.into(), payload.into()));
+        Ok(())
+    }
+    fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+        self.inbound
+            .drain(..)
+            .map(|(request, method, payload)| Inbound {
+                request: RequestId(request),
+                method,
+                payload,
+                bus_ok: true,
+            })
+            .collect()
+    }
+    fn close(&mut self, session: SessionId) {
+        self.note("close");
+        self.released_sessions.push(session.0);
+    }
+    fn released(&self, session: SessionId) -> bool {
+        self.released_sessions.contains(&session.0)
+    }
+}
+
+#[derive(Default)]
+struct FakeWindow {
+    id: Option<String>,
+    log: Option<Log>,
+}
+
+impl FakeWindow {
+    fn note(&self, what: &str) {
+        if let Some(log) = &self.log {
+            log.borrow_mut().push(what.to_string());
+        }
+    }
+}
+
+impl ExportedWindow for FakeWindow {
+    fn create(&mut self, _mt: &MainThread) -> Option<String> {
+        self.note("window-create");
+        self.id = Some("win-1".into());
+        self.id.clone()
+    }
+    fn place(&mut self, _mt: &MainThread, _coded: Option<(u32, u32)>) -> i32 {
+        1
+    }
+    fn release(&mut self, _mt: &MainThread) {
+        self.note("window-release");
+        self.id = None;
+    }
+    fn window_id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+}
+
+type TestSession = UriSession<FakeMedia, FakeWindow>;
+
+fn mt() -> MainThread {
+    // SAFETY: test-only token, the pattern player/mod.rs's own tests use; the fake
+    // window ignores it and no sink is reached.
+    unsafe { MainThread::assume() }
+}
+
+fn reset_shared() {
+    SHARED.reset_session();
+    TX.reset();
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
+    let mut session = UriSession::new(
+        FakeMedia {
+            log: log.clone(),
+            ..FakeMedia::default()
+        },
+        FakeWindow {
+            log,
+            ..FakeWindow::default()
+        },
+    );
+    session.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
+        "app",
+        None,
+        None,
+        duration_ns,
+        "mkv",
+        "hevc",
+        2,
+        0,
+        None,
+        0,
+    );
+    session
+}
+
+fn pump(
+    ps: &mut crate::route::PlaybackSession,
+    session: &mut TestSession,
+    glue: &mut UriGlue,
+    now: u64,
+) -> UriPumpOutcome {
+    super::uri_route::uri_pump(ps, session, glue, &mt(), now)
+}
+
+/// Drive a begun session to Playing with a confirmed 5000 ms sample, through the
+/// URI pump (the lane's own frame function, not the session's bare poll).
+fn playing_session(duration_ns: i64) -> (crate::route::PlaybackSession, TestSession, UriGlue) {
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun(duration_ns, None);
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    pump(&mut ps, &mut session, &mut glue, 11);
+    let play = session.client_mut().transport().request_of("play");
+    session
+        .client_mut()
+        .transport()
+        .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 20);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 21);
+    assert_eq!(session.state(), SessionState::Playing);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 22);
+    assert_eq!(session.clock().confirmed_ms(), Some(5_000));
+    (ps, session, glue)
+}
+
+fn queue_tracks(session: &mut TestSession, source: &str, audio_info: &str) {
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(sub, "subscribe", source);
+    session.client_mut().transport().queue(sub, "subscribe", audio_info);
+}
+
+#[test]
+fn uri_play_publishes_the_shared_clock() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun(90_000_000_000, None);
+    let mut glue = UriGlue::default();
+    // Duration comes from the route runtime at begin — never from currentTime.
+    assert_eq!(SHARED.duration_ns.load(Relaxed), 90_000_000_000);
+    pump(&mut ps, &mut session, &mut glue, 10);
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert!(!SHARED.seen_frame.load(Relaxed), "no picture evidence yet");
+    let play = session.client_mut().transport().request_of("play");
+    session
+        .client_mut()
+        .transport()
+        .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 20);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"videoInfo":{"width":1920,"height":1080}}"#);
+    pump(&mut ps, &mut session, &mut glue, 21);
+    assert!(SHARED.seen_frame.load(Relaxed), "first VideoInfo is the picture evidence");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 22);
+    assert_eq!(SHARED.playpos_ns.load(Relaxed), 5_000_000_000);
+    assert_eq!(
+        SHARED.pb_state.load(Relaxed),
+        PlaybackState::Playing as u8,
+        "the pump publishes the derived state the HUD renders from"
+    );
+}
+
+#[test]
+fn report_pos_is_confirmed_never_interpolated() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    assert_eq!(SHARED.report_pos_ns.load(Relaxed), 5_000_000_000);
+    // 1.5 s with no fresh sample: the display clock interpolates to 6.5 s while
+    // the reported position stays exactly on the last confirmed sample.
+    pump(&mut ps, &mut session, &mut glue, 22 + 1_500);
+    assert_eq!(SHARED.playpos_ns.load(Relaxed), 6_500_000_000, "display interpolates");
+    assert_eq!(
+        SHARED.report_pos_ns.load(Relaxed),
+        5_000_000_000,
+        "Jellyfin hears the sample, never the interpolation"
+    );
+}
+
+#[test]
+fn teardown_unloads_a_live_uri_session_on_every_return() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    // (a) The stop sequence itself: unload sent, bus session closed, only then the
+    // window destroyed — on the drive teardown performs. (A real stop also goes
+    // through `engine::teardown_uri`, which calls exactly this.)
+    let log = new_log();
+    let base = uri_now_ms();
+    let mut session = begun(90_000_000_000, Some(log.clone()));
+    // Rebase the session's clock onto the real monotonic the drive polls with.
+    let _ = base;
+    let token = mt();
+    let _ = session.poll(10, &token);
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    let _ = session.poll(11, &token);
+    session.stop(uri_now_ms());
+    drive_to_release(&mut session, &token);
+    assert_eq!(session.state(), SessionState::Released);
+    assert!(!session.window_live(), "window destroyed after release");
+    let order = log.borrow().clone();
+    let at = |what: &str| order.iter().position(|x| x == what).unwrap_or(usize::MAX);
+    assert!(at("call:unload") < at("close"), "unload precedes unregister: {order:?}");
+    assert!(at("close") < at("window-release"), "destroy only after Released: {order:?}");
+
+    // (b) The adapter slot: a real stop through `stop_bufferfeed` empties a live
+    // Uri arm (it must not read as "no engine, nothing to close").
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut pa = PlayerAdapter::new(mt());
+    let mut prod: UriPlayback = UriSession::new(
+        nj_platform::tv::uri::DefaultTransport::default(),
+        SinkExportedWindow::new(),
+    );
+    prod.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv".into(),
+        "app",
+        None,
+        None,
+        90_000_000_000,
+        "mkv",
+        "hevc",
+        0,
+        0,
+        None,
+        uri_now_ms(),
+    );
+    pa.install_session(Session::Uri {
+        attempt: crate::route::RouteStartAttempt::fixture(1),
+        session: prod,
+        glue: UriGlue::default(),
+    });
+    assert!(pa.is_live() && pa.is_uri() && pa.which() == Some(super::uri_route::Which::Uri));
+    crate::player::stop_bufferfeed(&mut ps, &mut pa);
+    assert!(!pa.is_live(), "the stop emptied the Uri slot");
+    assert_eq!(pa.which(), None);
+}
+
+#[test]
+fn no_second_uri_offer_after_a_handoff() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv?static=true");
+    crate::route::set_uri_frozen_for_test(&mut ps, true);
+    assert!(!crate::route::uri_spent(&ps));
+    crate::route::mark_uri_spent(&mut ps);
+    assert_eq!(
+        choose_backend(&ps),
+        BackendChoice::Feed,
+        "a spent handoff is never offered URI again"
+    );
+    // The composition the choice signs off: a clean direct play on a proven
+    // firmware passes preflight (host device facts are 0, so the OS version is a
+    // parameter here rather than the boot probe's).
+    let mut clean = crate::route::PlaybackSession::default();
+    crate::route::set_url(&mut clean, "http://tv.local:8096/Videos/x/stream.mkv?static=true");
+    crate::route::set_uri_frozen_for_test(&mut clean, true);
+    let input = uri_preflight_input(&clean, "http://tv.local:8096/Videos/x/stream.mkv?static=true", 10, 3);
+    assert!(input.opt_in && input.direct_play_original && input.origin_tv_trusted);
+    assert_eq!(input.container, "mkv");
+    assert_eq!(
+        super::uri::preflight::check(&input),
+        Err(super::uri::preflight::Decline::VideoCodec),
+        "no declared video codec on a bare session: the codec gate is what remains"
+    );
+}
+
+#[test]
+fn unobtainable_subtitle_declines_before_play() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    assert!(!super::uri_route::subtitle_unobtainable(&ps), "no subtitle selected");
+    crate::route::set_subtitle(&mut ps, 7);
+    assert!(
+        super::uri_route::subtitle_unobtainable(&ps),
+        "a selected embedded subtitle has no plannable cue source on this session"
+    );
+    // And the choice therefore never reaches Uri on the subtitle's account.
+    crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv");
+    crate::route::set_uri_frozen_for_test(&mut ps, true);
+    assert_eq!(choose_backend(&ps), BackendChoice::Feed);
+}
+
+#[test]
+fn seek_refusal_abandons_the_spinner() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    session.client_mut().transport().fail_seek = true;
+    crate::player::request_seek(30_000_000_000);
+    assert!(SHARED.seeking.load(Relaxed), "premise: the seek is armed");
+    pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(!SHARED.seeking.load(Relaxed), "the refusal disarmed the spinner");
+    assert_eq!(SHARED.seek_display_ns.load(Relaxed), -1, "no stale seek target");
+    assert_eq!(TX.seek_to_ns.load(Relaxed), -1, "the mailbox was consumed, not left armed");
+}
+
+/// One handoff, at confirmed − 1.5 s: a seek that never lands times out in the
+/// session and the pump surfaces exactly that position (not the seek target).
+#[test]
+fn handoff_resumes_from_confirmed_minus_backoff() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::player::request_seek(60_000_000_000);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "seek sent, in flight");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100 + SEEK_TIMEOUT_MS + 1);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, "seek-timeout");
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "confirmed 5000 minus the 1.5s backoff, not the 60s target"
+            );
+        }
+        _ => panic!("expected the one handoff"),
+    }
+    // And no second handoff: the session is terminal, so the next frame is a
+    // quiet Live (its poll returns nothing) — never another HandedOff outcome.
+    let again = pump(&mut ps, &mut session, &mut glue, 100 + SEEK_TIMEOUT_MS + 2);
+    assert!(matches!(again, UriPumpOutcome::Live), "the handoff fired exactly once");
+}
+
+#[test]
+fn audio_switch_waits_for_audioinfo_agreement() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert_eq!(session.source_tracks().len(), 2, "premise: sourceInfo landed");
+    assert_eq!(session.tracks().len(), 2, "premise: audioInfo landed");
+    // Container ordinal 0 is the DTS track (source order); the service lists it
+    // second (index 1). The mapper must find 1, and nothing is "selected" until
+    // the service agrees.
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 0, 100).expect("map is forced");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")), "{sent:?}");
+    assert_eq!(session.selected_audio(), None, "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.selected_audio(), None, "the ack alone does not land it");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    assert_eq!(session.selected_audio(), Some(1), "audioInfo agreement lands it");
+
+    // Duplicates cannot be verified: Ambiguous, nothing sent.
+    let (mut ps2, mut dup, mut glue2) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut dup,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps2, &mut dup, &mut glue2, 30);
+    let before = dup.client_mut().transport().sent.len();
+    assert_eq!(switch_audio_uri(&ps2, &mut dup, 1, 100), Err(TrackMapError::Ambiguous));
+    assert!(
+        !dup.client_mut().transport().sent[before..].iter().any(|(_, m, _)| m == "selectTrack"),
+        "an ambiguous switch sends nothing and reloads nothing"
+    );
+}
+
+/// Plan v6 E1: the opaque-surface bit follows the URI window — off before it
+/// exists, on once created, off again after the release.
+#[test]
+fn uri_window_publishes_the_opaque_surface_bit() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut session = begun(90_000_000_000, None);
+    assert!(!surface_bound(&session), "no window yet: surface stays opaque");
+    let token = mt();
+    let _ = session.poll(10, &token);
+    assert!(session.window_live());
+    assert!(surface_bound(&session), "window live: the bit publishes");
+    session.stop(20);
+    drive_to_release(&mut session, &token);
+    assert!(!surface_bound(&session), "released: the bit clears");
+}
+
+/// The conformance scenario (plan v5 D8): start → seek → track change → end of
+/// stream → stop, executed against the URI engine here and the feed engine below
+/// (hostsim), asserting the same shared facts on both.
+#[test]
+fn start_seek_track_end_stop_runs_on_both_engines() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    uri_conformance_half();
+    #[cfg(feature = "hostsim")]
+    feed_conformance_half();
+}
+
+fn uri_conformance_half() {
+    let log = new_log();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun(90_000_000_000, Some(log.clone()));
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    pump(&mut ps, &mut session, &mut glue, 11);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 12);
+    let play = session.client_mut().transport().request_of("play");
+    session
+        .client_mut()
+        .transport()
+        .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 20);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"videoInfo":{"width":1920,"height":1080},"currentTime":5000,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 21);
+    assert_eq!(session.state(), SessionState::Playing, "start");
+    assert!(SHARED.seen_frame.load(Relaxed));
+
+    // Seek: the mailbox is consumed by the pump; landing is seekDone + sample.
+    crate::player::request_seek(30_000_000_000);
+    pump(&mut ps, &mut session, &mut glue, 100);
+    assert_eq!(session.state(), SessionState::Seeking);
+    let seek = session.client_mut().transport().request_of("seek");
+    session
+        .client_mut()
+        .transport()
+        .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":29500}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.state(), SessionState::Playing, "seek landed");
+    assert_eq!(session.clock().confirmed_ms(), Some(29_500));
+    assert!(!SHARED.seeking.load(Relaxed));
+
+    // Track: container 0 (DTS) is service 1 here; verified before it counts.
+    switch_audio_uri(&ps, &mut session, 0, 200).expect("map is forced");
+    assert_eq!(session.selected_audio(), None);
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 201);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 202);
+    assert_eq!(session.selected_audio(), Some(1), "track change verified");
+
+    // End: EndOfStream with a known duration sets the shared ended fact.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"endOfStream":true}"#);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 300);
+    assert!(matches!(outcome, UriPumpOutcome::Ended));
+    assert!(SHARED.ended.load(Relaxed), "ended requires (and here has) a duration");
+
+    // Stop: the session is already released by the end settle; a stop after it is
+    // a no-op that still leaves nothing alive.
+    let token = mt();
+    session.stop(400);
+    drive_to_release(&mut session, &token);
+    assert!(!session.window_live());
+}
+
+#[cfg(feature = "hostsim")]
+fn feed_conformance_half() {
+    use std::os::raw::c_int;
+    reset_shared();
+    crate::player::ffi_host::reset_native_lifecycle_for_test();
+    crate::player::ffi_host::force_clocksink_for_test(true);
+    crate::player::ffi_host::force_object_ready_for_test(true);
+    crate::player::ffi_host::reset_seek_probe_for_test(None);
+    crate::player::set_native_seek_refused(false);
+    let mut pa = PlayerAdapter::new(mt());
+    let epoch = SHARED.begin_native_session().expect("native session");
+    let mut eng = super::engine::streaming_engine_for_test(epoch);
+    eng.stage = super::shared::Stage::Playing;
+    pa.install(eng);
+    assert_eq!(pa.which(), Some(super::uri_route::Which::Feed), "start: feed arm");
+    SHARED.duration_ns.store(7_200_000_000_000, Relaxed);
+    SHARED.playpos_ns.store(60_000_000_000, Relaxed);
+    crate::player::set_seek_mode(super::SeekMode::NativeSeek);
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut now: u32 = 1_000;
+    let mut frame = |ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAdapter, now: &mut u32| {
+        let _scope = nj_base::task::FrameScope::enter();
+        *now += 16;
+        super::pump::pump(ps, pa, *now);
+    };
+
+    // Seek: armed by the pump, landed by the keyframe + clocksink (no reload).
+    super::engine::RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::player::request_seek(905_000_000_000);
+    for _ in 0..20 {
+        frame(&mut ps, &mut pa, &mut now);
+        if pa.engine().is_some_and(|e| e.flushed) {
+            break;
+        }
+    }
+    assert!(pa.engine().is_some_and(|e| e.flushed), "the pump armed the seek");
+    {
+        SHARED.seek_to_ns.store(-1, std::sync::atomic::Ordering::Release);
+        let au = [0u8; 64];
+        let qv = &mut **pa.engine().unwrap().aq_video.as_mut().unwrap() as *mut crate::aq::AuQueue;
+        for i in 0..60 {
+            let key = if i == 0 { crate::aq::AU_KEY } else { 0 };
+            crate::aq::aq_push(qv, au.as_ptr(), au.len() as c_int, 905_000_000_000 + i * 41_708_333, key, 1);
+        }
+    }
+    for _ in 0..300 {
+        frame(&mut ps, &mut pa, &mut now);
+        if !SHARED.seeking.load(Relaxed) {
+            break;
+        }
+    }
+    assert!(!SHARED.seeking.load(Relaxed), "seek landed");
+    assert_eq!(crate::player::ffi_host::seek_log_for_test(), vec![905_000], "the sink seek, once");
+    assert!(super::engine::RELOAD_AT_LOG.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // Track: on the feed a native switch is a reload at the current position; the
+    // rig has no route URL, so it settles NoRoute and the engine is unchanged —
+    // the stage-then-settle shape the URI arm mirrors without the reload.
+    let outcome = super::engine::switch_audio_native(&mut ps, &mut pa, 1, SHARED.playpos_ns.load(Relaxed));
+    assert_eq!(outcome, super::engine::ReloadOutcome::NoRoute);
+    assert!(pa.engine().is_some(), "engine unchanged by the refused reload");
+
+    // End: pipeline EOS at a known duration sets the shared ended fact.
+    if let Some(e) = pa.engine() {
+        e.eos_pushed = true;
+    }
+    SHARED.pipeline_eos.store(true, Relaxed);
+    frame(&mut ps, &mut pa, &mut now);
+    assert!(SHARED.ended.load(Relaxed), "ended on pipeline EOS");
+
+    // Stop: the slot empties.
+    crate::player::stop_bufferfeed(&mut ps, &mut pa);
+    assert!(!pa.is_live(), "stop emptied the feed slot");
+
+    // Restore the process-wide state the rig touched (the pump tests' Drop shape).
+    crate::player::set_native_seek_refused(false);
+    crate::player::set_seek_mode(super::SeekMode::Segment);
+    crate::player::ffi_host::reset_seek_probe_for_test(None);
+    crate::player::ffi_host::reset_native_lifecycle_for_test();
+    crate::player::ffi_host::force_clocksink_for_test(false);
+    crate::player::ffi_host::force_object_ready_for_test(false);
+    SHARED.test_force_native_idle();
+    SHARED.reset_session();
+    TX.reset();
+    crate::route::reset_player_control_for_test(crate::route::idle_session_for_test());
+}
