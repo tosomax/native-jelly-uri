@@ -1427,12 +1427,11 @@ mod tests {
         let mut truncated = 0;
         let mut suppressed = 0;
         for _ in 0..25 {
-            match UriDiag::Progress {
+            let progress = UriDiag::Progress {
                 attempt: 910,
                 pos_ms: 1,
-            }
-            .admit()
-            {
+            };
+            match progress.admit() {
                 Admit::Line => lines += 1,
                 Admit::Truncated => truncated += 1,
                 Admit::Suppress => suppressed += 1,
