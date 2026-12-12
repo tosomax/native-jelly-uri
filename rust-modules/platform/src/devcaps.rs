@@ -677,26 +677,131 @@ pub fn apply_audio_restrictions(caps: &mut Caps, codename: &str, conf: &str) {
     apply_audio_restrictions_with(caps, codename, conf, false);
 }
 
-/// Is dts_restore_plus (github.com/josippapez/dts_restore_plus) active on this set? Its install
-/// binds its own `gstcool.conf` over LG's, adding `adecswitch` (its decoder switch, rank 320) to
-/// `[sw_decoder]`; LG's stock file never names that element. While it is active, its `dtsdec`
-/// decodes DTS (or passes it to a receiver) in LG's GStreamer pipeline even where LG ranks its own
-/// DTS decoders 0, as on the webOS 25 sets it targets (issue #50).
+/// `/etc/gst/gstcool.conf`, the file whose ranks `probe` reads at boot.
+const GSTCOOL_CONF: &str = "/etc/gst/gstcool.conf";
+
+/// How the boot read of [`GSTCOOL_CONF`] ended — the three cases the old
+/// `read_to_string(...).unwrap_or_default()` collapsed into one empty string. **A missing
+/// file and a file the app may not read are different facts:** `Absent` is a definite "no
+/// patch conf there", while `Unreadable(errno)` says nothing about the contents at all (the
+/// file may hold `adecswitch=320` behind a permission this process does not have). Treating
+/// the second as the first was the bug: an unreadable conf read exactly like "not patched".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GstConfRead {
+    /// The file was read; the payload is the conf text.
+    Read(String),
+    /// The file does not exist (`ENOENT`) — definitely no patch conf there.
+    Absent,
+    /// The read failed for another reason (e.g. `EACCES`, errno 13); the errno is preserved
+    /// so the log and the trust answer can name it instead of guessing.
+    Unreadable(i32),
+}
+
+impl GstConfRead {
+    /// The conf text when one was read, `""` otherwise. Only the *ranks* ride this: unknown
+    /// ranks alter nothing (see `apply_audio_restrictions`), so `Absent` and `Unreadable`
+    /// share it — what they must not share is the detection, which [`detection_from_conf`]
+    /// derives from the variant itself, never from this text.
+    fn text(&self) -> &str {
+        match self {
+            GstConfRead::Read(text) => text,
+            GstConfRead::Absent | GstConfRead::Unreadable(_) => "",
+        }
+    }
+}
+
+/// Classify one `read_to_string` result into [`GstConfRead`]: the pure seam that makes the
+/// three cases host-testable without touching `/etc/gst/gstcool.conf` on the test machine.
+fn classify_gstconf(result: std::io::Result<String>) -> GstConfRead {
+    match result {
+        Ok(text) => GstConfRead::Read(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GstConfRead::Absent,
+        Err(e) => GstConfRead::Unreadable(e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// What the boot conf read says about dts_restore_plus, in three states. `Unknown(errno)` is
+/// **neither** `Detected` **nor** `Absent`: it must never be spent as either (see
+/// [`dts_restore_trusted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtsRestoreDetection {
+    /// A conf was read and names `adecswitch > 0` ([`dts_restore_active`]).
+    Detected,
+    /// A conf was read without it, or there is no conf to read (`ENOENT`): definitely not
+    /// patched — the only two readings that may mean "not patched".
+    Absent,
+    /// The conf exists (or not — the app cannot tell) but the read failed; errno preserved.
+    Unknown(i32),
+}
+
+/// The detection a boot conf read yields: `Read` decides on its `adecswitch` line, `Absent`
+/// is a definite no, `Unreadable` degrades to `Unknown` with its errno.
+fn detection_from_conf(conf: &GstConfRead) -> DtsRestoreDetection {
+    match conf {
+        GstConfRead::Read(text) if dts_restore_active(text) => DtsRestoreDetection::Detected,
+        GstConfRead::Read(_) | GstConfRead::Absent => DtsRestoreDetection::Absent,
+        GstConfRead::Unreadable(errno) => DtsRestoreDetection::Unknown(*errno),
+    }
+}
+
+/// Is dts_restore_plus (github.com/josippapez/dts_restore_plus) active in a *read* conf text?
+/// Its install binds its own `gstcool.conf` over LG's, adding `adecswitch` (its decoder
+/// switch, rank 320) to `[sw_decoder]`; LG's stock file never names that element. While it is
+/// active, its `dtsdec` decodes DTS (or passes it to a receiver) in LG's GStreamer pipeline
+/// even where LG ranks its own DTS decoders 0, as on the webOS 25 sets it targets (issue #50).
+/// On an unread text this is never consulted — [`detection_from_conf`] owns that case.
 pub fn dts_restore_active(conf: &str) -> bool {
     parse_gst_ranks(conf).get("adecswitch").is_some_and(|&rank| rank > 0)
 }
 
-/// Whether `probe` detected dts_restore_plus in `/etc/gst/gstcool.conf`. Written once at boot by
-/// [`probe`], read per play attempt by [`effective_caps`] — that split exists because the boot
-/// probe runs before the owner's *DTS to receiver* setting is restored from the session, so the
-/// setting cannot be consulted there (see [`dts_restore_trusted`]).
-static DTS_RESTORE_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// What `probe`'s boot read of `/etc/gst/gstcool.conf` said about dts_restore_plus
+/// ([`DtsRestoreDetection`]). Written once at boot by [`probe`], read per play attempt by
+/// [`effective_caps`] — that split exists because the boot probe runs before the owner's *DTS
+/// to receiver* setting is restored from the session, so the setting cannot be consulted
+/// there (see [`dts_restore_trusted`]). Before `probe` has run the answer is
+/// `Unknown(0)`: "not measured" is the honest reading, never a guessed `Absent`.
+static DTS_RESTORE_DETECTION: OnceLock<DtsRestoreDetection> = OnceLock::new();
+
+/// The trust answer in three states: [`DtsRestoreTrust::Unknown`] is neither trusted nor
+/// disarmed — it is what an unreadable conf degrades to (see [`dts_restore_trusted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtsRestoreTrust {
+    /// Patch detected, *DTS to receiver* on, inverse trigger absent: keep the DTS row.
+    Trusted,
+    /// Known not to trust: no patch, the setting off, or the inverse trigger armed.
+    NotTrusted,
+    /// The conf could not be read, so the patch question itself is unanswered.
+    Unknown,
+}
+
+impl DtsRestoreTrust {
+    /// The admission answer only (`Trusted` admits; `NotTrusted` and `Unknown` do not):
+    /// the one place the three states collapse, for a caller that needs a yes/no.
+    pub fn is_trusted(self) -> bool {
+        self == DtsRestoreTrust::Trusted
+    }
+}
 
 /// Issue #50 policy, as one pure predicate so the whole matrix is host-testable: trust
 /// dts_restore_plus's DTS decoder — keep the DTS row LG ranked out — exactly when the patch is
-/// detected **and** the owner has *DTS to receiver* on **and** the inverse developer trigger is
-/// absent. No trigger is needed to trust it any more.
+/// **detected** **and** the owner has *DTS to receiver* on **and** the inverse developer
+/// trigger is absent. No trigger is needed to trust it any more.
+///
+/// **Unreadable degrades to `Unknown`, in every cell.** `detection` is
+/// [`DtsRestoreDetection::Unknown`] when the app's own boot read of gstcool.conf failed
+/// (`EACCES` and friends, errno in the detection): that reading is neither "not patched" —
+/// the file may well hold `adecswitch=320` behind a permission this process lacks — nor
+/// "patch present", so no setting or trigger state may upgrade it. Only two readings are a
+/// definite `NotTrusted` on patch grounds: a *read* conf with no `adecswitch > 0`, and a
+/// conf that does not exist at all (`ENOENT`).
+///
+/// **Seen by root is not read by the app.** `tools/dts-verify.sh` runs as root over SSH and
+/// can list and read the patch's files on a set where this in-process read — jailed, as the
+/// app user, under the mount namespace the app actually runs in — gets `EACCES` (or does not
+/// see the bind at all). Root-side evidence therefore never upgrades an in-process
+/// `Unknown`: the gstcool.conf line and the marker files have to be readable *from here*,
+/// by this process, for the patch to count as detected. (The boot `markers: dir=…` line in
+/// `probe` measures exactly that gap for the marker directory.)
 ///
 /// The trigger that used to opt in (`nativejelly-dtsrestore`, dev builds only — a release build
 /// reads no trigger at all) is now the inverse override: its presence *disarms* the trust, for a
@@ -705,30 +810,63 @@ static DTS_RESTORE_ACTIVE: std::sync::atomic::AtomicBool =
 /// only admits DTS — the engine still decides the declaration per start, and a refused Load falls
 /// to the open recovery's server conversion.
 ///
-/// **Fail-open, by decision (not by accident).** The only evidence is one config line
-/// (`adecswitch > 0` in gstcool.conf): it cannot prove the decoder plugin loaded or that the
-/// patch is whole. A partial patch therefore keeps the row, the server does not convert, and if
-/// nothing decodes the track the failure is *silence*, which the Load-refusal recovery cannot
-/// see. The owner accepted that opt-in risk for rooted sets running a working patch (the
-/// setting's own copy says the track can go silent), so there is deliberately **no additional
-/// gate** here. What keeps it diagnosable is the log evidence at the first DTS play
+/// **Fail-open, by decision (not by accident) — for a *detected* patch only.** The only evidence
+/// is one config line (`adecswitch > 0` in gstcool.conf): it cannot prove the decoder plugin
+/// loaded or that the patch is whole. A partial patch therefore keeps the row, the server does
+/// not convert, and if nothing decodes the track the failure is *silence*, which the Load-refusal
+/// recovery cannot see. The owner accepted that opt-in risk for rooted sets running a working
+/// patch (the setting's own copy says the track can go silent), so there is deliberately **no
+/// additional gate** here. An *unreadable* conf gets none of that reasoning: there is no
+/// detected patch to be fail-open about, and the answer stays `Unknown`. What keeps the trusted
+/// case diagnosable is the log evidence at the first DTS play
 /// (`audio: dts_restore detected=yes trusting=yes evidence=gstcool adecswitch>0 …`): one line
-/// that says which assumption was trusted. Pinned by
-/// `a_detected_patch_is_trusted_on_the_conf_alone_fail_open_by_decision`.
-fn dts_restore_trusted(patch_active: bool, dts_setting_on: bool, distrust_trigger: bool) -> bool {
-    patch_active && dts_setting_on && !distrust_trigger
+/// that says which assumption was trusted; an unreadable conf logs
+/// `detected=unknown trusting=unknown errno=<n>` there instead. Pinned by
+/// `a_detected_patch_is_trusted_on_the_conf_alone_fail_open_by_decision` (trusted) and
+/// `unreadable_conf_degrades_trust_to_unknown_never_admits_on_patch_ground` (unknown).
+fn dts_restore_trusted(
+    detection: DtsRestoreDetection,
+    dts_setting_on: bool,
+    distrust_trigger: bool,
+) -> DtsRestoreTrust {
+    match detection {
+        DtsRestoreDetection::Detected if dts_setting_on && !distrust_trigger => {
+            DtsRestoreTrust::Trusted
+        }
+        DtsRestoreDetection::Detected | DtsRestoreDetection::Absent => DtsRestoreTrust::NotTrusted,
+        DtsRestoreDetection::Unknown(_) => DtsRestoreTrust::Unknown,
+    }
 }
 
-/// Whether `probe` detected dts_restore_plus (see `DTS_RESTORE_ACTIVE`). Read at a DTS play
-/// start so the log line there can name the evidence the trust rested on.
+/// What `probe`'s boot read of gstcool.conf said about dts_restore_plus
+/// ([`DTS_RESTORE_DETECTION`]). The authoritative detection answer, in three states.
+pub fn dts_restore_detection() -> DtsRestoreDetection {
+    DTS_RESTORE_DETECTION
+        .get()
+        .copied()
+        .unwrap_or(DtsRestoreDetection::Unknown(0))
+}
+
+/// Legacy boolean projection of [`dts_restore_detection`]: `true` only when `Detected`.
+/// Read at a DTS play start by the engine's route line, which needs a yes/no. `Unknown`
+/// reads `false` here — the tri-state answer above is the one the trust decision spends;
+/// this projection merely declines to print the detected-patch line on an unanswered conf.
 pub fn dts_restore_detected() -> bool {
-    DTS_RESTORE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    dts_restore_detection() == DtsRestoreDetection::Detected
 }
 
-/// The live trust answer: detected patch + the owner's current *DTS to receiver* setting +
-/// the inverse trigger, evaluated now (the per-attempt form is [`attempt_passthrough`]).
+/// The live trust answer, in three states: [`dts_restore_detection`] + the owner's current
+/// *DTS to receiver* setting + the inverse trigger, evaluated now (the per-attempt form is
+/// [`attempt_passthrough`]).
+pub fn dts_restore_trust_now() -> DtsRestoreTrust {
+    dts_restore_trusted(dts_restore_detection(), dts_passthrough(), dtsrestore_distrusted())
+}
+
+/// Legacy boolean projection of [`dts_restore_trust_now`]: `true` only when `Trusted`
+/// (`Unknown` does not admit). Kept for the engine's log line; the trust decision itself
+/// spends the three-state answer.
 pub fn dts_restore_trusted_now() -> bool {
-    dts_restore_trusted(dts_restore_detected(), dts_passthrough(), dtsrestore_distrusted())
+    dts_restore_trust_now().is_trusted()
 }
 
 /// Is the `dtsrestore` developer trigger armed? Presence now means *do not trust* (see
@@ -741,21 +879,32 @@ fn dtsrestore_distrusted() -> bool {
     distrusted
 }
 
-/// The one `audio: dts_restore …` line per trust value: logged by [`effective_caps`] when the
-/// detected patch's trust answer changes, so toggling the setting re-states it and an unchanged
-/// run does not repeat it on every attempt.
-fn log_dts_restore_trust(trusted: bool) {
-    static LAST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+/// The one `audio: dts_restore …` line per (detection, trust) pair: logged by
+/// [`effective_caps`] when the answer changes, so toggling the setting re-states it and an
+/// unchanged run does not repeat it on every attempt. An unreadable conf states the unknown
+/// with its errno (`detected=unknown trusting=unknown errno=<n>`) instead of borrowing the
+/// detected-patch wording; a definite `Absent` logs nothing here (nothing was trusted and
+/// nothing is in question).
+fn log_dts_restore_trust(detection: DtsRestoreDetection, trust: DtsRestoreTrust) {
+    static LAST: std::sync::Mutex<Option<(DtsRestoreDetection, DtsRestoreTrust)>> =
+        std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == Some(trusted) {
+    if *last == Some((detection, trust)) {
         return;
     }
-    *last = Some(trusted);
+    *last = Some((detection, trust));
     drop(last);
-    nj_base::eventlog::log(&format!(
-        "audio: dts_restore detected=yes trusting={} evidence=gstcool adecswitch>0",
-        if trusted { "yes" } else { "no" }
-    ));
+    let line = match detection {
+        DtsRestoreDetection::Detected => format!(
+            "audio: dts_restore detected=yes trusting={} evidence=gstcool adecswitch>0",
+            if trust.is_trusted() { "yes" } else { "no" }
+        ),
+        DtsRestoreDetection::Unknown(errno) => format!(
+            "audio: dts_restore detected=unknown trusting=unknown errno={errno} evidence=gstcool unreadable"
+        ),
+        DtsRestoreDetection::Absent => return,
+    };
+    nj_base::eventlog::log(&line);
 }
 
 /// dts_restore_plus's per-receiver markers, as its watcher writes them under
@@ -998,22 +1147,26 @@ pub fn learning_firmware() -> Option<(String, String)> {
 /// `truehd_passthrough` keeps its older rule: set only on a receiver reading.
 fn attempt_passthrough(
     mut next: Caps,
-    patch_active: bool,
+    detection: DtsRestoreDetection,
     dts_setting: bool,
     truehd_setting: bool,
     receiver: bool,
     distrust_trigger: bool,
-) -> (Caps, bool) {
-    let trusted = dts_restore_trusted(patch_active, dts_setting, distrust_trigger);
+) -> (Caps, DtsRestoreTrust) {
+    let trust = dts_restore_trusted(detection, dts_setting, distrust_trigger);
     if receiver {
         if dts_setting {
             next = next.with_dts_passthrough();
         }
         next.truehd_passthrough = truehd_setting;
-    } else if trusted {
+    } else if trust.is_trusted() {
+        // Only `Trusted` admits on patch grounds: `NotTrusted` (known no/disarmed) and
+        // `Unknown` (unreadable conf — the patch question is unanswered) both leave the
+        // caps alone here. A receiver reading above admits either way, as before: that
+        // route rests on the fresh sound-output reading, not on the conf.
         next = next.with_dts_passthrough();
     }
-    (next, trusted)
+    (next, trust)
 }
 
 /// One play attempt's capability value: the write-once boot snapshot less the
@@ -1036,18 +1189,20 @@ pub fn effective_caps(rows: &[Refusal]) -> std::sync::Arc<Caps> {
         // turned *DTS to receiver* on — no developer trigger needed (`dtsrestore` now only
         // disarms that trust). This is decided here, not in the boot snapshot `probe` writes,
         // because `probe` runs before the setting is restored from the session; by the first
-        // play attempt the setting static above is the owner's.
-        let patch_active = DTS_RESTORE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
-        let (applied, trusted) = attempt_passthrough(
+        // play attempt the setting static above is the owner's. An unreadable conf reaches
+        // this as `Unknown` and is logged as such below — degraded, never spent as absent
+        // or as detected.
+        let detection = dts_restore_detection();
+        let (applied, trust) = attempt_passthrough(
             next,
-            patch_active,
+            detection,
             dts,
             truehd,
             sound_output::latest().is_receiver(),
             dtsrestore_distrusted(),
         );
-        if patch_active {
-            log_dts_restore_trust(trusted);
+        if detection != DtsRestoreDetection::Absent {
+            log_dts_restore_trust(detection, trust);
         }
         next = applied;
     }
@@ -1146,13 +1301,23 @@ pub fn probe() {
         }
     };
     let mut caps = caps;
-    let ranks = std::fs::read_to_string("/etc/gst/gstcool.conf").unwrap_or_default();
-    // Record the detection for the per-attempt trust in `effective_caps` (#50), and apply the
-    // boot restrictions WITHOUT it: this probe runs before the session restores the owner's
-    // *DTS to receiver* setting, so `dts_restore_trusted` cannot be evaluated here yet. The
-    // `audio: dts_restore detected=yes trusting=…` line is logged there, with the live answer.
-    DTS_RESTORE_ACTIVE.store(dts_restore_active(&ranks), std::sync::atomic::Ordering::Relaxed);
-    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, &ranks, false);
+    // Read the conf in the three states it can end in ([`GstConfRead`]) — never
+    // `unwrap_or_default()`, which spent an unreadable file (this process may not read it)
+    // as an empty, patch-free one. Record the detection for the per-attempt trust in
+    // `effective_caps` (#50), and apply the boot restrictions WITHOUT it: this probe runs
+    // before the session restores the owner's *DTS to receiver* setting, so
+    // `dts_restore_trusted` cannot be evaluated here yet. The
+    // `audio: dts_restore detected=yes trusting=…` line is logged there, with the live
+    // answer. An unreadable conf is loud here, once: its ranks are unknown (they withdraw
+    // nothing) and its detection degrades to `Unknown(errno)` there.
+    let conf = classify_gstconf(std::fs::read_to_string(GSTCOOL_CONF));
+    let _ = DTS_RESTORE_DETECTION.set(detection_from_conf(&conf));
+    if let GstConfRead::Unreadable(errno) = &conf {
+        nj_base::eventlog::log(&format!(
+            "devcaps: {GSTCOOL_CONF} unreadable errno={errno} — dts_restore detection unknown (neither patched nor unpatched), audio ranks unknown"
+        ));
+    }
+    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, conf.text(), false);
     if apply_dv_first_picture(&mut caps, &crate::tv::device::info().codename) {
         nj_base::eventlog::log("devcaps: dv-first-picture=idr (this firmware's Dolby Vision splitter takes only an IDR first)");
     }
@@ -1711,36 +1876,44 @@ mod tests {
         assert!(has_dts(RESTORED, true));
     }
 
-    /// Issue #50 trust matrix: patch present/absent × *DTS to receiver* on/off × the
-    /// `dtsrestore` trigger (now the inverse override). Only patch + setting on + trigger off
-    /// trusts the patch — and that case must keep the DTS row no trigger-armed run needed first.
+    /// Issue #50 trust matrix: patch detected/absent/unknown × *DTS to receiver* on/off ×
+    /// the `dtsrestore` trigger (now the inverse override). Only detected + setting on +
+    /// trigger off trusts the patch — and that case must keep the DTS row no trigger-armed run
+    /// needed first. Unknown (unreadable conf) is its own answer in every cell.
     #[test]
     fn dts_restore_trust_matrix_patch_setting_trigger() {
+        use DtsRestoreDetection as Det;
+        use DtsRestoreTrust as Trust;
         const NO_DTS: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n";
         const RESTORED: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\nadecswitch=320\n";
-        // The predicate itself, all eight combinations.
-        for (patch, setting, trigger, want) in [
-            (false, false, false, false),
-            (false, false, true, false),
-            (false, true, false, false),
-            (false, true, true, false),
-            (true, false, false, false),
-            (true, false, true, false),
-            (true, true, false, true),
-            (true, true, true, false),
+        // The predicate itself: all twelve detection × setting × trigger combinations.
+        for (detection, setting, trigger, want) in [
+            (Det::Absent, false, false, Trust::NotTrusted),
+            (Det::Absent, false, true, Trust::NotTrusted),
+            (Det::Absent, true, false, Trust::NotTrusted),
+            (Det::Absent, true, true, Trust::NotTrusted),
+            (Det::Detected, false, false, Trust::NotTrusted),
+            (Det::Detected, false, true, Trust::NotTrusted),
+            (Det::Detected, true, false, Trust::Trusted),
+            (Det::Detected, true, true, Trust::NotTrusted),
+            (Det::Unknown(13), false, false, Trust::Unknown),
+            (Det::Unknown(13), false, true, Trust::Unknown),
+            (Det::Unknown(13), true, false, Trust::Unknown),
+            (Det::Unknown(13), true, true, Trust::Unknown),
         ] {
             assert_eq!(
-                dts_restore_trusted(patch, setting, trigger),
+                dts_restore_trusted(detection, setting, trigger),
                 want,
-                "patch={patch} setting={setting} trigger={trigger}",
+                "detection={detection:?} setting={setting} trigger={trigger}",
             );
         }
         // The same matrix through the restrictions, on a table that lists DTS and ranks that
         // withdraw it: the row survives only in the one trusted cell.
         let kept = |conf: &str, setting_on: bool, trigger_on: bool| {
-            let trust = dts_restore_trusted(dts_restore_active(conf), setting_on, trigger_on);
+            let detection = detection_from_conf(&GstConfRead::Read(conf.to_owned()));
+            let trust = dts_restore_trusted(detection, setting_on, trigger_on);
             let mut caps = parse(REAL).unwrap();
-            apply_audio_restrictions_with(&mut caps, "unmeasured", conf, trust);
+            apply_audio_restrictions_with(&mut caps, "unmeasured", conf, trust.is_trusted());
             caps.audio_has("dts")
         };
         assert!(
@@ -1757,6 +1930,81 @@ mod tests {
         assert!(!kept(NO_DTS, true, true));
         assert!(!kept(NO_DTS, false, false));
         assert!(!kept(NO_DTS, false, true));
+        // The detected/absent above both came through a *read* conf; an absent file reads
+        // identically to the read-without-`adecswitch` case (a definite `Absent`), which is
+        // the cell the trust matrix names `Det::Absent`.
+        assert_eq!(
+            detection_from_conf(&GstConfRead::Absent),
+            Det::Absent,
+            "a missing conf file is a definite no, the one unread case that may mean it"
+        );
+    }
+
+    /// The boot conf read in its three cases, classified without touching the real file:
+    /// `Read` carries the text and decides on `adecswitch`, `Absent` (`ENOENT`) is a definite
+    /// "not patched", and `Unreadable(errno)` keeps its errno and degrades the detection to
+    /// `Unknown(errno)` — never `Absent` (the old `unwrap_or_default()` bug: an unreadable
+    /// conf spent as an empty, patch-free one) and never `Detected`.
+    #[test]
+    fn gstconf_read_distinguishes_read_absent_and_unreadable() {
+        use DtsRestoreDetection as Det;
+        const PATCHED: &str = "[sw_decoder]\nadecswitch=320\n";
+        const STOCK: &str = "[rank]\ndts_audiodec=0\n";
+        // Read: the payload survives verbatim and decides on its ranks line.
+        let read = classify_gstconf(Ok(PATCHED.to_owned()));
+        assert_eq!(read, GstConfRead::Read(PATCHED.to_owned()));
+        assert_eq!(read.text(), PATCHED);
+        assert_eq!(detection_from_conf(&read), Det::Detected);
+        let stock = classify_gstconf(Ok(STOCK.to_owned()));
+        assert_eq!(detection_from_conf(&stock), Det::Absent, "read, no adecswitch: not patched");
+        // Absent: ENOENT (raw errno 2) is the one unread case that IS a definite no.
+        let absent = classify_gstconf(Err(std::io::Error::from_raw_os_error(2)));
+        assert_eq!(absent, GstConfRead::Absent);
+        assert_eq!(absent.text(), "", "no ranks to apply");
+        assert_eq!(detection_from_conf(&absent), Det::Absent);
+        // Unreadable: EACCES (raw errno 13) keeps its errno and is neither patched nor not.
+        let unreadable = classify_gstconf(Err(std::io::Error::from_raw_os_error(13)));
+        assert_eq!(unreadable, GstConfRead::Unreadable(13));
+        assert_eq!(unreadable.text(), "", "unknown ranks alter nothing — but the variant remembers");
+        assert_eq!(detection_from_conf(&unreadable), Det::Unknown(13));
+        assert_ne!(detection_from_conf(&unreadable), Det::Absent, "unreadable is not 'not patched'");
+        assert_ne!(detection_from_conf(&unreadable), Det::Detected, "unreadable is not 'patched'");
+        // A synthetic permission error classifies the same way by kind, not by host file
+        // (its errno is the EACCES above when the OS supplies one; the kind is the fact).
+        let denied = classify_gstconf(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert!(matches!(denied, GstConfRead::Unreadable(_)), "{denied:?}");
+        assert!(matches!(detection_from_conf(&denied), Det::Unknown(_)), "{denied:?}");
+    }
+
+    /// The propagation to the decision: an unreadable conf degrades `dts_restore_trusted` to
+    /// `Unknown` and admits nothing on patch grounds — distinct from `Absent`'s
+    /// `NotTrusted` in the answer, identical in admitting nothing — while a *detected* patch
+    /// admits exactly as before. A fresh receiver reading still admits under any detection:
+    /// that route rests on the sound-output reading, not on the conf.
+    #[test]
+    fn unreadable_conf_degrades_trust_to_unknown_never_admits_on_patch_ground() {
+        use DtsRestoreDetection as Det;
+        use DtsRestoreTrust as Trust;
+        const NO_DTS: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n";
+        let mut base = parse(REAL).unwrap();
+        apply_audio_restrictions_with(&mut base, "unmeasured", NO_DTS, false);
+        assert!(!base.audio_has("dts"), "boot caps withdrew DTS on LG's ranks");
+        // Unknown + setting on + no receiver: trust Unknown, caps untouched.
+        let (out, trust) = attempt_passthrough(base.clone(), Det::Unknown(13), true, false, false, false);
+        assert_eq!(trust, Trust::Unknown);
+        assert_eq!(out, base, "unknown admits nothing on patch grounds");
+        // Absent in the same cell: the known-no answer, also admitting nothing.
+        let (out, trust) = attempt_passthrough(base.clone(), Det::Absent, true, false, false, false);
+        assert_eq!(trust, Trust::NotTrusted, "absent is a definite no, not an unknown");
+        assert_eq!(out, base);
+        // Detected in the same cell: Trusted, the row is kept as before.
+        let (out, trust) = attempt_passthrough(base.clone(), Det::Detected, true, false, false, false);
+        assert_eq!(trust, Trust::Trusted);
+        assert!(out.audio_has("dts"));
+        // Unknown + a receiver reading: the receiver route admits regardless of the conf.
+        let (out, trust) = attempt_passthrough(base.clone(), Det::Unknown(13), true, false, true, false);
+        assert_eq!(trust, Trust::Unknown, "the trust answer stays unknown");
+        assert!(out.audio_has("dts"), "but the receiver reading admits on its own evidence");
     }
 
     /// **Fail-open, written down.** A conf that names only `adecswitch=320` — no decoder
@@ -1772,10 +2020,11 @@ mod tests {
         // alone, with its one `adecswitch` line, is the entire evidence.
         const PARTIAL: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\nadecswitch=320\n";
         assert!(dts_restore_active(PARTIAL), "the rank line is the detection evidence");
-        let trust = dts_restore_trusted(dts_restore_active(PARTIAL), true, false);
-        assert!(trust, "patch + setting on + trigger off trusts, on the conf alone");
+        let detection = detection_from_conf(&GstConfRead::Read(PARTIAL.to_owned()));
+        let trust = dts_restore_trusted(detection, true, false);
+        assert_eq!(trust, DtsRestoreTrust::Trusted, "patch + setting on + trigger off trusts, on the conf alone");
         let mut caps = parse(REAL).unwrap();
-        apply_audio_restrictions_with(&mut caps, "unmeasured", PARTIAL, trust);
+        apply_audio_restrictions_with(&mut caps, "unmeasured", PARTIAL, trust.is_trusted());
         assert!(caps.audio_has("dts"), "fail-open: the row is kept even for a partial patch");
     }
 
@@ -1786,34 +2035,35 @@ mod tests {
     /// caps come back byte-identical — no admission, hence no burst route at all.
     #[test]
     fn attempt_passthrough_matrix_patch_setting_receiver_trigger() {
+        use DtsRestoreDetection as Det;
         const NO_DTS: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n";
         let mut base = parse(REAL).unwrap();
         apply_audio_restrictions_with(&mut base, "unmeasured", NO_DTS, false);
         assert!(!base.audio_has("dts") && !base.dts_passthrough, "boot caps withdrew DTS");
-        for patch in [false, true] {
+        for detection in [Det::Absent, Det::Detected, Det::Unknown(13)] {
             for setting in [false, true] {
                 for receiver in [false, true] {
                     for trigger in [false, true] {
-                        let trusted = dts_restore_trusted(patch, setting, trigger);
-                        let (out, got_trusted) = attempt_passthrough(
+                        let trust = dts_restore_trusted(detection, setting, trigger);
+                        let (out, got_trust) = attempt_passthrough(
                             base.clone(),
-                            patch,
+                            detection,
                             setting,
                             false,
                             receiver,
                             trigger,
                         );
                         let tag = format!(
-                            "patch={patch} setting={setting} receiver={receiver} trigger={trigger}"
+                            "detection={detection:?} setting={setting} receiver={receiver} trigger={trigger}"
                         );
-                        assert_eq!(got_trusted, trusted, "{tag}");
-                        let want = setting && (receiver || trusted);
+                        assert_eq!(got_trust, trust, "{tag}");
+                        let want = setting && (receiver || trust.is_trusted());
                         assert_eq!(out.audio_has("dts"), want, "{tag}");
                         assert_eq!(out.dts_passthrough, want, "{tag}");
                         if want {
                             assert!(out.audio_supports("dts", 6), "{tag}: admitted at 5.1");
                         }
-                        if !receiver && !trusted {
+                        if !receiver && !trust.is_trusted() {
                             assert_eq!(out, base, "{tag}: no admission — caps unchanged");
                         }
                         assert!(!out.truehd_passthrough, "{tag}: TrueHD setting was off");
@@ -1822,28 +2072,36 @@ mod tests {
             }
         }
         // The named cells, spelled out:
-        let kept = |patch: bool, setting: bool, receiver: bool, trigger: bool| {
-            attempt_passthrough(base.clone(), patch, setting, false, receiver, trigger)
+        let kept = |detection: Det, setting: bool, receiver: bool, trigger: bool| {
+            attempt_passthrough(base.clone(), detection, setting, false, receiver, trigger)
                 .0
                 .audio_has("dts")
         };
-        assert!(kept(true, true, true, false), "patch + setting + receiver keeps DTS");
+        assert!(kept(Det::Detected, true, true, false), "patch + setting + receiver keeps DTS");
         assert!(
-            kept(true, true, false, false),
+            kept(Det::Detected, true, false, false),
             "trusted patch keeps DTS without a receiver reading"
         );
-        assert!(!kept(true, false, true, false), "patch + setting off: DTS gone");
-        assert!(kept(false, true, true, false), "no patch + receiver: unchanged behaviour keeps it");
-        assert!(!kept(false, true, false, false), "no patch, no receiver: DTS gone, no burst route");
+        assert!(!kept(Det::Detected, false, true, false), "patch + setting off: DTS gone");
+        assert!(kept(Det::Absent, true, true, false), "no patch + receiver: unchanged behaviour keeps it");
+        assert!(!kept(Det::Absent, true, false, false), "no patch, no receiver: DTS gone, no burst route");
         assert!(
-            kept(true, true, true, true),
+            !kept(Det::Unknown(13), true, false, false),
+            "unreadable conf + no receiver: unknown admits nothing on patch grounds"
+        );
+        assert!(
+            kept(Det::Unknown(13), true, true, false),
+            "unreadable conf + receiver: the receiver reading still admits, as before"
+        );
+        assert!(
+            kept(Det::Detected, true, true, true),
             "the trigger disarms only the trust admission; a receiver reading still admits, as before"
         );
-        assert!(!kept(true, true, false, true), "trigger on + no receiver: the trust admission is gone");
+        assert!(!kept(Det::Detected, true, false, true), "trigger on + no receiver: the trust admission is gone");
         // TrueHD keeps its receiver-only rule inside the same seam.
-        let (out, _) = attempt_passthrough(base.clone(), true, true, true, false, false);
+        let (out, _) = attempt_passthrough(base.clone(), Det::Detected, true, true, false, false);
         assert!(out.audio_has("dts") && !out.truehd_passthrough, "trusted DTS admitted, TrueHD not");
-        let (out, _) = attempt_passthrough(base.clone(), false, false, true, true, false);
+        let (out, _) = attempt_passthrough(base.clone(), Det::Absent, false, true, true, false);
         assert!(out.truehd_passthrough && !out.audio_has("dts"), "receiver sets TrueHD alone");
     }
 
