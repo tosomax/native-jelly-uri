@@ -35,20 +35,40 @@
 //! * A remote delivery URL (the source's own file, not a server path) cannot be
 //!   fetched that way: [`CueError::ExternalUnavailable`].
 //! * Image tracks (PGS/VobSub/DVB) plan onto the bitmap path
-//!   ([`CueSource::Bitmap`]) with the same endpoint shape; the existing bitmap
-//!   renderer/decoder consumes them over the video plane as it does on the feed.
+//!   ([`CueSource::Bitmap`]) with the same endpoint shape and the track's
+//!   native bitmap format; the existing bitmap renderer/decoder consumes them
+//!   over the video plane as it does on the feed.
 //! * The server's own verdict for this play is honoured before any URL is built:
 //!   `Drop` and `Encode` (burned — a URI play shows the original file, so no burn
 //!   exists to draw) are [`CueError::ServerRefused`]; `Hls` is
 //!   [`CueError::FormatUnsupported`]. TTML is unsupported outright: it is the
 //!   format the feed path already refuses to draw (`jf::playback` tests), and this
 //!   lane does not ask the server to convert it behind the renderer's back.
-//! * An embedded text track the server cannot deliver externally
-//!   (`supports_external_stream` false, no usable delivery URL) is
-//!   [`CueError::ExternalUnavailable`]: extracting it by demuxing only that stream
-//!   from the direct-play file is a session decision with its own second
-//!   connection, and [`plan`] refuses explicitly rather than inventing a file URL
-//!   inside a server-endpoint plan.
+//! * **The server endpoint is the primary source for every track, embedded
+//!   ones included** (plan v2 §7): a local demux of the media file is *not* the
+//!   transport — "only the subtitle track" is still a full-file read for the
+//!   whole duration (containers are not indexed per track), doubling egress and
+//!   server load on a second credentialled connection. The Jellyfin 12 route
+//!   exists in the repo's OpenAPI (`GET /Videos/{itemId}/{mediaSourceId}/
+//!   Subtitles/{index}/…/Stream.{format}`, "Gets subtitles in a specified
+//!   format") and the existing sidecar fetch (`jf::api::sidecar_subtitle`)
+//!   already rides it; that the server
+//!   answers it for an *embedded* stream's `Index`, and converts to the format
+//!   asked for (ASS for an embedded ASS track, the native bitmap format for
+//!   embedded PGS/VobSub), is **to be measured on a live server, not assumed**
+//!   here. If the server itself states it cannot deliver a text track
+//!   externally (`supports_external_stream` false, no usable delivery URL), the
+//!   primary plan is [`CueError::ExternalUnavailable`].
+//! * The local demux survives only as a **last resort behind an explicit flag**
+//!   ([`PlanOptions::allow_local_demux`], see [`plan_with_options`]): it hands
+//!   the session the media file's own URL ([`CueSource::LocalDemux`]) at the
+//!   documented cost of reading the whole file for the play's duration. The
+//!   flag defaults off and [`plan`] never takes it.
+//! * Cues are tagged by the **Jellyfin `Index`** ([`SubtitlePlan::stream_index`],
+//!   copied from `JfStream::index`): that is the identity the rest of the app
+//!   and the TV service use. A demux ordinal (a local demuxer's own numbering)
+//!   never appears in this module; translating an index for the last-resort
+//!   demux is the session's job.
 //! * No selection (`SubtitleSelection::Off`), a selected index that is absent or
 //!   is not a subtitle stream, and unusable item/source ids are all
 //!   `ExternalUnavailable`. There is deliberately no "Ok, no subtitles" plan: the
@@ -67,6 +87,17 @@
 //! re-anchors cue times after a seek ("due" is start-inclusive, end-exclusive,
 //! overlaps included).
 //!
+//! **Clock contract (plan v2 §7).** Nothing here assumes a continuous clock.
+//! `UriClock` (another lane) *samples* the service `currentTime`: it
+//! interpolates between samples only up to a ceiling, freezes on pause,
+//! buffering and seek, and re-anchors on `seekDone` plus the first
+//! `currentTime` after it; when the anchor moves, the already-rendered frame
+//! is invalidated and the next poll draws at the new instant. [`cues_at`]
+//! takes one such sampled instant and answers for that instant alone — a
+//! jump between two polls (a seek landing) is just two independent answers,
+//! never an interpolation across the jump. That is why there is no clock
+//! type in this module: the sampled `u64` is the whole interface.
+//!
 //! Integration note: `player/uri/mod.rs` (this lane) declares this module; the
 //! module-level `allow(dead_code)` covers the staged interval before the URI
 //! session consumes `plan` — drop it then.
@@ -82,8 +113,11 @@
 /// adapter copies the same pair onto each row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JfStream {
-    /// Container stream index (`MediaStream.Index`) — what the server's subtitle
-    /// endpoint and the renderer's track identity both name.
+    /// The Jellyfin stream index (`MediaStream.Index`) — what the server's
+    /// subtitle endpoint, the app's track identity and the TV service all
+    /// name. It is *not* a demux ordinal (plan v2 §7): a local demuxer numbers
+    /// streams in its own order, and that numbering must never leak into cue
+    /// identity.
     pub index: i64,
     /// The server's kind spelling: `"Video" | "Audio" | "Subtitle" | …`.
     /// [`plan`] only ever selects `"Subtitle"` rows.
@@ -153,6 +187,17 @@ impl BitmapFormat {
     }
 }
 
+/// What a last-resort local demux ([`CueSource::LocalDemux`]) should look for
+/// in the media file: a text track for the text/libass path, or a bitmap track
+/// of a named format for the bitmap decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemuxKind {
+    /// A text subtitle stream.
+    Text,
+    /// An image subtitle stream of this format.
+    Bitmap(BitmapFormat),
+}
+
 /// Where the selected subtitle's content comes from, for the URI play's renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CueSource {
@@ -179,6 +224,47 @@ pub enum CueSource {
         /// Which decoder/canvas the bitmap path should expect.
         format: BitmapFormat,
     },
+    /// Last resort only, behind [`PlanOptions::allow_local_demux`]: the media
+    /// file itself, to be demuxed locally for this one subtitle stream.
+    /// Demuxing "only" that track still reads the whole file for the play's
+    /// duration (containers are not indexed per track) on a second
+    /// credentialled connection — the documented cost of this variant, and
+    /// the reason it is never the primary plan (plan v2 §7).
+    LocalDemux {
+        /// The direct-play file URL the session supplies (it carries the
+        /// credential query, so it must never be logged — plan v2 §10). The
+        /// session demuxes it with the bundled demuxer, reading no other
+        /// track's cues into the renderer.
+        url: String,
+        /// The subtitle's **Jellyfin index** (the same value as
+        /// [`SubtitlePlan::stream_index`]): the identity the app and the TV
+        /// service use. The session translates it to the demuxer's own
+        /// ordinal for the actual demux; the ordinal never replaces this tag.
+        stream_index: i64,
+        /// Text or bitmap, and which bitmap decoder/canvas to expect.
+        kind: DemuxKind,
+    },
+}
+
+/// The one explicit opt-in this module takes: whether [`plan_with_options`]
+/// may fall back to a local demux of the media file when the server endpoint
+/// cannot deliver the selected track. Off by default ([`plan`] is exactly
+/// `plan_with_options` with `PlanOptions::default()`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Allow the last-resort local demux ([`CueSource::LocalDemux`]). Cost
+    /// when taken: a full-file read for the whole play on a second
+    /// connection, i.e. doubled egress for the subtitle track (plan v2 §7).
+    /// A session should set this only behind its own explicit setting/dev
+    /// trigger, never by default.
+    pub allow_local_demux: bool,
+    /// The media file's direct-play URL (with its credential query), supplied
+    /// by the session; required when `allow_local_demux` is set and the
+    /// fallback is actually taken. An empty/`None` value with the flag on
+    /// still plans nothing — the result stays
+    /// [`CueError::ExternalUnavailable`], never a guessed file URL. Never log
+    /// this value (plan v2 §10).
+    pub local_file_url: Option<String>,
 }
 
 /// The plan for one selected subtitle: its transportable source, and the stream
@@ -187,7 +273,8 @@ pub enum CueSource {
 pub struct SubtitlePlan {
     /// The content source the session fetches/demuxes for the renderer.
     pub source: CueSource,
-    /// Container index of the selected subtitle stream.
+    /// Jellyfin `Index` of the selected subtitle stream — the identity the
+    /// app and the TV service use (plan v2 §7), never a demux ordinal.
     pub stream_index: i64,
     /// Language tag as the server stated it; empty when it did not say.
     pub lang: String,
@@ -325,7 +412,28 @@ fn source_url(stream: &JfStream, ext: &str) -> Result<String, CueError> {
 /// Decide whether the selected subtitle can be transported to the URI renderer,
 /// and as what. Pure: the session fetches the planned [`CueSource`] URL through
 /// the existing client; a refusal there is the session's to map (module doc).
+///
+/// This is [`plan_with_options`] with the local-demux last resort switched
+/// off: the server endpoint is the only transport it ever plans. Any `Err`
+/// means the play declines to the feed path — a URI play never starts without
+/// the subtitle the viewer selected (plan, "Subtitles"; the tests pin this
+/// for every refusal shape).
 pub fn plan(streams: &[JfStream], selection: SubtitleSelection) -> Result<SubtitlePlan, CueError> {
+    plan_with_options(streams, selection, &PlanOptions::default())
+}
+
+/// [`plan`] with explicit options — currently only the local-demux last
+/// resort. When `options.allow_local_demux` is set *and* the server endpoint
+/// cannot deliver an embedded text track, the plan is
+/// [`CueSource::LocalDemux`] over `options.local_file_url` (full-file-read
+/// cost, see [`PlanOptions`]); with the flag off, or without a usable file
+/// URL, the same case stays [`CueError::ExternalUnavailable`]. Every other
+/// case plans identically to [`plan`].
+pub fn plan_with_options(
+    streams: &[JfStream],
+    selection: SubtitleSelection,
+    options: &PlanOptions,
+) -> Result<SubtitlePlan, CueError> {
     let selected = match selection {
         SubtitleSelection::Off => return Err(CueError::ExternalUnavailable),
         SubtitleSelection::Stream(index) => index,
@@ -367,7 +475,27 @@ pub fn plan(streams: &[JfStream], selection: SubtitleSelection) -> Result<Subtit
                 .as_deref()
                 .is_some_and(|u| !u.trim().is_empty());
             if !stream.is_external && !stream.supports_external_stream && !has_delivery {
-                return Err(CueError::ExternalUnavailable);
+                // The primary endpoint cannot deliver this embedded text
+                // track (the server says so itself). The local demux is the
+                // last resort only, behind the explicit flag, at the cost of
+                // a full-file read (plan v2 §7); without the flag — or
+                // without the session-supplied file URL — this stays a
+                // decline to the feed path, never a silent subtitle-less play.
+                if !options.allow_local_demux {
+                    return Err(CueError::ExternalUnavailable);
+                }
+                let Some(file_url) = options
+                    .local_file_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                else {
+                    return Err(CueError::ExternalUnavailable);
+                };
+                return Ok(plan_with(CueSource::LocalDemux {
+                    url: file_url.to_string(),
+                    stream_index: stream.index,
+                    kind: DemuxKind::Text,
+                }));
             }
             let url = source_url(stream, ext)?;
             Ok(plan_with(if is_ass {
@@ -538,8 +666,16 @@ fn hms_to_ms(s: &str) -> Option<u64> {
         .checked_add(frac_ms)
 }
 
-/// The cues due at `t_ms`, in slice order, overlaps included: a cue is due
-/// when `start_ms <= t_ms < end_ms` (start inclusive, end exclusive).
+/// The cues due at the sampled instant `t_ms`, in slice order, overlaps
+/// included: a cue is due when `start_ms <= t_ms < end_ms` (start inclusive,
+/// end exclusive).
+///
+/// `t_ms` is a *sampled* playhead — interpolated from `currentTime` with a
+/// ceiling, frozen on pause/buffering/seek, re-anchored after a seek (see the
+/// module doc's clock contract) — not a continuous clock reading. This
+/// function assumes no continuity between polls: after a seek lands, the
+/// caller discards the frame rendered at the old anchor and simply asks
+/// again at the new sample.
 pub fn cues_at<'a>(cues: &'a [Cue], t_ms: u64) -> impl Iterator<Item = &'a Cue> {
     cues.iter()
         .filter(move |c| c.start_ms <= t_ms && t_ms < c.end_ms)
@@ -551,6 +687,14 @@ pub fn cues_at<'a>(cues: &'a [Cue], t_ms: u64) -> impl Iterator<Item = &'a Cue> 
 /// or before zero after the shift is dropped, a cue straddling zero starts at
 /// zero. Order is preserved. (The ASS renderer does not use this: it reads
 /// `UriClock` directly and libass owns its event times.)
+///
+/// With a sampled clock (module doc) a seek re-anchors rather than shifting:
+/// after `seekDone` + the first `currentTime`, samples come from the new
+/// anchor and the frame rendered at the old one is invalidated. This helper
+/// is for callers holding cue times in the *pre-seek* timeline (a retained
+/// text/bitmap set): shifting them by the seek delta puts them on the new
+/// anchor's timeline before the next sampled [`cues_at`] poll. It performs
+/// no interpolation across the jump.
 pub fn rebase_after_seek(cues: &[Cue], delta_ms: i64) -> Vec<Cue> {
     let shift = |t: u64| -> i64 {
         i64::try_from(t).unwrap_or(i64::MAX).saturating_add(delta_ms)
@@ -765,6 +909,73 @@ mod tests {
             plan(&[s], SubtitleSelection::Stream(2)),
             Err(CueError::ExternalUnavailable)
         );
+    }
+
+    #[test]
+    fn local_demux_is_last_resort_behind_explicit_flag() {
+        // Plan v2 §7: the server endpoint is primary, embedded included; the
+        // local demux exists only behind the flag, at full-file-read cost,
+        // and its cues stay tagged by the Jellyfin Index, not a demux ordinal.
+        let mut s = stream(8, "ass");
+        s.supports_external_stream = false;
+        let streams = vec![s];
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Stream(8)),
+            Err(CueError::ExternalUnavailable),
+            "the default plan never demuxes locally"
+        );
+        let flag_no_url = PlanOptions {
+            allow_local_demux: true,
+            local_file_url: None,
+        };
+        assert_eq!(
+            plan_with_options(&streams, SubtitleSelection::Stream(8), &flag_no_url),
+            Err(CueError::ExternalUnavailable),
+            "flag on but no session file URL: still a decline, never a guessed URL"
+        );
+        let file_url = format!("/Videos/{ITEM}/{SOURCE}/stream.mkv");
+        let opts = PlanOptions {
+            allow_local_demux: true,
+            local_file_url: Some(file_url.clone()),
+        };
+        let p = plan_with_options(&streams, SubtitleSelection::Stream(8), &opts).unwrap();
+        assert_eq!(p.stream_index, 8, "tagged by the Jellyfin Index");
+        assert_eq!(
+            p.source,
+            CueSource::LocalDemux {
+                url: file_url,
+                stream_index: 8,
+                kind: DemuxKind::Text,
+            }
+        );
+    }
+
+    #[test]
+    fn unobtainable_selection_declines_to_feed_not_silent_loss() {
+        // Plan, "Subtitles" + v2 §7: a selected subtitle we cannot obtain
+        // declines the play to the feed path. There is no Ok shape without a
+        // cue source, so `plan` must refuse every unobtainable selection —
+        // the session's decline is driven by exactly this Err.
+        let mut drop = stream(1, "ass");
+        drop.delivery_method = Some("Drop".into());
+        let mut burn = stream(2, "ass");
+        burn.delivery_method = Some("Encode".into());
+        let mut no_ext = stream(3, "ass");
+        no_ext.supports_external_stream = false;
+        let cases: Vec<(Vec<JfStream>, SubtitleSelection)> = vec![
+            (vec![drop], SubtitleSelection::Stream(1)),
+            (vec![burn], SubtitleSelection::Stream(2)),
+            (vec![no_ext], SubtitleSelection::Stream(3)),
+            (vec![stream(4, "ttml")], SubtitleSelection::Stream(4)),
+            (vec![stream(5, "ass")], SubtitleSelection::Off),
+            (vec![stream(5, "ass")], SubtitleSelection::Stream(99)),
+        ];
+        for (streams, selection) in cases {
+            assert!(
+                plan(&streams, selection).is_err(),
+                "selection {selection:?} must decline to feed, not start without subtitles"
+            );
+        }
     }
 
     #[test]
