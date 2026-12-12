@@ -199,6 +199,16 @@ URI is offered only when **all** hold: opt-in on; the play is a direct play of t
 offered only where the TV's demuxer carries it (MKV from webOS 10.3, or non-MKV). Audio and subtitle
 counts are **not** gates any more — that is the point of this work.
 
+**The target set is a rooted TV with `dts_restore_plus` installed**, and the owner accepts that the
+opt-in is the whole of the safety story. So the patch is a documented prerequisite, not a gate: the
+presence of the patch (`avdec_truehd` / `adecswitch` / `avdec_dca` above zero in `gstcool.conf`, or a
+`TRUEHD` row in the device table — this repository already parses both, `devcaps.rs:680-716`) is used
+to word the setting and to write one diagnostics line (`audio: dts_restore detected=yes|no`), and for
+nothing else. A stock set is not protected from the opt-in and does not need to be: without the patch
+the TV's own player simply answers what it always answered, and the play looks exactly like a feed
+play with a possibly silent track — which is why the switch carries the same caution text `Direct
+Play` uses when forced.
+
 ## Handoff
 
 At most one handoff per play, from URI to feed, at the current position, after the service is
