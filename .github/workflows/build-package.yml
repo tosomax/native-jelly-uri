@@ -112,6 +112,7 @@ jobs:
           FLAVOR: ${{ inputs.flavor }}
           TELEMETRY: ${{ inputs.telemetry }}
           HOMEBREW_MANIFEST: ${{ inputs.homebrew-manifest }}
+          SENTRY_UPLOAD: ${{ inputs.sentry-upload }}
         run: |
           set -euo pipefail
           case "$FLAVOR" in
@@ -127,6 +128,19 @@ jobs:
           # not track. Caught here rather than left to fail later on a stray file mismatch.
           if [ "$HOMEBREW_MANIFEST" = true ] && [ "$FLAVOR" != stable ]; then
             echo "::error::homebrew-manifest is only meaningful for flavor: stable, got '$FLAVOR'"
+            exit 1
+          fi
+          # `sentry-upload: false` is only coherent for a build that CANNOT send
+          # (telemetry: none). A build compiled WITH a credential pair but with
+          # the debug-file upload skipped would report crashes nobody can
+          # symbolicate — and a caller could select that combination for a
+          # publishing build by mistake and ship it silently. Refuse it here,
+          # with the other incoherent input pairs, rather than letting the
+          # (skipped) upload step be the only evidence. The reciprocal
+          # (telemetry: none with sentry-upload: true) stays allowed: it fails
+          # closed on the missing token at the upload step, which is safe.
+          if [ "$SENTRY_UPLOAD" = false ] && [ "$TELEMETRY" != none ]; then
+            echo "::error::sentry-upload: false is only valid with telemetry: none, got telemetry '$TELEMETRY' — a build that reports telemetry must upload its debug files, or be built with no telemetry pair at all"
             exit 1
           fi
 
