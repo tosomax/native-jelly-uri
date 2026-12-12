@@ -268,6 +268,68 @@ plainly. The verdict is built from the **played file + declaration chain**:
 | (a) FAIL with a codec name + same file previously bypassed | LG re-mixed (policy rewrite / Auto mode / eARC retrain) |
 | `multich` present + label `pcm` + no carrier lines in lgroute | decoded-PCM path by design, not a failure |
 
+### (d) New measures M1/M2 — markers from inside a jail, and the sound-output service
+
+Two questions that the root-side marker/sndout evidence above cannot answer on
+its own. `tools/dts-verify.sh` now ends its block with them; neither installs
+nor modifies anything.
+
+**M1 — are the patch markers visible from an app jail?** The script lists
+`ls -la /var/lib/webosbrew/dts25/` and `ls -la /run/dts25/` (when present),
+then, for up to 10 apps under `/var/palm/jail/*/` (names truncated), checks
+whether `…/var/lib/webosbrew/dts25/` exists at the jail path and holds the
+same file *names* as the global marker root. No symlink is followed, nothing
+is descended more than the one marker level, and no file contents are read —
+names only. Per app it prints `jail=<appid> markers=visible|absent|no-mount`:
+
+| Per-app reading | Meaning |
+|---|---|
+| `visible` | the jail-path marker directory exists and holds the same names as the global root: a bind/mount exposes the markers into this jail |
+| `absent` | the jail-path directory exists but its name set differs (empty, or missing markers): the path is there, the markers are not |
+| `no-mount` | no `var/lib/webosbrew/dts25/` at the jail path at all — or a symlink in the way, which the script refuses to follow: nothing exposes the markers into this jail |
+
+and closes with one interpreted line, `m1: markers_from_jail=yes|no|partial
+basis=checked=<n>,visible=<n>,absent=<n>,no-mount=<n>,global=<state>`:
+
+| `m1` verdict | Means | Implies for `dts_support` (plan v5, D5) |
+|---|---|---|
+| `yes` | every checked jail shows the markers (`visible`) | the snapshot/marker fact is readable where the app runs, so `Confirmed` becomes *possible* — still not sufficient: D5 requires every fact (`snapshot`, `sound_output`, `edid`) fresh/readable, `Confirmed` only then |
+| `no` | no checked jail shows them (all `absent`/`no-mount`, or no jail apps checked): root-side markers exist, app-side they do not | `Confirmed` is **impossible**: the snapshot fact is unavailable from inside the jail, so `dts_support` stays `Unknown` (and the engine declines on `Unknown`, per D5) — a perfect root-side marker state must not be read as app-side `PatchPresent`/`Confirmed` |
+| `partial` | some jails `visible`, others not | the verdict is per-app: only a `jail=<this app> markers=visible` line supports readability for that app; for `absent`/`no-mount` apps `Confirmed` is impossible (`Unknown`), and the aggregate `partial` never upgrades a non-visible app |
+
+Stated once, because it bounds every use of M1: the script runs as root
+*outside* any jail, so `visible` is filesystem evidence at the jail's mount
+point (path present, same names) — it is not proof that an in-process open
+succeeds (permissions and mount-namespace timing are not exercised). The
+truth-table consequence stands regardless: **`Confirmed` requires readable
+markers, and readable means readable from the app's jail, not from root.**
+Until M1 says `yes` for the app in question, the snapshot leg of D5's truth
+table can at best be `Unknown`.
+
+**M2 — does the sound-output service answer?** Only when `luna-send` exists
+(`command -v luna-send`), time-bounded like every other service read, the
+script calls `luna-send -n 1 -f luna://com.webos.service.audio/getSoundOutput
+'{}'`; if that yields no accepted reading it falls back to
+`luna://com.webos.audio/getSoundOutput`. Only the `soundOutput` value is
+extracted (accepted only under `"returnValue":true`, the same rule as the
+app's own parser in `platform/src/webos/sound_output.rs`); the raw reply —
+and anything token-shaped in it — is never printed. The line is
+`m2: soundoutput=<value>|no-service|timeout` plus `via=<service that
+answered>`:
+
+| `m2` reading | Meaning |
+|---|---|
+| `soundoutput=<value> via=com.webos.service.audio` | the primary service answered; `<value>` is LG's userspace label (e.g. `external_arc`), the same class of fact as the watcher's `sound-output` line — corroboration of the output routing, never codec-on-the-wire proof (see §5/T9 rules) |
+| `soundoutput=<value> via=com.webos.audio` | only the fallback URI answered; same meaning, and the `via=` records which surface the set actually exposes |
+| `soundoutput=no-service` (`via=none`, or `basis=no-luna-send`) | neither URI produced an accepted reading (or there is no `luna-send`): the `sound_output` fact is unavailable — that feeds D5 `Unknown`, it is not evidence about the audio route itself |
+| `soundoutput=timeout via=<service>` | the call hung past the script's 5 s bound: likewise `Unknown` for that fact, and no retry is attempted in the same run |
+
+For D5 the two measures are complementary legs of the same truth table: M1
+gates the `snapshot` fact (markers readable from the jail ⇒ `Confirmed`
+*reachable*), M2 gates the `sound_output` fact (service answers with a value
+⇒ that leg is fresh; `no-service`/`timeout` ⇒ it is not). A marker-perfect,
+service-silent capture is still `Unknown`, not `Confirmed`.
+
 ## 3. S1 — closed as a fact
 
 **S1 = PASS, recorded 2026-12:** Moonfin (LG pipeline + patch) playing the
@@ -363,6 +425,10 @@ label dropping from `DTS:X` to blank when switching to AC3 is **expected**
 - `getAudioInputProperty` during carrier playback: any negative reading (by
   design it says PCM).
 - `com.webos.audioStatus`: nothing yet — measure before citing.
+- M1 jail visibility: wire state or a `Confirmed` by itself — it gates whether
+  the marker fact is readable from the jail at all (§2(d)); pair it with T2.
+- M2 `soundoutput=` value: codec identity — it is LG's routing label, usable
+  only as the `sound_output` leg of D5's truth table.
 
 ## 6. Questions for the owner (Samsung HW-Q70T is known)
 
@@ -388,9 +454,11 @@ Model questions are obsolete; ask only what changes the measurement:
 with the `dts_route=` verdict line, watcher line + liveness, receiver SADs
 with the watcher's own yes/no/unknown regexes, ALSA eARC words, timestamped
 sndout sections with the bypass/mixed interpretation, gstcool ranks, codec
-table audio rows + bind presence, lgroute.log and legacy-log tails, and the
-`com.webos.audioStatus` TO-MEASURE capture. Every driver/service read is
-timeout-bounded (LG's audio driver can hang); the only file touched is a
+table audio rows + bind presence, lgroute.log and legacy-log tails, the
+`com.webos.audioStatus` TO-MEASURE capture, and the closing M1/M2 measures
+(§2(d): jail visibility of the marker names, and the bounded
+`getSoundOutput` answer with the service that responded). Every
+driver/service read is timeout-bounded (LG's audio driver can hang); the only file touched is a
 scratch file in /tmp, removed on exit.
 
 ## Owner's configuration (measured 2026-12-12)

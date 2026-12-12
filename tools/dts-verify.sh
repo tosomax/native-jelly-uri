@@ -34,8 +34,12 @@ bounded() {
   cat "$o" 2>/dev/null; rm -f "$o"
 }
 
-R=/var/lib/webosbrew/dts25
-U=/run/dts25
+# Env overrides exist only so host tests can point the read-only probes at a
+# fake tree under /tmp; unset on the TV (the normal ssh-as-root run) these are
+# exactly the real paths.
+R=${DTS_VERIFY_R:-/var/lib/webosbrew/dts25}
+U=${DTS_VERIFY_U:-/run/dts25}
+JR=${DTS_VERIFY_JAIL:-/var/palm/jail}
 G=/usr/lib/gstreamer-1.0
 
 echo "=== dts-verify begin ==="
@@ -182,5 +186,95 @@ echo "audioStatus_service=$(bounded fs | grep -o -E '"found":[^,}]*|"success":[^
 astat() { luna-send -n 1 -w 4000 luna://com.webos.audioStatus '{"subscribe":true}' </dev/null 2>/dev/null; }
 echo "audioStatus_raw=$(bounded astat | head -c 300)"
 echo "(record once while playing the DTS:X file and once while playing AC3; diff before use)"
+
+echo "-- M1 jail visibility of the patch markers (names only; no symlink followed) --"
+# This script runs as root OUTSIDE any app jail, so M1 is a filesystem proxy:
+# it never enters a jail and never reads file contents, only names, one level
+# deep inside each candidate directory. It answers whether the bind/mount that
+# would expose the markers inside a jail is present at the jail path.
+if [ -d "$R" ] && [ ! -L "$R" ]; then
+  GSTATE=present
+  echo "ls -la $R:"
+  bounded ls -la "$R"
+  GF=$(bounded ls -1 "$R")
+  [ -z "$GF" ] && GSTATE=empty
+else
+  GSTATE=absent-or-symlink
+  GF=
+  echo "markers_root=absent ($R)"
+fi
+if [ -d "$U" ] && [ ! -L "$U" ]; then
+  echo "ls -la $U:"
+  bounded ls -la "$U"
+else
+  echo "run_markers_root=absent ($U)"
+fi
+NCHK=0; NVIS=0; NABS=0; NNOM=0
+if [ -d "$JR" ] && [ ! -L "$JR" ]; then
+  for jailpath in "$JR"/*; do
+    [ -e "$jailpath" ] || [ -L "$jailpath" ] || continue
+    [ "$NCHK" -lt 10 ] || break
+    [ -d "$jailpath" ] || [ -L "$jailpath" ] || continue
+    appid=$(basename "$jailpath" | cut -c1-48)
+    NCHK=$((NCHK + 1))
+    cand="$jailpath/var/lib/webosbrew/dts25"
+    if [ -L "$jailpath" ] || [ -L "$jailpath/var" ] || [ -L "$jailpath/var/lib" ] || [ -L "$jailpath/var/lib/webosbrew" ] || [ -L "$cand" ]; then
+      st=no-mount; NNOM=$((NNOM + 1))
+    elif [ ! -d "$cand" ]; then
+      st=no-mount; NNOM=$((NNOM + 1))
+    else
+      CF=$(bounded ls -1 "$cand")
+      if [ -n "$GF" ] && [ "$CF" = "$GF" ]; then
+        st=visible; NVIS=$((NVIS + 1))
+      else
+        st=absent; NABS=$((NABS + 1))
+      fi
+    fi
+    echo "jail=$appid markers=$st"
+  done
+fi
+if   [ "$NCHK" -eq 0 ]; then M1=no
+elif [ "$NVIS" -eq "$NCHK" ]; then M1=yes
+elif [ "$NVIS" -eq 0 ]; then M1=no
+else M1=partial; fi
+echo "m1: markers_from_jail=$M1 basis=checked=$NCHK,visible=$NVIS,absent=$NABS,no-mount=$NNOM,global=$GSTATE"
+
+echo "-- M2 getSoundOutput (luna-send only if present; raw reply never printed) --"
+so_primary() { luna-send -n 1 -f luna://com.webos.service.audio/getSoundOutput '{}' </dev/null 2>/dev/null; }
+so_fallback() { luna-send -n 1 -f luna://com.webos.audio/getSoundOutput '{}' </dev/null 2>/dev/null; }
+so_value() {
+  # Same acceptance rule as the app's own parser
+  # (platform/src/webos/sound_output.rs): a bare soundOutput field under
+  # returnValue:false is a refusal, not a reading.
+  printf '%s\n' "$1" | grep -q -E '"returnValue"[[:space:]]*:[[:space:]]*true' || return 0
+  printf '%s\n' "$1" | sed -n 's/.*"soundOutput"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 | tr -cd 'A-Za-z0-9_-'
+}
+if ! command -v luna-send >/dev/null 2>&1; then
+  echo "m2: soundoutput=no-service basis=no-luna-send"
+else
+  SO1=$(bounded so_primary)
+  case "$SO1" in
+    *"(timed out after"*)
+      echo "m2: soundoutput=timeout via=com.webos.service.audio" ;;
+    *)
+      V=$(so_value "$SO1")
+      if [ -n "$V" ]; then
+        echo "m2: soundoutput=$V via=com.webos.service.audio"
+      else
+        SO2=$(bounded so_fallback)
+        case "$SO2" in
+          *"(timed out after"*)
+            echo "m2: soundoutput=timeout via=com.webos.audio" ;;
+          *)
+            V=$(so_value "$SO2")
+            if [ -n "$V" ]; then
+              echo "m2: soundoutput=$V via=com.webos.audio"
+            else
+              echo "m2: soundoutput=no-service via=none"
+            fi ;;
+        esac
+      fi ;;
+  esac
+fi
 
 echo "=== dts-verify end ==="
