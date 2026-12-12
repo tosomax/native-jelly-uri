@@ -3,10 +3,15 @@
 //! The service sends `currentTime` about once a second and nothing while paused. Two
 //! readings of that stream are kept apart, because they answer to different readers:
 //!
-//! * [`UriClock::confirmed_ms`] — the last sample the service actually sent (and this
+//! * [`Clock::confirmed_ms`] — the last sample the service actually sent (and this
 //!   clock accepted). This is what is reported to Jellyfin: never an interpolation.
-//! * [`UriClock::now_ms`] — the interpolated playhead for the subtitle renderer:
+//! * [`Clock::now_ms`] — the interpolated playhead for the subtitle renderer:
 //!   `last_ms + (mono − t)` from the anchor, monotonic within an epoch.
+//!
+//! The facts are private behind this type (v5 D2): the only way in for a sample is
+//! [`Clock::publish_confirmed`], which rejects a stale epoch — a late URI callback
+//! from before a seek (or after a release and reset) cannot publish into facts the
+//! feed has already taken over.
 //!
 //! The epoch rules (all measured service behaviour, plan v3):
 //!
@@ -23,8 +28,9 @@
 //!   re-anchor and log it.
 //!
 //! Duration never comes from this clock: it is the route's runtime / `sourceInfo`, set
-//! by the caller. Pure apart from the event-log lines the stale/reload rules require;
-//! every entry point takes the caller's monotonic `now_ms`.
+//! by the caller. The stale/reload transitions emit the debug-only D16 lines through
+//! the closed serializer (`diag`), gated to devtrigger builds; every entry point
+//! takes the caller's monotonic `now_ms`.
 
 /// Staleness ceiling: interpolation runs at most this far past the last sample.
 pub const STALE_CEILING_MS: u64 = 2_000;
@@ -37,7 +43,7 @@ pub const RELOAD_BACKWARD_MS: i64 = 2_000;
 
 /// The epoch-based playback clock of one URI play.
 #[derive(Clone, Debug, Default)]
-pub struct UriClock {
+pub struct Clock {
     /// Interpolation anchor `(pos_ms, mono_ms)` the running estimate extrapolates from.
     anchor: Option<(u64, u64)>,
     /// Monotonic time of the last accepted sample (the slew cap's basis).
@@ -62,9 +68,14 @@ pub struct UriClock {
     /// re-anchor), so a cue frame rendered against the old anchor is invalidated.
     generation: u64,
     epoch: u64,
+    /// Samples discarded because they predated the attributed `seekDone` in the
+    /// current seek — the T11 `discarded=` evidence. Reset by `begin_seek`.
+    discarded: u64,
+    /// The session's attempt number, for the D16 lines.
+    attempt: u64,
 }
 
-impl UriClock {
+impl Clock {
     pub fn new() -> Self {
         Self::default()
     }
@@ -79,8 +90,39 @@ impl UriClock {
         self.confirmed
     }
 
+    /// [`confirmed_ms`](Self::confirmed_ms) in nanoseconds, for `SHARED.playpos_ns`.
+    pub fn confirmed_ns(&self) -> Option<i64> {
+        self.confirmed.map(|ms| (ms as i64).saturating_mul(1_000_000))
+    }
+
+    /// [`now_ms`](Self::now_ms) in nanoseconds, for HUD/subtitle readers.
+    pub fn display_ns(&mut self, now_ms: u64) -> Option<i64> {
+        self.now_ms(now_ms).map(|ms| (ms as i64).saturating_mul(1_000_000))
+    }
+
+    /// Publish a confirmed sample for `epoch`. A stale epoch (a late callback from
+    /// before a seek turned the epoch over, or from a released session) is rejected
+    /// and changes nothing; the current epoch's sample goes through the normal
+    /// slew/snap/discarding rules. Returns whether the epoch was current.
+    pub fn publish_confirmed(&mut self, epoch: u64, service_ms: u64, now_ms: u64) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        self.on_current_time(service_ms, now_ms);
+        true
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Samples discarded in the current seek for predating its `seekDone`.
+    pub fn discarded(&self) -> u64 {
+        self.discarded
+    }
+
+    pub fn set_attempt(&mut self, attempt: u64) {
+        self.attempt = attempt;
     }
 
     /// Bumped on every discontinuous anchor move (snap, seek epoch, resume re-anchor).
@@ -109,15 +151,22 @@ impl UriClock {
         }
         let (pos, at) = self.anchor?;
         let elapsed = now_ms.saturating_sub(at);
-        if self.playing && elapsed > STALE_CEILING_MS && !self.stale_logged {
-            self.stale_logged = true;
-            nj_base::eventlog::log("uri: clock stale (no currentTime for over 2s); playhead frozen");
-        }
         let estimate = if self.playing {
             pos.saturating_add(elapsed.min(STALE_CEILING_MS))
         } else {
             pos
         };
+        if self.playing && elapsed > STALE_CEILING_MS && !self.stale_logged {
+            self.stale_logged = true;
+            #[cfg(feature = "devtriggers")]
+            nj_platform::tv::uri::diag::UriDiag::Clock {
+                attempt: self.attempt,
+                outcome: nj_platform::tv::uri::diag::ClockOutcome::Frozen,
+                pos_ms: estimate,
+                drift_ms: elapsed,
+            }
+            .emit();
+        }
         self.floor = self.floor.max(estimate);
         Some(self.floor)
     }
@@ -136,6 +185,7 @@ impl UriClock {
     /// always; the anchor follows by slew / half-step / snap as above.
     pub fn on_current_time(&mut self, service_ms: u64, now_ms: u64) {
         if self.seek_pending.is_some() && !self.awaiting_first_sample {
+            self.discarded = self.discarded.saturating_add(1);
             return; // pre-seekDone sample of the old epoch: discarded
         }
         if self.frozen.is_some() && !self.awaiting_first_sample && !self.reanchor_on_next_sample {
@@ -159,9 +209,14 @@ impl UriClock {
                 let predicted = self.estimate_at(now_ms);
                 let err = i128::from(service_ms) - i128::from(predicted);
                 if err < -(RELOAD_BACKWARD_MS as i128) {
-                    nj_base::eventlog::log(
-                        "uri: clock re-anchored (service reload: position moved backwards)",
-                    );
+                    #[cfg(feature = "devtriggers")]
+                    nj_platform::tv::uri::diag::UriDiag::Clock {
+                        attempt: self.attempt,
+                        outcome: nj_platform::tv::uri::diag::ClockOutcome::Rewind,
+                        pos_ms: service_ms,
+                        drift_ms: err.unsigned_abs() as u64,
+                    }
+                    .emit();
                     self.anchor = Some((service_ms, now_ms));
                     self.floor = service_ms;
                     self.generation = self.generation.saturating_add(1);
@@ -195,6 +250,14 @@ impl UriClock {
     /// frozen spot now, and the first `currentTime` after this re-anchors by snap.
     pub fn on_playing(&mut self, now_ms: u64) {
         if let Some(frozen) = self.frozen.take() {
+            #[cfg(feature = "devtriggers")]
+            nj_platform::tv::uri::diag::UriDiag::Clock {
+                attempt: self.attempt,
+                outcome: nj_platform::tv::uri::diag::ClockOutcome::Resumed,
+                pos_ms: frozen,
+                drift_ms: 0,
+            }
+            .emit();
             self.anchor = Some((frozen, now_ms));
             self.floor = frozen;
             self.reanchor_on_next_sample = true;
@@ -231,6 +294,7 @@ impl UriClock {
     /// A seek was sent: open the pending epoch. Until the attributed `seekDone`, every
     /// sample is discarded and the target is reported.
     pub fn begin_seek(&mut self, target_ms: u64) {
+        self.discarded = 0;
         self.seek_pending = Some(target_ms);
         self.awaiting_first_sample = false;
         self.frozen = None;
@@ -246,12 +310,15 @@ impl UriClock {
     }
 }
 
+/// Backwards-compatible name for the session that predates D2's `Clock`.
+pub type UriClock = Clock;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn playing_at(pos: u64, mono: u64) -> UriClock {
-        let mut clock = UriClock::new();
+    fn playing_at(pos: u64, mono: u64) -> Clock {
+        let mut clock = Clock::new();
         clock.on_current_time(pos, mono);
         clock.on_playing(mono);
         clock
@@ -309,6 +376,7 @@ mod tests {
         assert_eq!(clock.now_ms(100), Some(60_000), "the seek target is reported in flight");
         clock.on_current_time(10_100, 100);
         assert_eq!(clock.confirmed_ms(), Some(10_000), "pre-seekDone sample discarded");
+        assert_eq!(clock.discarded(), 1, "the discard is counted for the T11 line");
         clock.on_seek_done();
         assert_eq!(clock.epoch(), 1);
         assert!(clock.awaiting_anchor());
@@ -352,8 +420,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_epoch_cannot_publish() {
+        let mut clock = playing_at(10_000, 0);
+        clock.begin_seek(60_000);
+        clock.on_seek_done();
+        assert_eq!(clock.epoch(), 1);
+        assert!(!clock.publish_confirmed(0, 99_000, 100), "epoch 0 is stale after the seek");
+        assert_eq!(clock.confirmed_ms(), Some(10_000));
+        assert!(clock.publish_confirmed(1, 59_500, 200));
+        assert_eq!(clock.confirmed_ms(), Some(59_500));
+        assert_eq!(clock.confirmed_ns(), Some(59_500_000_000));
+    }
+
+    #[test]
     fn seek_done_without_a_seek_is_ignored() {
-        let mut clock = UriClock::new();
+        let mut clock = Clock::new();
         clock.on_seek_done();
         assert_eq!(clock.epoch(), 0);
         assert_eq!(clock.now_ms(0), None);

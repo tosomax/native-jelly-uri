@@ -57,8 +57,9 @@ pub trait ExportedWindow {
     /// set has no exported binding or creation failed. Calling again while one is live
     /// returns the live id.
     fn create(&mut self, mt: &MainThread) -> Option<String>;
-    /// Place the live window for `coded` (see [`placement`]). Returns the sink's verdict.
-    fn place(&mut self, mt: &MainThread, coded: Option<(u32, u32)>) -> bool;
+    /// Place the live window for `coded` (see [`placement`]). Returns the sink's
+    /// verdict (`rv`), which the T4 diagnostic line carries verbatim.
+    fn place(&mut self, mt: &MainThread, coded: Option<(u32, u32)>) -> i32;
     /// Destroy the window this object created. The caller releases only after the bus
     /// release is confirmed (plan: "release the window only after the release is
     /// confirmed"); this verb itself does not check.
@@ -92,21 +93,19 @@ impl ExportedWindow for SinkExportedWindow {
         // sink trait's contract), and it is copied at once.
         let raw = unsafe { sink.create_window(mt) };
         if raw.is_null() {
-            nj_base::eventlog::log("uri: exported window create refused");
             return None;
         }
         let id = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
         if id.is_empty() {
-            nj_base::eventlog::log("uri: exported window create returned an empty id");
             return None;
         }
         self.id = Some(id.clone());
         Some(id)
     }
 
-    fn place(&mut self, mt: &MainThread, coded: Option<(u32, u32)>) -> bool {
+    fn place(&mut self, mt: &MainThread, coded: Option<(u32, u32)>) -> i32 {
         if self.id.is_none() {
-            return false;
+            return 0;
         }
         let p = placement(coded);
         let sink = crate::tv::sink::installed();
@@ -114,10 +113,7 @@ impl ExportedWindow for SinkExportedWindow {
         let rv = unsafe {
             sink.place_window(mt, p.src_w, p.src_h, p.dst_x, p.dst_y, p.dst_w, p.dst_h)
         };
-        if rv == 0 {
-            nj_base::eventlog::log("uri: exported window place refused");
-        }
-        rv != 0
+        rv
     }
 
     fn release(&mut self, mt: &MainThread) {
@@ -167,7 +163,7 @@ mod tests {
             self.id = Some("win-fake".into());
             self.id.clone()
         }
-        fn place(&mut self, _mt: &MainThread, coded: Option<(u32, u32)>) -> bool {
+        fn place(&mut self, _mt: &MainThread, _coded: Option<(u32, u32)>) -> i32 {
             self.placed.push(placement(coded));
             true
         }
@@ -191,7 +187,7 @@ mod tests {
             released: false,
         };
         assert_eq!(window.create(&mt).as_deref(), Some("win-fake"));
-        assert!(window.place(&mt, Some((1920, 1040))));
+        assert_eq!(window.place(&mt, Some((1920, 1040))), 1);
         assert_eq!(window.placed[0].src_h, 1040);
         window.release(&mt);
         assert!(window.released);
@@ -206,7 +202,7 @@ mod tests {
         let mt = unsafe { MainThread::assume() };
         let mut window = SinkExportedWindow::new();
         assert_eq!(window.create(&mt), None);
-        assert!(!window.place(&mt, None));
+        assert_eq!(window.place(&mt, None), 0);
         window.release(&mt);
     }
 }

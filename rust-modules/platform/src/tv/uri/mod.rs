@@ -15,15 +15,21 @@
 //! for the settings text, reusing `devcaps`' existing parser.
 
 pub mod client;
+pub mod diag;
 pub mod protocol;
 pub mod window;
 
 pub use client::{
-    ladder_decide, ClientError, ClientPhase, DefaultTransport, Inbound, LadderStep, Ls2Transport,
+    ladder_decide, ClientError, ClientPhase, DefaultTransport, HostUriMedia, Inbound, LadderStep,
+    UriMedia,
     Outcome, RequestId, SessionId, Shape, TransportError, UriClient, RUNGS,
 };
+pub use diag::{
+    codec_class_token, container_token, descriptor_token, handoff_reason, next_attempt,
+    video_token, ExpectationBasis, Reason, RefusalCode, SoundOut, Stage, UriDiag,
+};
 pub use protocol::{
-    build_load, decode, media_payload, method_uri, notify_foreground_payload, scrub_text,
+    build_load, decode, media_payload, method_uri, scrub_text,
     seek_payload, select_track_payload, subscribe_payload, Decoded, MediaId, ServiceTrack,
     TrackKind, UriEvent, SERVICE,
 };

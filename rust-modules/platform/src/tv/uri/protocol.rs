@@ -162,12 +162,8 @@ pub fn subscribe_payload(media_id: &MediaId) -> String {
     json!({ "mediaId": media_id, "subscribe": true }).to_string()
 }
 
-/// `notifyForeground {"connectionId":M}` — the ACB binding's pre-subscribe step
-/// (plan: "before it on ACB, `notifyForeground` with `connectionId`"). The exported
-/// binding does not send it.
-pub fn notify_foreground_payload(media_id: &MediaId) -> String {
-    json!({ "connectionId": media_id }).to_string()
-}
+// PLAN-DEVIATION (v5 D6): the ACB binding is deleted in v1 — no `notifyForeground`
+// builder exists here any more; webOS 25 (exported window) declines ACB at preflight.
 
 /// `play` / `pause` / `unload` all take exactly `{"mediaId":M}`.
 pub fn media_payload(media_id: &MediaId) -> String {
@@ -584,10 +580,6 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&subscribe_payload(&id)).unwrap(),
             json!({"mediaId":"m1","subscribe":true})
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&notify_foreground_payload(&id)).unwrap(),
-            json!({"connectionId":"m1"})
         );
         assert_eq!(
             serde_json::from_str::<Value>(&seek_payload(&id, 42)).unwrap(),

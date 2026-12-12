@@ -9,7 +9,7 @@
 //! `trackSelected` confirmations, and the close order (Luna `unload` before unregister,
 //! with a ~300 ms linger so the unload flushes) are all the reference implementation's
 //! measured sequences (Plyn's `play-uri` + LS2 worker, GPL-3.0-or-later), adapted to this
-//! repository's transport shape: an injected [`Ls2Transport`] trait, a poll that takes an
+//! repository's transport shape: an injected [`UriMedia`] trait, a poll that takes an
 //! injected monotonic clock, and decoded [`UriEvent`]s out — no worker threads are visible
 //! above this module.
 //!
@@ -21,8 +21,9 @@
 //! `webos::ls2` is — never in host tests, where an injected fake stands in. The deviation
 //! is confined to this file's worker; everything above the trait is safe, pure logic.
 
+use super::diag::{RefusalCode, UriDiag};
 use super::protocol::{
-    build_load, decode, media_payload, notify_foreground_payload, scrub_text, seek_payload,
+    build_load, decode, media_payload, scrub_text, seek_payload,
     select_track_payload, subscribe_payload, MediaId, TrackKind, UriEvent,
 };
 
@@ -66,7 +67,7 @@ impl TransportError {
 /// The LS2 door, injected so the client above it is testable with no bus at all. One
 /// thread owns a session at a time (the client calls every method), and the worker owns
 /// the handle on its own thread.
-pub trait Ls2Transport {
+pub trait UriMedia {
     /// Register as `shape`. The outcome may arrive later as an `Inbound` on request 0
     /// (method `"register"`); a synchronous `Err` is a refusal on the spot.
     fn register(&mut self, shape: Shape) -> Result<SessionId, TransportError>;
@@ -187,7 +188,7 @@ struct PendingTrack {
 
 /// The facade the player session drives: `begin_register` → (window) → `send_load` →
 /// `poll` for events → `play`/`pause`/`seek`/`select_track` → `stop`.
-pub struct UriClient<T: Ls2Transport> {
+pub struct UriClient<T: UriMedia> {
     transport: T,
     phase: ClientPhase,
     phase_since_ms: u64,
@@ -203,15 +204,15 @@ pub struct UriClient<T: Ls2Transport> {
     play_request: Option<RequestId>,
     pause_request: Option<RequestId>,
     subscribed: bool,
-    needs_foreground: bool,
     pending_seek: Option<PendingSeek>,
     pending_tracks: Vec<PendingTrack>,
     last_audio: Vec<super::protocol::ServiceTrack>,
     last_source_tracks: Vec<super::protocol::ServiceTrack>,
+    attempt: u64,
     queued_error: Option<UriEvent>,
 }
 
-impl<T: Ls2Transport> UriClient<T> {
+impl<T: UriMedia> UriClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
@@ -229,11 +230,11 @@ impl<T: Ls2Transport> UriClient<T> {
             play_request: None,
             pause_request: None,
             subscribed: false,
-            needs_foreground: false,
             pending_seek: None,
             pending_tracks: Vec::new(),
             last_audio: Vec::new(),
             last_source_tracks: Vec::new(),
+            attempt: 0,
             queued_error: None,
         }
     }
@@ -283,15 +284,15 @@ impl<T: Ls2Transport> UriClient<T> {
     }
 
     /// Start the ladder: register the first rung. `url` is the Jellyfin direct-play URL;
-    /// it is held only until a `load` is accepted, then dropped. `needs_foreground` is
-    /// the ACB binding's `notifyForeground` step (false on the exported binding).
+    /// it is held only until a `load` is accepted, then dropped.
     pub fn begin_register(
         &mut self,
         url: String,
         app_id: String,
-        needs_foreground: bool,
+        attempt: u64,
         now_ms: u64,
     ) {
+        self.attempt = attempt;
         self.tried.clear();
         self.session = None;
         self.shape = None;
@@ -308,7 +309,6 @@ impl<T: Ls2Transport> UriClient<T> {
         self.queued_error = None;
         self.url = Some(url);
         self.app_id = app_id;
-        self.needs_foreground = needs_foreground;
         self.set_phase(ClientPhase::Registering, now_ms);
         self.register_next(now_ms);
     }
@@ -325,7 +325,14 @@ impl<T: Ls2Transport> UriClient<T> {
                         self.set_phase(ClientPhase::Registering, now_ms);
                         return;
                     }
-                    Err(_err) => {
+                    Err(err) => {
+                        UriDiag::Register {
+                            attempt: self.attempt,
+                            ok: false,
+                            rung: shape.label(),
+                            code: Some(refusal_code_of(&err)),
+                        }
+                        .emit();
                         self.tried.push(Outcome::Refused);
                     }
                 },
@@ -522,24 +529,12 @@ impl<T: Ls2Transport> UriClient<T> {
             return;
         };
         self.subscribed = true;
-        if self.needs_foreground {
-            let request = self.alloc();
-            if self
-                .transport
-                .call(session, request, "notifyForeground", &notify_foreground_payload(&media))
-                .is_err()
-            {
-                nj_base::eventlog::log("uri: notifyForeground not sent");
-            }
-        }
         let request = self.alloc();
         if self
             .transport
             .call(session, request, "subscribe", &subscribe_payload(&media))
             .is_err()
-        {
-            nj_base::eventlog::log("uri: subscribe not sent");
-        }
+        {}
         let _ = now_ms;
     }
 
@@ -575,13 +570,22 @@ impl<T: Ls2Transport> UriClient<T> {
                 return;
             }
             if message.bus_ok {
+                UriDiag::Register {
+                    attempt: self.attempt,
+                    ok: true,
+                    rung: self.shape.map_or("anon", Shape::label),
+                    code: None,
+                }
+                .emit();
                 self.set_phase(ClientPhase::Registered, now_ms);
             } else {
-                nj_base::eventlog::log(&format!(
-                    "uri: register shape={} refused ({})",
-                    self.shape.map_or("?", Shape::label),
-                    scrub_text(&message.payload)
-                ));
+                UriDiag::Register {
+                    attempt: self.attempt,
+                    ok: false,
+                    rung: self.shape.map_or("anon", Shape::label),
+                    code: Some(refusal_code_of_text(&message.payload)),
+                }
+                .emit();
                 self.tried.push(Outcome::Refused);
                 // The failed worker already released its slot; drop the dead session.
                 self.session = None;
@@ -596,6 +600,13 @@ impl<T: Ls2Transport> UriClient<T> {
             // The call never reached the service, or the worker could not send it.
             if Some(message.request) == self.load_request && self.phase == ClientPhase::Loading {
                 self.load_request = None;
+                UriDiag::Load {
+                    attempt: self.attempt,
+                    ok: false,
+                    ms: Some(now_ms.saturating_sub(self.phase_since_ms)),
+                    code: Some(RefusalCode::Denied),
+                }
+                .emit();
                 self.load_refused(now_ms);
             } else {
                 out.push(UriEvent::Error {
@@ -624,11 +635,16 @@ impl<T: Ls2Transport> UriClient<T> {
         if is_load_reply {
             if decoded.refused() {
                 self.load_request = None;
-                nj_base::eventlog::log(&format!(
-                    "uri: load refused shape={} code={}",
-                    self.shape.map_or("?", Shape::label),
-                    decoded.error_code.unwrap_or(-1)
-                ));
+                UriDiag::Load {
+                    attempt: self.attempt,
+                    ok: false,
+                    ms: Some(now_ms.saturating_sub(self.phase_since_ms)),
+                    code: Some(match decoded.error_code {
+                        Some(code) => RefusalCode::Code(code),
+                        None => RefusalCode::Denied,
+                    }),
+                }
+                .emit();
                 self.load_refused(now_ms);
                 return;
             }
@@ -680,6 +696,13 @@ impl<T: Ls2Transport> UriClient<T> {
             match event {
                 UriEvent::LoadCompleted => {
                     if self.phase == ClientPhase::Loading {
+                        UriDiag::Load {
+                            attempt: self.attempt,
+                            ok: true,
+                            ms: Some(now_ms.saturating_sub(self.phase_since_ms)),
+                            code: None,
+                        }
+                        .emit();
                         self.set_phase(ClientPhase::Loaded, now_ms);
                     }
                     if self.phase == ClientPhase::Loaded {
@@ -798,13 +821,60 @@ impl<T: Ls2Transport> UriClient<T> {
     }
 }
 
+/// The closed code for a transport refusal: -1027 when the hub's words carry it
+/// (the dev-mode role refusal), else the `denied` marker. The hub text itself is
+/// never logged; only this projection is.
+fn refusal_code_of(err: &TransportError) -> RefusalCode {
+    match err {
+        TransportError::Refused(text) => refusal_code_of_text(text),
+        TransportError::Gone => RefusalCode::Denied,
+    }
+}
+
+fn refusal_code_of_text(text: &str) -> RefusalCode {
+    if text.contains("-1027") {
+        RefusalCode::Code(-1027)
+    } else {
+        RefusalCode::Denied
+    }
+}
+
+/// The host simulator's transport (v5 D4): there is no LS2 in the simulator, so every
+/// register is refused and a URI play hands off to feed there — the honest outcome on
+/// a machine with no television pipeline. The device worker is [`WorkerTransport`]
+/// where it exists; tests inject their own fake against the same trait.
+#[derive(Default)]
+pub struct HostUriMedia;
+
+impl UriMedia for HostUriMedia {
+    fn register(&mut self, _shape: Shape) -> Result<SessionId, TransportError> {
+        Err(TransportError::Refused("no LS2 bus in the host simulator".into()))
+    }
+    fn call(
+        &mut self,
+        _session: SessionId,
+        _request: RequestId,
+        _method: &str,
+        _payload: &str,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Gone)
+    }
+    fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+        Vec::new()
+    }
+    fn close(&mut self, _session: SessionId) {}
+    fn released(&self, _session: SessionId) -> bool {
+        true
+    }
+}
+
 /// A transport with no bus behind it: every register is refused. The host configurations
 /// (hostsim, tests) use it, and a build produced anywhere the real worker cannot run
 /// still types — it just hands every play off.
 #[derive(Default)]
 pub struct UnavailableTransport;
 
-impl Ls2Transport for UnavailableTransport {
+impl UriMedia for UnavailableTransport {
     fn register(&mut self, _shape: Shape) -> Result<SessionId, TransportError> {
         Err(TransportError::Refused("ls2 unavailable in this build".into()))
     }
@@ -846,7 +916,7 @@ mod worker {
     //! same symbol shapes this crate's `webos::ls2` already uses. The registration
     //! outlives the play: `unload` is flushed through a ~300 ms linger before unregister,
     //! because uMediaserver unloads a pipeline whose load client leaves the bus.
-    use super::{Inbound, Ls2Transport, RequestId, SessionId, Shape, TransportError};
+    use super::{Inbound, UriMedia, RequestId, SessionId, Shape, TransportError};
     use std::collections::VecDeque;
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_ulong, c_void};
@@ -1177,7 +1247,7 @@ mod worker {
         }
     }
 
-    impl Ls2Transport for WorkerTransport {
+    impl UriMedia for WorkerTransport {
         fn register(&mut self, shape: Shape) -> Result<SessionId, TransportError> {
             if let (Some(session), Some(shared)) = (self.session, &self.shared) {
                 if !shared.is_released() {
@@ -1290,7 +1360,7 @@ mod tests {
         }
     }
 
-    impl Ls2Transport for FakeTransport {
+    impl UriMedia for FakeTransport {
         fn register(&mut self, shape: Shape) -> Result<SessionId, TransportError> {
             self.log.push(format!("register:{}", shape.label()));
             if let Some(result) = self.register_results.pop_front() {
@@ -1328,7 +1398,7 @@ mod tests {
 
     fn begun() -> UriClient<FakeTransport> {
         let mut client = UriClient::new(FakeTransport::default());
-        client.begin_register("http://h/v.mkv?ApiKey=t".into(), "app".into(), false, 0);
+        client.begin_register("http://h/v.mkv?ApiKey=t".into(), "app".into(), 1, 0);
         client
     }
 
@@ -1402,7 +1472,7 @@ mod tests {
         let mut transport = FakeTransport::default();
         transport.register_results.push_back(Err(TransportError::Refused("denied".into())));
         let mut client = UriClient::new(transport);
-        client.begin_register("http://h/v".into(), "app".into(), false, 0);
+        client.begin_register("http://h/v".into(), "app".into(), 1, 0);
         assert_eq!(client.shape(), Some(Shape::Anon));
         assert_eq!(client.transport().log, ["register:named", "register:anon"]);
         client.poll(1);
@@ -1449,7 +1519,7 @@ mod tests {
         transport.register_results.push_back(Err(TransportError::Refused("no".into())));
         transport.register_results.push_back(Err(TransportError::Refused("no".into())));
         let mut client = UriClient::new(transport);
-        client.begin_register("http://h/v".into(), "app".into(), false, 0);
+        client.begin_register("http://h/v".into(), "app".into(), 1, 0);
         assert_eq!(client.phase(), ClientPhase::Failed);
         assert_eq!(client.transport().log, ["register:named", "register:anon"]);
         let events = client.poll(1);
@@ -1463,7 +1533,7 @@ mod tests {
         let mut transport = FakeTransport::default();
         transport.register_results.push_back(Ok(SessionId(9)));
         let mut client = UriClient::new(transport);
-        client.begin_register("http://h/v".into(), "app".into(), false, 0);
+        client.begin_register("http://h/v".into(), "app".into(), 1, 0);
         client.transport().queue_register(false);
         client.poll(1);
         assert_eq!(client.shape(), Some(Shape::Anon));

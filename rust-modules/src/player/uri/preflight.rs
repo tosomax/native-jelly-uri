@@ -68,23 +68,34 @@ pub enum Decline {
 }
 
 impl Decline {
-    /// The token inside `uri: declined (<reason>)`.
+    /// The token inside `uri: declined (<reason>)`, from the closed reason table.
     pub fn reason(&self) -> &'static str {
+        self.closed_reason().wire()
+    }
+
+    /// The closed-table reason (plan diagnostics): the gate vocabulary has no
+    /// video-codec token, so an undecodable codec declines as `not-direct-play` —
+    /// for this television that is what it is.
+    pub fn closed_reason(&self) -> nj_platform::tv::uri::diag::Reason {
+        use nj_platform::tv::uri::diag::Reason;
         match self {
-            Decline::NotOptedIn => "not-opted-in",
-            Decline::NotDirectPlay => "not-direct-play",
-            Decline::Container => "container",
-            Decline::FirmwareUnsupported => "firmware",
-            Decline::UrlNotFetchableByTv => "url-not-tv-fetcheable",
-            Decline::Rate => "rate-not-1x",
-            Decline::AudioEnhancement => "audio-enhancement",
-            Decline::VideoCodec => "video-codec",
-            Decline::DolbyVision => "dolby-vision",
+            Decline::NotOptedIn => Reason::NotOptedIn,
+            Decline::NotDirectPlay => Reason::NotDirectPlay,
+            Decline::Container => Reason::Container,
+            Decline::FirmwareUnsupported => Reason::FirmwareUnproven,
+            Decline::UrlNotFetchableByTv => Reason::OriginUntrusted,
+            Decline::Rate => Reason::Rate,
+            Decline::AudioEnhancement => Reason::Enhancement,
+            Decline::VideoCodec => Reason::NotDirectPlay,
+            Decline::DolbyVision => Reason::DolbyVision,
         }
     }
 
     pub fn log_line(&self) -> String {
-        format!("uri: declined ({})", self.reason())
+        nj_platform::tv::uri::diag::UriDiag::Declined {
+            reason: self.closed_reason(),
+        }
+        .serialize()
     }
 }
 
@@ -102,16 +113,17 @@ pub fn container_extension(container: &str) -> String {
 
 /// Firmware majors on which a URI binding has been shown (plan v2 §5: a table, not an
 /// inference — without a confirmed binding the play is picture-less silence with no
-/// error). Major 4 carries the ACB binding (2.2.3–4.10.0); 5 and 10 carry the exported
-/// window on tester evidence; 6–9 are bracketed between them. Major 11 (webOS 26) is
-/// excluded until a set has run it, as is every unlisted major.
+/// error). Majors 5 and 10 carry the exported window on tester evidence; 6–9 are
+/// bracketed between them. Major 4 is declined in v1 (the ACB binding is deleted,
+/// v5 D6), major 11 (webOS 26) is excluded until a set has run it, as is every
+/// unlisted major.
 ///
 /// PLAN-DEVIATION: the table is inherited from the reference implementation's strata
 /// evidence rather than re-earned here (the plan requires revalidation per major); the
 /// acceptance run on the owner's set (firmware major 10) is that revalidation, and no
 /// other major should be offered until its own run lands.
 pub fn uri_binding_major(major: u32) -> bool {
-    matches!(major, 4..=10)
+    matches!(major, 5..=10)
 }
 
 /// Whether the television's own fetch can be trusted with this origin, from the origin
@@ -243,12 +255,12 @@ mod tests {
         input.origin_tv_trusted = false;
         assert_eq!(check(&input), Err(Decline::UrlNotFetchableByTv));
 
-        for major in [0, 3, 11, 12, 25] {
+        for major in [0, 3, 4, 11, 12, 25] {
             let mut input = permit();
             input.os_major = major;
             assert_eq!(check(&input), Err(Decline::FirmwareUnsupported), "major {major}");
         }
-        for major in [4, 5, 6, 7, 8, 9, 10] {
+        for major in [5, 6, 7, 8, 9, 10] {
             assert!(uri_binding_major(major), "major {major} has shown a binding");
         }
         assert!(!uri_binding_major(11), "webOS 26 / major 11 is unproven: excluded");
