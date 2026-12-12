@@ -1,10 +1,12 @@
 # URI diagnostics: a closed line vocabulary, six failure classes, one log pill
 
-Status: **spec**. Nothing here is built yet; this document is the contract the URI-mode
-implementation must satisfy when it lands in `rust-modules/platform/src/tv/uri/*` and
-`rust-modules/src/player/` (see `docs/uri-engine-plan.md`, whose v4 requirements R1–R8 this serves).
-Written 2026-12-12 against `main`. Every code anchor cited below was verified to exist at the
-stated path; where the research draft cited something that does not exist, §12 records the fix.
+Status: **spec**. The URI engine itself is staged (`rust-modules/src/player/uri/` landed from the
+`uri/audio`, `uri/core`, `uri/subs` lanes; only `tracks.rs` speaks the `uri:` prefix so far — see
+§4's migration note). This document is the contract the rest of the implementation must satisfy.
+Parent design: `docs/uri-engine-plan.md` — the v4 product requirements R1–R8 this serves, and the
+v5 architecture decisions D1–D8 it is aligned with (§13). Written 2026-12-12. Every code anchor
+cited below was verified to exist at the stated path; where the research draft cited something that
+does not exist, §12 records the fix.
 
 Project goal: the owner pastes ≤3 decisive lines per probe (at most one pill of ≤20 lines), and a
 stranger — or the owner himself weeks later — reconstructs the cause without follow-up questions.
@@ -71,7 +73,7 @@ change and the tests of §11 — never ad hoc at a call site.
 | `container` | `mkv mp4 ts m2ts other` | direct-play URL extension class, never the URL |
 | `videoclass` | `h264 hevc av1 vp9 vc1 mpeg2 other` | codec class; DV is a gate reason, not a token |
 | `fmt` (subtitle) | `srt ass vtt pgs vobsub` | |
-| `gate reasons` (T1) | `not-opted-in not-direct-play container rate enhancement dolby-vision firmware-unproven binding-unavailable origin-untrusted pipeline-drops-dts` | |
+| `gate reasons` (T1) | `not-opted-in not-direct-play container rate enhancement dolby-vision firmware-unproven binding-unavailable origin-untrusted pipeline-drops-dts dts-support-unknown` | `pipeline-drops-dts` and `dts-support-unknown` are the v5 D5 tri-state's two decline answers (§13) |
 | `runtime reasons` (T13) | `register-refused window-unconfirmed load-refused map-ambiguous map-count-mismatch map-no-match select-refused audio-mismatch subtitle-unobtainable play-timeout load-timeout seek-timeout service-error network auth-expired clock-lost` | |
 | `rung` | `named anon` | registration ladder |
 | `out` (T15) | `earc optical tv unknown` | sound-output **class**; `rust-modules/platform/src/webos/sound_output.rs` reads `getSoundOutput` (reuse per plan §v2#4) |
@@ -118,8 +120,13 @@ Notes on two rows:
   `unconfirmed after <n>ms; refused (TimedOut)` keeps, verbatim, the spelling an intermediate
   build already emitted, so old logs stay grep-able.
 * **T12 `x<run>`** folds repeats: an identical `(code, stage)` pair occurring again in the same
-  attempt does not add lines — the serializer emits one line with the run length (`x2`, `x3`, …).
+  attempt does not add lines — the serializer emits one line with the run length (`x2`, `x3`, …;
+  the suffix means "≥2 occurrences", it is never written `x1`).
   Consumers grep the line, they do not count them.
+* **v5 D2 tie-in (T11, D16):** `discarded=` counts rejections of the private
+  `Clock::publish_confirmed(epoch, ns)` — a sample whose epoch is stale is dropped, and the drop is
+  a logged fact, not silence. D16 `rewind` is the same coordinator clamping a backwards jump that
+  was not our seek (its `drift=` is how far back the clamp reached).
 
 ### Mapping from the spellings already committed in `docs/uri-engine-plan.md`
 
@@ -130,6 +137,20 @@ keep recognizable spelling, and the T11 tail survives verbatim (see above). Logs
 `uri: exported window placed src=WxH rv=N`, the `tracks map=3 [0->2, 1->0, 2->1]` harness line)
 translate to T7, T4 and T6 `order=` respectively. That mapping is a legend for reading old logs —
 **the grammar in §10 binds new serializations only**; it does not accept old spellings.
+
+### What the tree already emits (migration owed by the implementation PR)
+
+`player/uri/tracks.rs`, the one staged module that logs today, emits its refusals through
+`TrackMapError::as_log_reason` as `uri: declined (audio track count mismatch)`,
+`uri: declined (ambiguous audio tracks)`, `uri: declined (no matching audio track)`, and renders a
+successful map through `describe` as the fragment `tracks map=3 [0->2, 1->0, 2->1]`. These are the
+plan's older free-text vocabulary: the three `declined (…)` strings **fail the T1 grammar** (a
+free-text reason in a closed-token slot), and a map refusal is a T6 outcome, not a T1 gate event.
+The migration is mechanical — `as_log_reason` retires and `map_tracks` results serialize as T6
+`map declined tracks=<n> reason=count-mismatch|ambiguous|no-match [dup=<class/ch>]` (and
+`map ok … order=0>2,1->0…` absorbs `describe`) — and test §11.1 will not compile green until it is
+done. `describe`'s `0->2` arrows become the grammar's `0>2` (one glyph, never the `->` that
+overloads diff reading).
 
 ### Terminal shapes and the reserved meta lines
 
@@ -256,6 +277,7 @@ Token → user phrase (the tests in §11 require this table to stay in sync; phr
 |---|---|
 | `not-opted-in` | (no line — normal behaviour) |
 | `pipeline-drops-dts` | "This TV doesn't accept DTS. The app will play it instead." |
+| `dts-support-unknown` | Info only (v5 D5 declines on Unknown; outcome identical to feed): "The app couldn't confirm this TV passes DTS through. The app will play it instead." |
 | `patch=n` (Settings, R3) | "DTS restore: not detected — the TV will do what it always did." |
 | `firmware-unproven` | Info only: "This TV software hasn't been tested with the TV's player." |
 | `origin-untrusted` | Settings only (R8): "The server address can't be trusted by the TV's player." |
@@ -275,7 +297,8 @@ Token → user phrase (the tests in §11 require this table to stay in sync; phr
 
 ## 9. Probes S1–S7: decisive line and mechanical PASS/FAIL
 
-Probe ids **S1–S7** here are the device-research probes whose fixtures §11 requires. They are a
+Probe ids **S1–S7** here are the device-research probes whose fixtures §11 requires — they are
+the manual sequence the plan's v5 D7 places at tier L5. They are a
 different list from the acceptance table S1–S5 in `docs/uri-engine-plan.md` (v4); keep the two
 apart in test names and issue threads. Every verdict is a numeric/string comparison on the pasted
 line itself — no interpretation.
@@ -300,7 +323,9 @@ Edge cases the harness must expect:
   `none` expectation has no diagnostic value).
 * **Hot switch between identical descriptors**: never attempted → `select skipped
   reason=same-descriptor`.
-* **Two handoffs**: impossible (`uri_tried` latch); if the feed fails after handoff, no second
+* **Two handoffs**: impossible by the v5 D1 type design — handoff permission is a linear
+  `Option<HandoffToken>` consumed on use (the `uri_tried` bool the earlier plan carried is
+  explicitly gone); if the feed fails after handoff, no second
   `uri:` attempt exists — the gate test asserts never two `open` lines for the same item in one
   attempt.
 * **A line that fails the grammar** (serialization bug): debug prints `diag malformed`; stable
@@ -318,7 +343,7 @@ starting `^uri` must match exactly one (or `^uri: declined` / the two `diag` met
 
 ```text
 # ci/uri-log-grammar.txt — one anchored pattern per shape, TAB-separated
-T1	^uri: declined \((not-opted-in|not-direct-play|container|rate|enhancement|dolby-vision|firmware-unproven|binding-unavailable|origin-untrusted|pipeline-drops-dts)\)$
+T1	^uri: declined \((not-opted-in|not-direct-play|container|rate|enhancement|dolby-vision|firmware-unproven|binding-unavailable|origin-untrusted|pipeline-drops-dts|dts-support-unknown)\)$
 T2	^uri#([1-9][0-9]*): open container=(mkv|mp4|ts|m2ts|other) video=(h264|hevc|av1|vp9|vc1|mpeg2|other) audio=([0-9]+) text=([0-9]+)( resume=([0-9]+))?$
 T3	^uri#([1-9][0-9]*): register (ok|refused) rung=(named|anon)( code=(-1027|denied))?$
 T4	^uri#([1-9][0-9]*): window (placed|unconfirmed) step=(create|place|rv0) src=([0-9]+x[0-9]+) rv=(-?[0-9]+)$
@@ -329,7 +354,7 @@ T8	^uri#([1-9][0-9]*): audio (confirmed|mismatch|absent) index=([0-9]+) want=(aa
 T9	^uri#([1-9][0-9]*): subtitle (ok|refused) src=(server|file) fmt=(srt|ass|vtt|pgs|vobsub) code=(http[0-9]{3}|-?[0-9]+) ms=([0-9]+)$
 T10	^uri#([1-9][0-9]*): play (ok|unsolicited|unconfirmed) ms=([0-9]+) pos=([0-9]+|none)$
 T11	^uri#([1-9][0-9]*): control (seek|pause|resume) (done|unconfirmed) target=([0-9]+) got=([0-9]+|none)( ms=([0-9]+))?( discarded=([0-9]+))?( after=[0-9]+ms; refused \(TimedOut\))?$
-T12	^uri#([1-9][0-9]*): service-error code=([0-9]+) stage=(load|subscribe|play|seek|select|unknown)( x[2-9][0-9]*)?$
+T12	^uri#([1-9][0-9]*): service-error code=([0-9]+) stage=(load|subscribe|play|seek|select|unknown)( x(?:[2-9]|[1-9][0-9]+))?$
 T13	^uri#([1-9][0-9]*): handed off \((register-refused|window-unconfirmed|load-refused|map-ambiguous|map-count-mismatch|map-no-match|select-refused|audio-mismatch|subtitle-unobtainable|play-timeout|load-timeout|seek-timeout|service-error|network|auth-expired|clock-lost)\) pos=([0-9]+) waited=([0-9]+) window=(released|quarantined|pending)$
 T14	^uri#([1-9][0-9]*): released (ok|linger-exceeded|quarantined) ms=([0-9]+)$
 T15	^uri#([1-9][0-9]*): expectation audio=((aac|ac3|eac3|dts|dts-hd|dts-x|truehd|mp3|flac|vorbis|opus|pcm|other)|none) basis=patch=(y|n),edid=(y|n),out=(earc|optical|tv|unknown)$
@@ -362,6 +387,10 @@ grep -nEi '(api[_-]?key|token|authorization)=|://' pill.log   # must print nothi
 ---
 
 ## 11. Tests that must exist (the PR that implements this adds them)
+
+All of these assert on **serializer return values**, not on log files read back through the app —
+the v5 D6 list bans "tests on logs" and these are not that; only test 7 consumes committed static
+device captures, which is data, not a live log tail.
 
 1. **`uri_diag_serialization_matches_grammar`** — the full cross product: every template × every
    outcome × optional-field present/absent combinations are constructed and serialized; each line
@@ -416,6 +445,8 @@ above:
 | reason set shared unsplit by T1/T13 | gate reasons can never occur at runtime and vice versa | two disjoint token rows (§3); grammar enforces T1=gate, T13=runtime |
 | `19-probes.md`, `08-uri-spec.md`, "Plyn spec A.4/A.7" | files from the scratch research dir, not this repo | their content that matters (probe table §9, transport drops URL) is inlined with repo-local anchors |
 | `tests/fixtures/uri/`, `ci/uri-log-grammar.txt` | do not exist yet | named as **required deliverables of the implementation PR**, with exact paths |
+| drafted against plan v4, "nothing built yet" | while transferring, plan **v5 (D1–D8)** and the `uri/*` code lanes landed on `main` | status header and §13 align the vocabulary with D1–D7; nothing in v5 invalidated the shapes |
+| code will live in `rust-modules/platform/src/tv/uri/*` (the plan's Licensing section) | the merged implementation is at **`rust-modules/src/player/uri/`** | header cites the real path; §4 records the free-text `declined (…)` strings already emitted there as migration owed |
 
 Also verified as real and cited unchanged: `rust-modules/base/src/eventlog/scrub.rs` with
 `scrub_local` + `CREDENTIAL_PARAMS`/`CREDENTIAL_HEADERS`; `receiver_ready` in
@@ -423,6 +454,36 @@ Also verified as real and cited unchanged: `rust-modules/base/src/eventlog/scrub
 `rust-modules/src/player/pump.rs`; `docs/uri-engine-plan.md`; `docs/lab-diagnostics.md` (the
 lab log path the pill rides out on); `PRIVACY.md` (repository root) and the schema-table test
 `the_privacy_document_carries_the_generated_table` referenced by `schema.rs`.
+
+## 13. Alignment with plan v5 (D1–D8)
+
+The plan gained an architecture section while this document was being transferred; the vocabulary
+is deliberately the observability half of it, with no new facts invented:
+
+* **D1 (session sum type).** The terminal anchor of §6 is the observable twin of exhaustive
+  `teardown`: `released` (T14) is the line `UriSession::stop()` produces, and the "no second
+  handoff" edge is the linear `HandoffToken`, not a boolean.
+* **D2 (Clock epochs).** Already pinned in §4's note: T11 `discarded=` is stale-epoch rejection
+  made visible; D16 `rewind` is the clamped backwards jump.
+* **D3 (primitive events).** Every engine primitive has exactly one line shape, and the `UriDiag`
+  serializer is the only renderer of it: `Loaded`→T5, `TrackConfirmed`→T8, `SeekLanded`→T11,
+  `Position`→T10 `pos=` (continuous only in D17), `EndOfStream`→T14, `Failed`→T12 (then T13/T14).
+  The coordinator chooses **whether and with which closed reason** a line prints; it never writes
+  text.
+* **D5 (tri-state `dts_support`).** The three input facts of the function are exactly T15's
+  `basis=` triple (snapshot→`patch`, `sound_output`→`out`, `edid`→`edid`, and `edid` stays `n`
+  until measured, §5.2). `Unknown` is the new gate token `dts-support-unknown` (§3, §8, grammar
+  T1); the absence of DTS ranking is `pipeline-drops-dts`. `Confirmed` **never** appears in a line:
+  even then T15 prints as `expectation`, because D5's own warning — a heuristic "detected" that
+  lies poisons every report after it — is R7's class-6 rule restated.
+* **D6 (delete, don't keep).** "Tests on logs" is why §11 asserts on serializer outputs; D6's
+  ban on `bool detected` is why the vocabulary has `expectation`/`basis` and no `confirmed` for
+  anything downstream of the set's analog output.
+* **D7 (test pyramid).** The §11 grammar/serialization/pill tests are L0 pure tests and run in the
+  host build; the seven fixture files are static captures (<1 s, L3); the probes of §9 are exactly
+  D7's L5 manual sequence.
+* **D4 (UriMedia on the host simulator).** The serialization corpus of §11.1–§11.2 needs no
+  device; only §11.7's fixture files are device-sourced.
 
 ## CI note for this documentation PR
 
