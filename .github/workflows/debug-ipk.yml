@@ -7,6 +7,13 @@ name: Debug IPK (no Sentry)
 #
 #   gh workflow run debug-ipk.yml --repo tosomax/native-jelly-uri --ref <branch>
 #
+# `workflow_dispatch` through the API requires the workflow file to exist on the
+# DEFAULT branch, so dispatching this file from a feature branch before it lands
+# on main 404s ("workflow not found on the default branch"). The push trigger on
+# `debug-ipk/**` is the pre-merge equivalent — push a branch with that prefix and
+# the same job builds its tip; once this file is on main, plain dispatch (above)
+# is the recipe and the push trigger is simply an opt-in branch convention.
+#
 # Why each line below is what it is (build-package.yml is the authority):
 #   flavor: debug            the developer app id (com.sostk.nativejelly.debug),
 #                            which installs BESIDE a stable install, never over it.
@@ -36,6 +43,8 @@ name: Debug IPK (no Sentry)
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['debug-ipk/**']
 
 permissions:
   contents: read
