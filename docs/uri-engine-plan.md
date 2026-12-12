@@ -370,3 +370,110 @@ audio track in the chosen order, with cues as a WebVTT rendition and the DTS bit
 removes the track-mapping problem, the reordering problem and the overlay dependency in one move. It
 also adds an HTTP server, an index and its own seek semantics to a player that has none — a project of
 its own. It stays on the table if the mapping or the overlay prove unworkable on the device.
+
+## v4 — product requirements (independent product review)
+
+This section supersedes "Acceptance on the owner's set" below. A product-focused review (separate
+model, separate brief) found that the design's weakest point was not the plumbing but **legibility**:
+the feature fails silently, and a silent failure is what makes the owner go back to Moonfin.
+
+**R1 — the active engine is always visible. This is a hard requirement, not a nicety.** On every OSD
+appearance, a badge (`Player: TV` / `Player: app`), and in the Info panel the human reason for a
+decline (Dolby Vision P7, ambiguous track, subtitle unobtainable, patch not detected). Same facts as
+the `uri:` log line, translated: five seconds to answer "URI or feed?" and five to answer "why not?".
+
+**R2 — one switch, not one per format.** The benefit is a property of the file and the preflight knows
+it better than the viewer. In `Video & playback`, worded to name the audio and to promise the
+fallback ("if the TV won't take the file, the app picks up again"), never to promise a bitstream.
+
+**R3 — honesty without paternalism.** Under the switch, a live line `dts_restore: detected / not
+detected`. Not detected: the switch stays available and the line says the TV will do what it always
+did. No gate, no modal, no nagging.
+
+**R4 — degradation rule.** If the viewer would lose receiver passthrough or a subtitle they asked
+for, one non-blocking OSD line, once. If the outcome is identical (AAC stereo, PCM, rate ≠ 1×), degrade
+silently: Info only.
+
+**R5 — no uncertain state without a deadline.** Every timeout ends in a handoff at the current
+position. Perceived budget ≤ ~12 s even through the full registration ladder. Never two handoffs,
+never a spinner that becomes silence.
+
+**R6 — the ten daily behaviours must be indistinguishable from feed**: resume (seek before the first
+play), next episode (full teardown before, quarantine → straight to feed), chapters and skip (bar
+never jumps backwards, landing ±1.5 s), trickplay aligned to the target, audio hot switch (checkmark
+only after verification; a reload is acceptable if position and subtitle survive), subtitle hot
+switch (never a silent blank), long pause (freeze on the event, re-anchor on resume), stop → library
+(no ghost audio, no uMS collision), reporting (confirmed sample only, `ended` with duration from
+`sourceInfo`), HUD identical to feed plus the badge.
+
+**R7 — the muted bitstream is the one undetectable failure.** A partial patch means the app believes
+there is a decoder while the pipeline has none. Prevention is the gate; the diagnostics carry a
+documented "first DTS" check; the app never pretends a detection it cannot make.
+
+**R8 — no accidental lies.** Never a URL with `ApiKey=` in a log; a self-signed HTTPS origin is
+explained in Settings, not as a per-play error.
+
+### Acceptance (replaces the earlier list)
+
+| # | Setup and actions | Must show / hear | Must never |
+|---|---|---|---|
+| S1 | MKV DTS:X, 3 audio tracks, switch on | picture and sound within ~10 s, badge `TV`, **AVR: DTS:X** | restarts, on-screen code, AVR in PCM without telling |
+| S2 | Series with subtitles: long pause, BACK, resume next day, next episode | subtitles in sync, correct resume, episode 2 with no extra taps | burnt progress, a 30 s spinner, silently lost subtitles |
+| S3 | Skip intro, three seeks, language switch while playing | landing ±1.5 s, bar never backwards, ≤2 s of silence at the switch, position kept | restart from 0, a "verified" wrong track, a jumping bar |
+| S4 | LAN unplugged 5 s / server down | one `handed off`, feed resumes ~2 s back, badge plus reason | double audio, URI↔feed bouncing, black silent screen |
+| S5 | Patch off, or Dolby Vision P7 file | normal feed play, truthful Info, Settings says `not detected` | a lying badge, a crash, believing passthrough is there |
+
+**Three defects that would make the owner abandon the feature**: (1) a failure not diagnosable in
+five seconds on screen; (2) having to reason per file because preflight refuses the obvious; (3)
+losing one of the ten daily behaviours — the DTS:X badge on the receiver does not pay for an evening
+of friction.
+
+## v5 — architecture decisions (maintenance review)
+
+**D1. One live session, as a sum type.** `enum Session { Feed(Engine), Uri(UriSession) }` in the
+adapter. No `kind` flag and no `uri_tried: bool` beside it: the type is the state. `teardown` matches
+exhaustively and calls `UriSession::stop()` before every early return (today's `if !pa.is_live() … return`
+would skip the unload). The handoff permission is a **linear token** (`Option<HandoffToken>`,
+consumed), not a boolean.
+
+**D2. `SHARED` is not "one writer per field".** `playpos_ns` already has four writers
+(`mod.rs:2386`, `engine.rs:2050/2062/5196`, `pump.rs:1681`). The sum type removes the *simultaneous*
+race but not the *temporal* one: a URI callback arriving after the release would publish into a
+`SHARED` the feed has already reset. So the clock facts become private behind
+`Clock { confirmed_ns, display_ns, epoch }`, with `publish_confirmed(epoch, ns)` that rejects a stale
+epoch. `confirmed` is what is reported to Jellyfin and what `ended` uses; `display` is the
+interpolated value the HUD and subtitles read. Tests: a stale sample is rejected; a backwards jump
+with no seek of ours is clamped; `confirmed` is never interpolated; `ended` requires a duration.
+
+**D3. The engines emit primitives; the coordinator owns behaviour.** `Loaded`, `Position`,
+`SeekLanded`, `TrackConfirmed`, `EndOfStream`, `Failed`. One coordinator owns resume, episode end,
+seek landing tolerance, track confirmation, stop and reporting, so the two engines cannot drift. The
+feed's assumptions are isolated behind narrow seams: `PositionSource` (PTS at 5 Hz vs `currentTime`
+at ~1 Hz), `PictureEvidence` (presented frame vs `videoInfo`, which is not proof of a picture),
+`MediaFacts` (demux vs `sourceInfo`), `SeekMechanism` (in-place keyframe vs attributed `seekDone`),
+`TrackIntent` (demux reload vs `selectTrack`), `CueSource`.
+
+**D4. Keep URI alive without hardware.** A `UriMedia` trait injected into the state machine, with
+`HostUriMedia` built on the **existing host simulator** and 3–5 cleaned device event fixtures. The
+state machine stays pure and runs on a laptop. Do not build a GStreamer simulator: fake LS2 only.
+
+**D5. DTS support is one pure tri-state function.** R7 implemented as
+`dts_support(snapshot, sound_output, edid) -> {Unknown, PatchPresent, PipelineDtsRanked, Confirmed}`,
+with `Confirmed` only when every fact is fresh; the UI shows the tri-state with its reason, and the
+engine declines on `Unknown`. Fixtures cover `gstcool.conf` and the device table, partial patches
+included. R7 done badly is the worst debt in this design: a heuristic "detected" that lies poisons
+every report after it.
+
+**D6. Delete, don't keep.** The ACB path in URI v1 (webOS 25 declines it), the async facade, local
+subtitle demux as a default, Plyn fixtures, and the local remux. Do not build: engine traits with
+no-op defaults, a second reporter or a second clock, a TV-pipeline simulator, `bool detected` as a
+heuristic, per-phase timers, compile-time features for URI, per-engine copies of resume/report/HUD/
+subtitles, or tests on logs / mocked JSON / slept timeouts.
+
+**D7. Test pyramid that fits a 6–9 minute CI.** L0 ~150–200 pure tests (<1 s); L1 8–12 host-simulator
+scenarios (2–4 s); L2 12–15 Feed/Uri conformance scenarios run on both engines (<1 s); L3 3–5 fixtures
+(<1 s). Cost: +20–40 s on `quick.yml`, +1–2 min on CI. L4 (FFmpeg) stays where it is; L5 is the
+manual S1–S7 sequence plus the ten daily behaviours, once per milestone.
+
+**D8. Conformance is a suite, not a habit.** The same sequence (start → seek → track change → end of
+stream → stop) is executed against Feed and Uri; a refactor that breaks one engine fails the suite.
