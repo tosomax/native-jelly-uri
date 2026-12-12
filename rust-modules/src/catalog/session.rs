@@ -637,6 +637,10 @@ pub struct Session {
     /// at the default like [`Session::skip_interval`].
     #[serde(default, deserialize_with = "de_soft_dts_passthrough", skip_serializing_if = "is_default_dts_passthrough")]
     pub(crate) dts_passthrough: DtsPassthrough,
+    /// **Play through the TV's own player** — see [`UriEngine`]. Install-wide, skipped at
+    /// the default like [`Session::dts_passthrough`].
+    #[serde(default, deserialize_with = "de_soft_uri_engine", skip_serializing_if = "is_default_uri_engine")]
+    pub(crate) uri_engine: UriEngine,
     /// **Dolby TrueHD to a receiver unconverted** (MAT over HBR). `None` until the owner sets it,
     /// and then it follows [`Session::dts_passthrough`]: before the two were split (issue #50) one
     /// setting covered both formats, so an install that turned it on keeps TrueHD on too.
@@ -768,6 +772,8 @@ struct CanonicalSessionPreferences {
     instant_dpad_seeking: InstantDpadSeeking,
     #[serde(default, deserialize_with = "de_soft_dts_passthrough", skip_serializing_if = "is_default_dts_passthrough")]
     dts_passthrough: DtsPassthrough,
+    #[serde(default, deserialize_with = "de_soft_uri_engine", skip_serializing_if = "is_default_uri_engine")]
+    uri_engine: UriEngine,
     #[serde(default, deserialize_with = "de_soft_truehd_passthrough", skip_serializing_if = "Option::is_none")]
     truehd_passthrough: Option<DtsPassthrough>,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
@@ -814,6 +820,7 @@ impl Default for CanonicalSessionPreferences {
             root_back: RootBack::PlatformHome,
             instant_dpad_seeking: InstantDpadSeeking::Off,
             dts_passthrough: DtsPassthrough::Off,
+            uri_engine: UriEngine::Off,
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
             plaintext_consent: Vec::new(),
@@ -881,6 +888,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         root_back: session.root_back.clone(),
         instant_dpad_seeking: session.instant_dpad_seeking,
         dts_passthrough: session.dts_passthrough,
+        uri_engine: session.uri_engine,
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
         plaintext_consent: session.plaintext_consent.clone(),
@@ -960,6 +968,7 @@ pub(crate) fn join_canonical(
         root_back: preferences.root_back,
         instant_dpad_seeking: preferences.instant_dpad_seeking,
         dts_passthrough: preferences.dts_passthrough,
+        uri_engine: preferences.uri_engine,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
@@ -998,6 +1007,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         root_back: preferences.root_back,
         instant_dpad_seeking: preferences.instant_dpad_seeking,
         dts_passthrough: preferences.dts_passthrough,
+        uri_engine: preferences.uri_engine,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
@@ -1497,6 +1507,28 @@ fn de_soft_dts_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<DtsPassthr
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 fn is_default_dts_passthrough(value: &DtsPassthrough) -> bool { *value == DtsPassthrough::default() }
+
+/// Play eligible direct plays through the television's own media pipeline (the opt-in
+/// URI engine, `docs/uri-engine-plan.md`) instead of the buffer feed. Off by default:
+/// an unproven route the owner enables knowing the app picks up on the feed when the TV
+/// refuses a file. Unknown persisted values use Off — a malformed preference costs the
+/// preference, never the session's credentials.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UriEngine {
+    #[default]
+    Off,
+    On,
+}
+impl UriEngine {
+    pub(crate) const LADDER: [Self; 2] = [Self::Off, Self::On];
+    pub(crate) fn is_on(self) -> bool { self == Self::On }
+}
+fn de_soft_uri_engine<'de, D: Deserializer<'de>>(d: D) -> Result<UriEngine, D::Error> {
+    let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(UriEngine::default()); };
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+fn is_default_uri_engine(value: &UriEngine) -> bool { *value == UriEngine::default() }
 /// An unreadable TrueHD value is an unset one, which follows the DTS setting.
 fn de_soft_truehd_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DtsPassthrough>, D::Error> {
     let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
@@ -2738,6 +2770,10 @@ impl Session {
     pub(crate) fn dts_passthrough(&self) -> DtsPassthrough { self.dts_passthrough }
     pub(crate) fn with_dts_passthrough(&self, value: DtsPassthrough) -> Self {
         let mut next = self.clone(); next.dts_passthrough = value; next
+    }
+    pub(crate) fn uri_engine(&self) -> UriEngine { self.uri_engine }
+    pub(crate) fn with_uri_engine(&self, value: UriEngine) -> Self {
+        let mut next = self.clone(); next.uri_engine = value; next
     }
     /// TrueHD's setting: its own once set, else the DTS one (see the field).
     pub(crate) fn truehd_passthrough(&self) -> DtsPassthrough { self.truehd_passthrough.unwrap_or(self.dts_passthrough) }
@@ -6409,6 +6445,21 @@ mod playback_navigation_preferences_tests {
         assert!(!serde_json::to_string(&Session::default()).unwrap().contains("truehd_passthrough"));
         let junk: Session = serde_json::from_str(r#"{"dts_passthrough":"on","truehd_passthrough":7}"#).unwrap();
         assert_eq!(junk.truehd_passthrough(), DtsPassthrough::On, "an unreadable value is unset");
+    }
+
+    #[test]
+    fn uri_engine_defaults_off_omits_and_soft_parses() {
+        for raw in ["null", "42", "\"future\"", "true"] {
+            let s: Session = serde_json::from_str(&format!("{{\"uri_engine\":{raw}}}")).unwrap();
+            assert_eq!(s.uri_engine(), UriEngine::Off, "{raw}");
+        }
+        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("uri_engine"));
+        let s = Session::default().with_uri_engine(UriEngine::On);
+        let (public, protected) = split_canonical(&s).unwrap();
+        for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
+            assert_eq!(restored.uri_engine(), UriEngine::On);
+        }
     }
 
     #[test]

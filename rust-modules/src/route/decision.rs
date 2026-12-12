@@ -396,6 +396,17 @@ pub(crate) struct PlaybackSession {
     /// machine still owns the engine, this says what the session may write. See
     /// [`preview_request`].
     resolved_as_preview: bool,
+    /// **The TV-player (URI) opt-in as frozen at resolve** (`docs/uri-engine-plan.md`):
+    /// the install-wide preference copied in [`apply_plan`], so flipping the switch
+    /// mid-play re-prices the NEXT play and never this one. `false` on every play the
+    /// resolve did not freeze — the decline-to-feed path needs no other marker.
+    uri_engine: bool,
+    /// **This play's one URI-to-feed handoff is spent** (plan v5 D1: the permission is
+    /// a linear token in the URI session; this is its route-side spent mark). Set once
+    /// by the handoff, frozen `false` at every resolve, and read by the backend choice
+    /// BEFORE a URI offer — so a play that handed off can never be offered URI again,
+    /// and a feed failure after the handoff ends the play instead of looping.
+    uri_spent: bool,
     /// The capability snapshot this playback attempt was planned under (`ResolveEnv::caps`),
     /// installed by [`apply_plan`]. Every later gate of the SAME attempt — a track switch, a
     /// conversion rebuild, the Load's guards, the ABR worker's negotiation — reads it through
@@ -488,6 +499,8 @@ impl PlaybackSession {
         now_ms: 0,
         preview: false,
         resolved_as_preview: false,
+        uri_engine: false,
+        uri_spent: false,
         attempt_caps: None,
         open_recovery: super::open_recovery::OpenRecovery::NEW,
     };
@@ -567,6 +580,8 @@ impl PlaybackSession {
             queue: _,
             preview: _,
             resolved_as_preview,
+            uri_engine,
+            uri_spent,
             attempt_caps,
             open_recovery,
         } = self;
@@ -628,6 +643,8 @@ impl PlaybackSession {
             // A screen copy is not the live preview. The loop reads the real session.
             preview: false,
             resolved_as_preview: *resolved_as_preview,
+            uri_engine: *uri_engine,
+            uri_spent: *uri_spent,
             attempt_caps: attempt_caps.clone(),
             open_recovery: open_recovery.clone(),
         }
@@ -7263,6 +7280,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             now_ms,
             preview,
             resolved_as_preview: preview,
+            // Frozen at the resolve like the caps above: the preference as it stands
+            // when this playback was planned, and a fresh handoff budget for it.
+            uri_engine: uri_freeze_at_resolve().0,
+            uri_spent: uri_freeze_at_resolve().1,
             attempt_caps: plan.caps,
             open_recovery: super::open_recovery::OpenRecovery::NEW,
         };
@@ -9289,6 +9310,43 @@ pub(crate) fn set_dts_passthrough(value: DtsPassthrough) -> bool {
     if saved { restore_dts_passthrough(value); nj_machine::idle::invalidate(); }
     saved
 }
+
+/// The install-wide TV-player (URI) opt-in, held beside the session like
+/// [`EPISODE_NAVIGATION`]: restored once at boot, copied into each playback at its
+/// resolve ([`apply_plan`]) and read there — never re-read mid-play.
+static URI_ENGINE_PREF: AtomicU8 = AtomicU8::new(0);
+pub(crate) fn uri_engine() -> UriEngine {
+    if URI_ENGINE_PREF.load(Ordering::Relaxed) == 1 { UriEngine::On } else { UriEngine::Off }
+}
+pub(crate) fn restore_uri_engine(value: UriEngine) {
+    URI_ENGINE_PREF.store(u8::from(value.is_on()), Ordering::Relaxed);
+}
+pub(crate) fn set_uri_engine(value: UriEngine) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_uri_engine(value)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_uri_engine(value); nj_machine::idle::invalidate(); }
+    saved
+}
+
+/// The two URI fields [`apply_plan`] freezes into a fresh playback session: the
+/// preference as it stands at the resolve, and a fresh (unspent) handoff budget.
+fn uri_freeze_at_resolve() -> (bool, bool) { (uri_engine().is_on(), false) }
+
+/// The opt-in as frozen into THIS playback at its resolve (see the field).
+pub(crate) fn uri_frozen_on(ps: &PlaybackSession) -> bool { ps.uri_engine }
+/// Whether this playback's one URI-to-feed handoff is already spent.
+pub(crate) fn uri_spent(ps: &PlaybackSession) -> bool { ps.uri_spent }
+/// Spend this playback's handoff: the backend choice reads it before every offer.
+pub(crate) fn mark_uri_spent(ps: &mut PlaybackSession) { ps.uri_spent = true; }
+/// The carried audio track's demuxer-facing ordinal (`-1` server default/unknown):
+/// the container ordinal the URI glue maps to a service index after `audioInfo`.
+pub(crate) fn cur_audio_ordinal(ps: &PlaybackSession) -> i64 {
+    ps.cur_audio.as_ref().map_or(-1, |a| i64::from(a.ordinal))
+}
+/// Whether the selected subtitle is an external sidecar file (drawn by this app from
+/// its own file, so a URI play needs no cue source for it).
+pub(crate) fn subtitle_is_sidecar(ps: &PlaybackSession) -> bool { ps.cur_sub_sidecar }
 pub(crate) fn set_instant_dpad_seeking(value: InstantDpadSeeking) -> bool {
     let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_instant_dpad_seeking(value)))
         .is_some_and(|write| matches!(write.classify(),
@@ -9383,6 +9441,31 @@ pub(crate) fn adjacent_episode(ps: &PlaybackSession, forward: bool) -> Option<Up
 #[cfg(test)]
 mod playback_navigation_settings_tests {
     use super::*;
+
+    #[test]
+    fn uri_engine_and_spent_freeze_at_resolve() {
+        let _g = nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("uri-engine-freeze");
+        struct Restore(UriEngine);
+        impl Drop for Restore { fn drop(&mut self) { restore_uri_engine(self.0); } }
+        let _restore = Restore(uri_engine());
+        // The idle session carries neither the opt-in nor a spent handoff.
+        let idle = PlaybackSession::IDLE;
+        assert!(!idle.uri_engine && !idle.uri_spent);
+        // The freeze is the preference at resolve time plus a fresh budget.
+        restore_uri_engine(UriEngine::On);
+        assert_eq!(uri_freeze_at_resolve(), (true, false));
+        restore_uri_engine(UriEngine::Off);
+        assert_eq!(uri_freeze_at_resolve(), (false, false));
+        // Both fields ride the per-frame publication (the exhaustive destructure
+        // refuses a field it does not decide on), and the spent mark is one-way.
+        let mut ps = PlaybackSession::IDLE;
+        ps.uri_engine = true;
+        mark_uri_spent(&mut ps);
+        let shown = ps.publication();
+        assert!(shown.uri_engine && shown.uri_spent, "the screen copy carries the freeze");
+        assert!(uri_frozen_on(&ps) && uri_spent(&ps));
+    }
     #[test]
     fn independent_settings_publish_only_after_a_durable_write() {
         let _g = nj_base::testlock::serial();
