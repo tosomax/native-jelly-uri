@@ -167,6 +167,10 @@ pub enum Effect {
     Ended,
     /// A user stop released the service.
     Released,
+    /// The video plane bound (first successful place) or unbound (teardown):
+    /// the coordinator forwards this to `set_video_plane_bound`. `videoInfo`
+    /// alone never emits it — it is not a picture.
+    PlaneBound { bound: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +209,7 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     window: W,
     window_id: Option<String>,
     window_live: bool,
+    plane_bound: bool,
     clock: Clock,
     state: SessionState,
     paused: bool,
@@ -244,6 +249,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             window,
             window_id: None,
             window_live: false,
+            plane_bound: false,
             clock: Clock::new(),
             state: SessionState::Idle,
             paused: false,
@@ -352,6 +358,19 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         expectation: Option<ExpectationBasis>,
         now_ms: u64,
     ) {
+        if !matches!(
+            self.state,
+            SessionState::Idle
+                | SessionState::Ended
+                | SessionState::HandedOff
+                | SessionState::Released
+        ) {
+            // Re-beginning a live session stops it first: the LS2 registration is
+            // closed, never overwritten (review 1.10).
+            self.stop(now_ms);
+        }
+        self.window_live = false;
+        self.plane_bound = false;
         self.clock.reset();
         self.paused = false;
         self.begin_ms = now_ms;
@@ -364,11 +383,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.source_tracks.clear();
         self.resume_ms = resume_ms;
         self.duration_ns = duration_ns;
-        if duration_ns > 0 {
-            crate::player::SHARED
-                .duration_ns
-                .store(duration_ns, Relaxed);
-        }
+        crate::player::SHARED.duration_ns.store(duration_ns, Relaxed);
         self.clock
             .set_duration_ms((duration_ns / 1_000_000).max(0));
         self.startup_seek_done = resume_ms.is_none();
@@ -541,6 +556,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 .emit();
             }
         }
+        effects.extend(self.queued_effects.drain(..));
         if self.terminal.is_some() {
             self.settle_terminal(now_ms, mt, &mut effects);
         }
@@ -564,7 +580,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 self.settle_desired_audio(now_ms);
             }
             UriEvent::VideoInfo { width, height } => {
-                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                // Evidence of size, never of a picture: no seen_frame here.
                 if self.window_live {
                     self.place_window(mt, Some((width, height)), now_ms);
                 }
@@ -629,7 +645,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 }
             }
             UriEvent::BufferingStart => self.clock.on_buffering_start(now_ms),
-            UriEvent::BufferingEnd => self.clock.on_buffering_end(now_ms),
+            UriEvent::BufferingEnd => {
+                if !self.paused {
+                    self.clock.on_buffering_end(now_ms);
+                }
+            }
             UriEvent::EndOfStream => {
                 self.clock.on_end_of_stream(now_ms);
                 if self.duration_ns > 0 {
@@ -741,6 +761,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         .emit();
         if rv != 0 {
             self.window_place_retried = false;
+            if !self.plane_bound {
+                self.plane_bound = true;
+                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                self.queued_effects.push(Effect::PlaneBound { bound: true });
+            }
             return;
         }
         if self.window_place_retried {
@@ -1171,6 +1196,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_live = false;
             self.window_id = None;
         }
+        if self.plane_bound {
+            self.plane_bound = false;
+            crate::player::SHARED.seen_frame.store(false, Relaxed);
+            effects.push(Effect::PlaneBound { bound: false });
+        }
         let waited_ms = now_ms.saturating_sub(self.terminal_since_ms);
         match terminal {
             Terminal::HandedOff(reason) => {
@@ -1319,7 +1349,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             }
             _ => self.state == SessionState::Playing && !self.paused,
         };
-        if crosses && self.state == SessionState::Playing && !self.paused {
+        let was_paused = self.paused;
+        if crosses && self.state == SessionState::Playing && !was_paused {
             self.pause(now_ms)?;
         }
         self.client.select_track(TrackKind::Audio, service_index, now_ms)?;
@@ -1335,7 +1366,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.pending_select = Some(PendingSelect {
             index: service_index,
             sent_ms: now_ms,
-            resume_after: crosses && self.state == SessionState::Playing,
+            resume_after: crosses && self.state == SessionState::Playing && !was_paused,
         });
         Ok(())
     }
@@ -1343,6 +1374,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// User stop: unload → fence → destroy, driven by `poll`. This is the verb
     /// `teardown`'s URI branch calls (v2 §1); there is no handoff from a user stop.
     pub fn stop(&mut self, now_ms: u64) {
+        if matches!(self.terminal, Some(Terminal::HandedOff(_))) {
+            // BACK during a pending handoff: the bus is already closing; convert
+            // to a plain stop so the feed is never started (red team §F).
+            self.terminal = Some(Terminal::Stopped);
+            return;
+        }
         if self.terminal.is_none()
             && !matches!(
                 self.state,
@@ -1353,6 +1390,30 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             )
         {
             self.begin_terminal(Terminal::Stopped, now_ms);
+        }
+    }
+}
+
+impl<T: UriMedia, W: ExportedWindow> Drop for UriSession<T, W> {
+    /// Dropping a live session stops the bus (unload → close) so an adapter that
+    /// replaces the session without `stop()` cannot leak the system pipeline.
+    /// The window itself cannot be destroyed here (that needs the main-thread
+    /// token); it leaks to process exit rather than being destroyed blind.
+    fn drop(&mut self) {
+        if self.terminal.is_none()
+            && matches!(
+                self.state,
+                SessionState::Registering
+                    | SessionState::WindowReady
+                    | SessionState::Loaded
+                    | SessionState::Mapped
+                    | SessionState::Selected
+                    | SessionState::PlaySent
+                    | SessionState::Playing
+                    | SessionState::Seeking
+            )
+        {
+            self.client.stop(0);
         }
     }
 }
@@ -1459,6 +1520,7 @@ mod tests {
         creates: u32,
         placed: Vec<(u32, u32)>,
         place_rv: i32,
+        create_fails: bool,
     }
 
     impl FakeWindow {
@@ -1499,7 +1561,7 @@ mod tests {
 
     type TestSession = UriSession<Fake, FakeWindow>;
 
-    fn tick(session: &mut TestSession, now: u64) -> Vec<Effect> {
+    fn tick<T: UriMedia>(session: &mut UriSession<T, FakeWindow>, now: u64) -> Vec<Effect> {
         // SAFETY: test-only token, the pattern player/mod.rs's own tests use; the fake
         // window ignores it and no sink is reached.
         let mt = unsafe { MainThread::assume() };
@@ -1528,7 +1590,7 @@ mod tests {
         session
     }
 
-    fn loaded_session(session: &mut TestSession, now: u64) {
+    fn loaded_session<T: UriMedia>(session: &mut UriSession<T, FakeWindow>, now: u64) {
         let effects = tick(session, now);
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");
@@ -2442,5 +2504,272 @@ mod tests {
             "never load without a window"
         );
         assert!(!session.window_live());
+    }
+    #[test]
+    fn video_info_is_not_a_picture() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        // Undo the bound-plane proof from the initial place, then let a videoInfo
+        // arrive whose place refuses: videoInfo alone must declare no picture.
+        crate::player::SHARED.seen_frame.store(false, Relaxed);
+        session.window.place_rv = 0;
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"videoInfo":{"width":1920,"height":1040},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 100);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "videoInfo is size evidence, never a presented frame"
+        );
+    }
+
+    #[test]
+    fn buffering_end_keeps_a_paused_clock_frozen() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.pause(100).unwrap();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"bufferingStart":true,"mediaId":"m1"}"#);
+        tick(&mut session, 200);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"bufferingEnd":true,"mediaId":"m1"}"#);
+        tick(&mut session, 300);
+        assert!(session.is_paused());
+        assert_eq!(
+            session.clock_mut().now_ms(5_000),
+            Some(5078),
+            "bufferingEnd must not restart a user-paused clock"
+        );
+    }
+
+    #[test]
+    fn hot_switch_while_paused_does_not_resume() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(0), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 50);
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 51);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 52);
+        session.pause(100).unwrap();
+        let plays_before = session
+            .client_mut()
+            .transport()
+            .methods()
+            .iter()
+            .filter(|m| **m == "play")
+            .count();
+        session.select_audio(1, 200).unwrap();
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 201);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+        tick(&mut session, 202);
+        assert_eq!(session.selected_audio(), Some(1));
+        assert!(session.is_paused(), "a hot switch never resumes a paused play");
+        let plays_after = session
+            .client_mut()
+            .transport()
+            .methods()
+            .iter()
+            .filter(|m| **m == "play")
+            .count();
+        assert_eq!(plays_before, plays_after, "no play sent by the switch");
+    }
+
+    #[test]
+    fn stop_during_a_pending_handoff_never_starts_feed() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_with_delayed_release();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"error":{"errorCode":200,"errorText":"boom"},"mediaId":"m1"}"#,
+        );
+        let effects = tick(&mut session, 1_000);
+        assert!(effects.iter().any(|e| matches!(e, Effect::PrepareFeed { .. })));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })));
+        session.stop(1_100);
+        let mut saw_released = false;
+        for now in 1_101..1_120 {
+            for effect in tick(&mut session, now) {
+                assert!(
+                    !matches!(effect, Effect::HandedOff { .. }),
+                    "BACK during the fence must never start the feed"
+                );
+                if matches!(effect, Effect::Released) {
+                    saw_released = true;
+                }
+            }
+            if saw_released {
+                break;
+            }
+        }
+        assert!(saw_released);
+        assert!(!session.window_live());
+    }
+
+    #[test]
+    fn begin_clears_a_previous_duration() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        crate::player::SHARED.reset_session();
+        let mut session = begun(None, None);
+        assert_eq!(crate::player::SHARED.duration_ns.load(Relaxed), 3_600_000_000_000);
+        session.begin(
+            "http://h/v2.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "h264",
+            1,
+            0,
+            None,
+            500,
+        );
+        assert_eq!(
+            crate::player::SHARED.duration_ns.load(Relaxed),
+            0,
+            "a duration-less begin clears the previous play's duration"
+        );
+        crate::player::SHARED.reset_session();
+    }
+
+    #[test]
+    fn begin_clears_window_live() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert!(session.window_live());
+        session.begin(
+            "http://h/v2.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "h264",
+            1,
+            0,
+            None,
+            500,
+        );
+        assert!(!session.window_live(), "no window is live across a begin");
+    }
+
+    #[derive(Clone)]
+    struct SharedFake(std::rc::Rc<std::cell::RefCell<Fake>>);
+
+    impl SharedFake {
+        fn queue(&self, request: u64, method: &str, payload: &str) {
+            self.0.borrow_mut().queue(request, method, payload);
+        }
+        fn request_of(&self, method: &str) -> u64 {
+            self.0.borrow().request_of(method)
+        }
+        fn unload_count(&self) -> usize {
+            self.0
+                .borrow()
+                .methods()
+                .iter()
+                .filter(|m| **m == "unload")
+                .count()
+        }
+    }
+
+    impl UriMedia for SharedFake {
+        fn register(
+            &mut self,
+            shape: Shape,
+        ) -> Result<SessionId, TransportError> {
+            self.0.borrow_mut().register(shape)
+        }
+        fn call(
+            &mut self,
+            session: SessionId,
+            request: RequestId,
+            method: &str,
+            payload: &str,
+        ) -> Result<(), TransportError> {
+            self.0.borrow_mut().call(session, request, method, payload)
+        }
+        fn poll(&mut self, session: SessionId) -> Vec<Inbound> {
+            self.0.borrow_mut().poll(session)
+        }
+        fn close(&mut self, session: SessionId) {
+            self.0.borrow_mut().close(session);
+        }
+        fn released(&self, session: SessionId) -> bool {
+            self.0.borrow().released(session)
+        }
+    }
+
+    #[test]
+    fn drop_stops_the_bus_and_unloads_once() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let fake = SharedFake(std::rc::Rc::new(std::cell::RefCell::new(Fake::default())));
+        let mut session = UriSession::new(fake.clone(), FakeWindow::new());
+        session.begin(
+            "http://h/v.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            None,
+            0,
+        );
+        tick(&mut session, 1);
+        let load = fake.request_of("load");
+        fake.queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+        tick(&mut session, 2);
+        let play = fake.request_of("play");
+        let sub = fake.request_of("subscribe");
+        fake.queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 3);
+        fake.queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 4);
+        assert_eq!(session.state(), SessionState::Playing);
+        drop(session);
+        assert_eq!(fake.unload_count(), 1, "Drop must unload the system pipeline exactly once");
     }
 }
