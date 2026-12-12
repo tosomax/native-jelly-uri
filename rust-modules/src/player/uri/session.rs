@@ -50,10 +50,10 @@
 //! The exported window is the C singleton behind the sink (`with_window_id`'s owner):
 //! this session reaches it only through the platform `ExportedWindow` verbs
 //! (create/place/release under the main-thread token the pump's `poll` carries) — no
-//! second owner. On failure the session first emits [`Effect::PrepareFeed`]: while the
+//! second owner. On failure the session first emits [`UriEffect::PrepareFeed`]: while the
 //! URI play is still alive (and before `Released`), the caller may open the feed's demux
 //! and seek it to `confirmed − ~1.5 s` — that touches only our own HTTP client, never
-//! `com.webos.media`. [`Effect::HandedOff`] fires only after the release fence *and*
+//! `com.webos.media`. [`UriEffect::HandedOff`] fires only after the release fence *and*
 //! the old window's destroy; the handoff is complete at the feed's first `seen_frame`.
 //!
 //! Time is injected (`now_ms` on every entry point) so the machine is deterministic
@@ -152,7 +152,7 @@ pub enum SessionState {
 
 /// What the caller (engine integration) must do after a `poll`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Effect {
+pub enum UriEffect {
     /// Failure is decided; prepare the feed now, while the URI play still lives:
     /// open its demux and seek to `position_ms` (confirmed − backoff). Touches only
     /// our HTTP client, never `com.webos.media`.
@@ -231,7 +231,7 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     terminal: Option<Terminal>,
     terminal_since_ms: u64,
     handoff_position_ms: Option<u64>,
-    queued_effects: Vec<Effect>,
+    queued_effects: Vec<UriEffect>,
     attempt: u64,
     expectation: Option<ExpectationBasis>,
     expectation_sent: bool,
@@ -475,8 +475,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// Drive the machine: drain the client, walk transitions, enforce deadlines, and
     /// settle a pending terminal release. The pump calls this every frame with the
     /// main-thread token (the window verbs run under it). Returns the effects to act on.
-    pub fn poll(&mut self, now_ms: u64, mt: &MainThread) -> Vec<Effect> {
-        let mut effects: Vec<Effect> = Vec::new();
+    pub fn poll(&mut self, now_ms: u64, mt: &MainThread) -> Vec<UriEffect> {
+        let mut effects: Vec<UriEffect> = Vec::new();
         if self.state == SessionState::Idle
             || matches!(
                 self.state,
@@ -818,7 +818,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             if !self.plane_bound {
                 self.plane_bound = true;
                 crate::player::SHARED.seen_frame.store(true, Relaxed);
-                self.queued_effects.push(Effect::PlaneBound { bound: true });
+                self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
         }
@@ -842,7 +842,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             if !self.plane_bound {
                 self.plane_bound = true;
                 crate::player::SHARED.seen_frame.store(true, Relaxed);
-                self.queued_effects.push(Effect::PlaneBound { bound: true });
+                self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
         }
@@ -1216,7 +1216,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 .clock
                 .confirmed_ms()
                 .map(|confirmed| confirmed.saturating_sub(PREPARE_FEED_BACKOFF_MS));
-            self.queued_effects.push(Effect::PrepareFeed {
+            self.queued_effects.push(UriEffect::PrepareFeed {
                 position_ms: prepare,
             });
         }
@@ -1237,7 +1237,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// The terminal effect fires once the bus release is confirmed (window destroyed
     /// after it), or the release allowance lapses — then the window is left alone:
     /// destroying it into a quarantined session is worse than leaking it to exit.
-    fn settle_terminal(&mut self, now_ms: u64, mt: &MainThread, effects: &mut Vec<Effect>) {
+    fn settle_terminal(&mut self, now_ms: u64, mt: &MainThread, effects: &mut Vec<UriEffect>) {
         effects.extend(self.queued_effects.drain(..));
         let Some(terminal) = self.terminal else {
             return;
@@ -1263,7 +1263,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.plane_bound {
             self.plane_bound = false;
             crate::player::SHARED.seen_frame.store(false, Relaxed);
-            effects.push(Effect::PlaneBound { bound: false });
+            effects.push(UriEffect::PlaneBound { bound: false });
         }
         let waited_ms = now_ms.saturating_sub(self.terminal_since_ms);
         match terminal {
@@ -1277,7 +1277,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     window: if released { "released" } else { "quarantined" },
                 }
                 .emit();
-                effects.push(Effect::HandedOff {
+                effects.push(UriEffect::HandedOff {
                     position_ms: self.handoff_position_ms,
                     reason,
                 });
@@ -1294,7 +1294,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     ms: waited_ms,
                 }
                 .emit();
-                effects.push(Effect::Ended);
+                effects.push(UriEffect::Ended);
             }
             Terminal::Stopped => {
                 self.state = SessionState::Released;
@@ -1308,7 +1308,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     ms: waited_ms,
                 }
                 .emit();
-                effects.push(Effect::Released);
+                effects.push(UriEffect::Released);
             }
         }
     }
@@ -1625,7 +1625,7 @@ mod tests {
 
     type TestSession = UriSession<Fake, FakeWindow>;
 
-    fn tick<T: UriMedia>(session: &mut UriSession<T, FakeWindow>, now: u64) -> Vec<Effect> {
+    fn tick<T: UriMedia>(session: &mut UriSession<T, FakeWindow>, now: u64) -> Vec<UriEffect> {
         // SAFETY: test-only token, the pattern player/mod.rs's own tests use; the fake
         // window ignores it and no sink is reached.
         let mt = unsafe { MainThread::assume() };
@@ -1659,7 +1659,7 @@ mod tests {
         assert!(
             effects
                 .iter()
-                .all(|e| matches!(e, Effect::PlaneBound { bound: true })),
+                .all(|e| matches!(e, UriEffect::PlaneBound { bound: true })),
             "{effects:?}"
         );
         assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");
@@ -1706,11 +1706,11 @@ mod tests {
         let effects = tick(&mut session, 1 + LOAD_TIMEOUT_MS + 1);
         assert!(!session.handoff_available(), "consumed at the failure");
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::PrepareFeed { .. })),
+            effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { .. })),
             "the token prepared exactly one handoff: {effects:?}"
         );
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })),
             "{effects:?}"
         );
     }
@@ -1754,7 +1754,7 @@ mod tests {
         session.begin("http://h/v".into(), "app", None, None, 0, "mkv", "hevc", 1, 0, None, 0);
         let effects = tick(&mut session, REGISTER_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: None, reason, .. } if *reason == "register-timeout")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: None, reason, .. } if *reason == "register-timeout")),
             "{effects:?}"
         );
         assert_eq!(session.state(), SessionState::HandedOff);
@@ -1769,7 +1769,7 @@ mod tests {
         assert_eq!(session.state(), SessionState::WindowReady);
         let effects = tick(&mut session, 1 + LOAD_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "load-timeout")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "load-timeout")),
             "{effects:?}"
         );
         assert_eq!(session.state(), SessionState::HandedOff);
@@ -1787,7 +1787,7 @@ mod tests {
             .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
         let effects = tick(&mut session, 100);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "unsolicited-playing")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "unsolicited-playing")),
             "{effects:?}"
         );
     }
@@ -1867,11 +1867,11 @@ mod tests {
         session.seek(60_000, 100).unwrap();
         let effects = tick(&mut session, 100 + SEEK_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: Some(5_078), .. })),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(5_078), .. })),
             "the display froze at the send-time value, never the target: {effects:?}"
         );
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::PrepareFeed { position_ms: Some(4_000) })),
+            effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { position_ms: Some(4_000) })),
             "prepare targets confirmed (5000) minus PRE_ROLL (1000): {effects:?}"
         );
     }
@@ -1933,12 +1933,12 @@ mod tests {
             r#"{"error":{"errorCode":200,"errorText":"Audio Codec Not Supported"},"mediaId":"m1"}"#,
         );
         let effects = tick(&mut session, 1_000);
-        let prepare_at = effects.iter().position(|e| matches!(e, Effect::PrepareFeed { .. }));
-        let handoff_at = effects.iter().position(|e| matches!(e, Effect::HandedOff { .. }));
+        let prepare_at = effects.iter().position(|e| matches!(e, UriEffect::PrepareFeed { .. }));
+        let handoff_at = effects.iter().position(|e| matches!(e, UriEffect::HandedOff { .. }));
         assert!(prepare_at.is_some() && handoff_at.is_some() && prepare_at < handoff_at, "{effects:?}");
         assert!(matches!(
             &effects[handoff_at.unwrap()],
-            Effect::HandedOff { position_ms: Some(p), .. } if *p > 5_000
+            UriEffect::HandedOff { position_ms: Some(p), .. } if *p > 5_000
         ));
         assert!(!session.window_live(), "the old window is destroyed before the handoff");
         assert!(tick(&mut session, 2_000).is_empty(), "exactly once");
@@ -1955,7 +1955,7 @@ mod tests {
             .transport()
             .queue(sub, "subscribe", r#"{"endOfStream":true,"mediaId":"m1"}"#);
         let effects = tick(&mut session, 100);
-        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Ended]);
+        assert_eq!(effects, [UriEffect::PlaneBound { bound: false }, UriEffect::Ended]);
         assert_eq!(session.state(), SessionState::Ended);
         assert!(crate::player::SHARED.ended.load(Relaxed));
         assert!(tick(&mut session, 200).is_empty());
@@ -1967,7 +1967,7 @@ mod tests {
         let mut session = playing_session();
         session.stop(100);
         let effects = tick(&mut session, 101);
-        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Released]);
+        assert_eq!(effects, [UriEffect::PlaneBound { bound: false }, UriEffect::Released]);
         assert_eq!(session.state(), SessionState::Released);
         assert!(!session.window_live());
     }
@@ -2061,7 +2061,7 @@ mod tests {
         // assumed — and crucially there is no handoff for an unconfirmed pause.
         let effects = tick(&mut session, 100 + PAUSE_ASSUME_MS);
         assert!(session.is_paused());
-        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        assert!(!effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })), "{effects:?}");
         // A late `paused` after the assumption is harmless.
         let sub = session.client_mut().transport().request_of("subscribe");
         session
@@ -2119,7 +2119,7 @@ mod tests {
         let effects = tick(&mut session, 10);
         assert_eq!(session.window.placed.len(), 2, "initial place + one canvas retry");
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
             "{effects:?}"
         );
         assert!(
@@ -2253,17 +2253,17 @@ mod tests {
         // Failure decided: PrepareFeed fires, but no handoff and no destroy yet —
         // the release is not confirmed (the fake needs 3 polls after close).
         let effects = tick(&mut session, 1_000);
-        assert!(effects.iter().any(|e| matches!(e, Effect::PrepareFeed { .. })), "{effects:?}");
-        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { .. })), "{effects:?}");
+        assert!(!effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })), "{effects:?}");
         assert!(session.window_live(), "destroy only ever follows a confirmed release");
         let mut effects = Vec::new();
         for now in 1_001..1_010 {
             effects = tick(&mut session, now);
-            if effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })) {
+            if effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })) {
                 break;
             }
         }
-        assert!(effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })), "{effects:?}");
         assert!(!session.window_live(), "destroyed after the confirmed release");
         assert!(!uri_quarantined(), "a confirmed release never quarantines");
     }
@@ -2314,7 +2314,7 @@ mod tests {
         assert!(session.window_live(), "unconfirmed release: window left alone");
         let effects = tick(&mut session, 1_000 + RELEASE_ALLOWANCE_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })),
             "the allowance lapse still hands off, window quarantined: {effects:?}"
         );
         assert!(uri_quarantined(), "sealed for the rest of the process");
@@ -2362,7 +2362,7 @@ mod tests {
         let mut session = playing_session();
         session.stop(100);
         let effects = tick(&mut session, 101);
-        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Released]);
+        assert_eq!(effects, [UriEffect::PlaneBound { bound: false }, UriEffect::Released]);
         assert!(
             session.client_mut().transport().methods().contains(&"unload"),
             "stop always unloads before the release fence"
@@ -2385,8 +2385,8 @@ mod tests {
         for now in [1_000, 1_100, 1_200, 1_300, 1_400] {
             for effect in tick(&mut session, now) {
                 match effect {
-                    Effect::HandedOff { .. } => handed += 1,
-                    Effect::PrepareFeed { .. } => prepared += 1,
+                    UriEffect::HandedOff { .. } => handed += 1,
+                    UriEffect::PrepareFeed { .. } => prepared += 1,
                     _ => {}
                 }
             }
@@ -2408,7 +2408,7 @@ mod tests {
         tick(&mut session, 2);
         let effects = tick(&mut session, 2 + LOAD_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "load-timeout")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "load-timeout")),
             "{effects:?}"
         );
         let methods = session.client_mut().transport().methods();
@@ -2532,7 +2532,7 @@ mod tests {
         assert_eq!(session.state(), SessionState::PlaySent, "play sent, awaiting playing");
         let effects = tick(&mut session, 11 + PLAY_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "play-timeout")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "play-timeout")),
             "{effects:?}"
         );
         let loads = session.client_mut().transport().methods().iter().filter(|m| **m == "load").count();
@@ -2565,7 +2565,7 @@ mod tests {
         );
         let effects = tick(&mut session, 10);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
             "{effects:?}"
         );
         assert!(
@@ -2688,17 +2688,17 @@ mod tests {
             r#"{"error":{"errorCode":200,"errorText":"boom"},"mediaId":"m1"}"#,
         );
         let effects = tick(&mut session, 1_000);
-        assert!(effects.iter().any(|e| matches!(e, Effect::PrepareFeed { .. })));
-        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })));
+        assert!(effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { .. })));
+        assert!(!effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })));
         session.stop(1_100);
         let mut saw_released = false;
         for now in 1_101..1_120 {
             for effect in tick(&mut session, now) {
                 assert!(
-                    !matches!(effect, Effect::HandedOff { .. }),
+                    !matches!(effect, UriEffect::HandedOff { .. }),
                     "BACK during the fence must never start the feed"
                 );
-                if matches!(effect, Effect::Released) {
+                if matches!(effect, UriEffect::Released) {
                     saw_released = true;
                 }
             }
@@ -2867,7 +2867,7 @@ mod tests {
         assert!(session.pending_select.is_none(), "the refused select was retired, not left pending");
         assert_eq!(session.selected_audio(), None);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "service-error")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "service-error")),
             "{effects:?}"
         );
     }
@@ -2904,7 +2904,7 @@ mod tests {
             .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
         let effects = tick(&mut session, 103);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "track-select-mismatch")),
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "track-select-mismatch")),
             "index agreement with a lying descriptor is a mismatch: {effects:?}"
         );
     }

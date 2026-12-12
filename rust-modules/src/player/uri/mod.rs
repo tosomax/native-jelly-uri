@@ -24,6 +24,6 @@ pub use preflight::{
 };
 #[allow(unused_imports)]
 pub use session::{
-    Effect, HandoffToken, SessionState, UriSession, LOAD_TIMEOUT_MS, PLAY_TIMEOUT_MS,
+    UriEffect, HandoffToken, SessionState, UriSession, LOAD_TIMEOUT_MS, PLAY_TIMEOUT_MS,
     PREPARE_FEED_BACKOFF_MS, REGISTER_TIMEOUT_MS, RELEASE_ALLOWANCE_MS, SEEK_TIMEOUT_MS,
 };
