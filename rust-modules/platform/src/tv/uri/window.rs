@@ -156,8 +156,8 @@ mod tests {
         );
         assert_eq!(placement(Some((3840, 1608))).src_w, 3840);
         assert_eq!(placement(Some((3840, 1608))).src_h, 1608);
-        assert_eq!(placement(Some((16384, 8640))).src_w, MAX_CODED.0);
-        assert_eq!(placement(Some((16384, 8640))).src_h, MAX_CODED.1);
+        assert_eq!(placement(Some((16384, 8640))).src_w, MAX_CODED.0 as i32);
+        assert_eq!(placement(Some((16384, 8640))).src_h, MAX_CODED.1 as i32);
         assert_eq!(placement(Some((0, 720))), placement(None));
         assert_eq!(placement(Some((1280, 0))), placement(None));
     }

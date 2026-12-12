@@ -178,6 +178,7 @@ struct SeekNow {
     seek_done: bool,
 }
 
+#[derive(Clone, Copy)]
 struct PendingResume {
     target_ms: u64,
     sent_ms: u64,
