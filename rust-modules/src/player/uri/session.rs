@@ -831,12 +831,21 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         UriDiag::Window {
             attempt: self.attempt,
             placed: rv != 0,
-            step: "place",
+            step: "rv0",
             src_w: nj_platform::tv::uri::CANVAS.0,
             src_h: nj_platform::tv::uri::CANVAS.1,
             rv,
         }
         .emit();
+        if rv != 0 {
+            self.window_place_retried = false;
+            if !self.plane_bound {
+                self.plane_bound = true;
+                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                self.queued_effects.push(Effect::PlaneBound { bound: true });
+            }
+            return;
+        }
         if rv == 0 {
             self.fail("window-unconfirmed", now_ms);
         }
