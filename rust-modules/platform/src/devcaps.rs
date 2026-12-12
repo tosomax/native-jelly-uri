@@ -686,10 +686,60 @@ pub fn dts_restore_active(conf: &str) -> bool {
     parse_gst_ranks(conf).get("adecswitch").is_some_and(|&rank| rank > 0)
 }
 
+/// Whether `probe` detected dts_restore_plus in `/etc/gst/gstcool.conf`. Written once at boot by
+/// [`probe`], read per play attempt by [`effective_caps`] — that split exists because the boot
+/// probe runs before the owner's *DTS to receiver* setting is restored from the session, so the
+/// setting cannot be consulted there (see [`dts_restore_trusted`]).
+static DTS_RESTORE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Issue #50 policy, as one pure predicate so the whole matrix is host-testable: trust
+/// dts_restore_plus's DTS decoder — keep the DTS row LG ranked out — exactly when the patch is
+/// detected **and** the owner has *DTS to receiver* on **and** the inverse developer trigger is
+/// absent. No trigger is needed to trust it any more.
+///
+/// The trigger that used to opt in (`nativejelly-dtsrestore`, dev builds only — a release build
+/// reads no trigger at all) is now the inverse override: its presence *disarms* the trust, for a
+/// set where the patch misbehaves in this app's buffer-stream feed. Whether that decoder engages
+/// for the feed rather than only LG's own player remains unverified on a set; trusting the row
+/// only admits DTS — the engine still decides the declaration per start, and a refused Load falls
+/// to the open recovery's server conversion.
+fn dts_restore_trusted(patch_active: bool, dts_setting_on: bool, distrust_trigger: bool) -> bool {
+    patch_active && dts_setting_on && !distrust_trigger
+}
+
+/// Is the `dtsrestore` developer trigger armed? Presence now means *do not trust* (see
+/// [`dts_restore_trusted`]); always `false` in a build without dev triggers.
+fn dtsrestore_distrusted() -> bool {
+    #[cfg(feature = "devtriggers")]
+    let distrusted = nj_base::devtrig::flag("dtsrestore");
+    #[cfg(not(feature = "devtriggers"))]
+    let distrusted = false;
+    distrusted
+}
+
+/// The one `audio: dts_restore …` line per trust value: logged by [`effective_caps`] when the
+/// detected patch's trust answer changes, so toggling the setting re-states it and an unchanged
+/// run does not repeat it on every attempt.
+fn log_dts_restore_trust(trusted: bool) {
+    static LAST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(trusted) {
+        return;
+    }
+    *last = Some(trusted);
+    drop(last);
+    nj_base::eventlog::log(&format!(
+        "audio: dts_restore detected=yes trusting={}",
+        if trusted { "yes" } else { "no" }
+    ));
+}
+
 /// [`apply_audio_restrictions`], and with `trust_dts_restore` a DTS that LG ranks out is kept when
-/// [`dts_restore_active`] says dts_restore_plus supplies a decoder. Whether its decoder engages for
-/// this app's buffer-stream feed (rather than only LG's own player) is unverified, so the caller
-/// passes `true` only under the `dtsrestore` developer trigger until a tester confirms it.
+/// [`dts_restore_active`] says dts_restore_plus supplies a decoder. The caller computes that
+/// argument with [`dts_restore_trusted`]; `probe` passes `false` because the boot snapshot is
+/// written before the owner's setting is restored, and [`effective_caps`] applies the trust per
+/// play attempt instead.
 pub fn apply_audio_restrictions_with(caps: &mut Caps, codename: &str, conf: &str, trust_dts_restore: bool) {
     // Upstream #1034: C1 webOS 6.5.3, surround Opus stalls above ~1500-byte
     // packets; Vorbis is refused with type=18 num=200. No broader family claim.
@@ -710,8 +760,8 @@ pub fn apply_audio_restrictions_with(caps: &mut Caps, codename: &str, conf: &str
         ("opus", &["opus_audiodec"][..], &["opusdec", "avdec_opus"][..], false),
         ("vorbis", &["vorbis_audiodec"][..], &["vorbisdec", "ivorbisdec"][..], false),
     ] {
-        // #50: when dts_restore_plus supplies the DTS decoder and the dev trigger trusts it, do not
-        // withdraw DTS on the LG ranks alone.
+        // #50: when dts_restore_plus supplies the DTS decoder and the caller trusts it
+        // (`dts_restore_trusted` in `effective_caps`), do not withdraw DTS on the LG ranks.
         if codec == "dts" && restored_dts {
             continue;
         }
@@ -857,11 +907,25 @@ pub fn effective_caps(rows: &[Refusal]) -> std::sync::Arc<Caps> {
     if dts || truehd {
         // The reading this attempt uses is the one already in; the nudge keeps the next fresh.
         sound_output::refresh();
+        // #50: a detected dts_restore_plus keeps the DTS row for this attempt when the owner
+        // turned *DTS to receiver* on — no developer trigger needed (`dtsrestore` now only
+        // disarms that trust). This is decided here, not in the boot snapshot `probe` writes,
+        // because `probe` runs before the setting is restored from the session; by the first
+        // play attempt the setting static above is the owner's. The PCM core still goes out
+        // only on the engine's fresh receiver reading, so this admission alone never sends
+        // IEC 61937 bursts to the set's speakers.
+        let patch_active = DTS_RESTORE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        let trusted = dts_restore_trusted(patch_active, dts, dtsrestore_distrusted());
+        if patch_active {
+            log_dts_restore_trust(trusted);
+        }
         if sound_output::latest().is_receiver() {
             if dts {
                 next = next.with_dts_passthrough();
             }
             next.truehd_passthrough = truehd;
+        } else if trusted {
+            next = next.with_dts_passthrough();
         }
     }
     std::sync::Arc::new(next)
@@ -960,18 +1024,12 @@ pub fn probe() {
     };
     let mut caps = caps;
     let ranks = std::fs::read_to_string("/etc/gst/gstcool.conf").unwrap_or_default();
-    let dts_restore = dts_restore_active(&ranks);
-    #[cfg(feature = "devtriggers")]
-    let trust_dts_restore = dts_restore && nj_base::devtrig::flag("dtsrestore");
-    #[cfg(not(feature = "devtriggers"))]
-    let trust_dts_restore = false;
-    if dts_restore {
-        nj_base::eventlog::log(&format!(
-            "devcaps: dts_restore_plus is active (adecswitch in gstcool.conf); its DTS decoder {}",
-            if trust_dts_restore { "is trusted for this run" } else { "is not used (unverified for buffer-stream playback)" }
-        ));
-    }
-    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, &ranks, trust_dts_restore);
+    // Record the detection for the per-attempt trust in `effective_caps` (#50), and apply the
+    // boot restrictions WITHOUT it: this probe runs before the session restores the owner's
+    // *DTS to receiver* setting, so `dts_restore_trusted` cannot be evaluated here yet. The
+    // `audio: dts_restore detected=yes trusting=…` line is logged there, with the live answer.
+    DTS_RESTORE_ACTIVE.store(dts_restore_active(&ranks), std::sync::atomic::Ordering::Relaxed);
+    apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, &ranks, false);
     if apply_dv_first_picture(&mut caps, &crate::tv::device::info().codename) {
         nj_base::eventlog::log("devcaps: dv-first-picture=idr (this firmware's Dolby Vision splitter takes only an IDR first)");
     }
@@ -1506,9 +1564,9 @@ mod tests {
         }
     }
 
-    /// Issue #50: dts_restore_plus binds a gstcool.conf with `adecswitch=320`. Its DTS decoder is
-    /// trusted only when the caller says so (the `dtsrestore` trigger), and never changes a set
-    /// whose own DTS decoder LG ranks in.
+    /// Issue #50: dts_restore_plus binds a gstcool.conf with `adecswitch=320`. `apply…_with` keeps
+    /// DTS for a caller that trusts it (the matrix below computes that trust), and never changes a
+    /// set whose own DTS decoder LG ranks in.
     #[test]
     fn dts_restore_plus_keeps_dts_only_when_trusted_and_only_where_lg_ranked_it_out() {
         // LG's own lines on a webOS 25 set without DTS, and a C3 (webOS 11.2) that has it.
@@ -1526,8 +1584,56 @@ mod tests {
         assert!(parse(REAL).unwrap().audio_has("dts"), "the fixture's table lists DTS");
         assert!(!has_dts(NO_DTS, true), "no dts_restore_plus: LG's ranks stand");
         assert!(has_dts(C3, false), "LG's own decoder: nothing to restore");
-        assert!(!has_dts(RESTORED, false), "untrusted: unchanged until a tester confirms it");
+        assert!(!has_dts(RESTORED, false), "untrusted: LG's ranks still withdraw DTS here");
         assert!(has_dts(RESTORED, true));
+    }
+
+    /// Issue #50 trust matrix: patch present/absent × *DTS to receiver* on/off × the
+    /// `dtsrestore` trigger (now the inverse override). Only patch + setting on + trigger off
+    /// trusts the patch — and that case must keep the DTS row no trigger-armed run needed first.
+    #[test]
+    fn dts_restore_trust_matrix_patch_setting_trigger() {
+        const NO_DTS: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n";
+        const RESTORED: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\nadecswitch=320\n";
+        // The predicate itself, all eight combinations.
+        for (patch, setting, trigger, want) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert_eq!(
+                dts_restore_trusted(patch, setting, trigger),
+                want,
+                "patch={patch} setting={setting} trigger={trigger}",
+            );
+        }
+        // The same matrix through the restrictions, on a table that lists DTS and ranks that
+        // withdraw it: the row survives only in the one trusted cell.
+        let kept = |conf: &str, setting_on: bool, trigger_on: bool| {
+            let trust = dts_restore_trusted(dts_restore_active(conf), setting_on, trigger_on);
+            let mut caps = parse(REAL).unwrap();
+            apply_audio_restrictions_with(&mut caps, "unmeasured", conf, trust);
+            caps.audio_has("dts")
+        };
+        assert!(
+            kept(RESTORED, true, false),
+            "patch + DTS to receiver on + trigger off keeps DTS (#50)"
+        );
+        assert!(
+            !kept(RESTORED, true, true),
+            "the trigger now disarms the trust, it does not grant it"
+        );
+        assert!(!kept(RESTORED, false, false), "no setting, no trust");
+        assert!(!kept(RESTORED, false, true));
+        assert!(!kept(NO_DTS, true, false), "no patch: LG's ranks stand");
+        assert!(!kept(NO_DTS, true, true));
+        assert!(!kept(NO_DTS, false, false));
+        assert!(!kept(NO_DTS, false, true));
     }
 
     #[test]

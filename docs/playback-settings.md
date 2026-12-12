@@ -56,12 +56,16 @@ Without HBR, or with *Dolby TrueHD to receiver* off, TrueHD keeps the on-TV AC-3
 **dts_restore_plus on newer TVs (issue #50, unverified).** On the webOS 25/26 sets it targets,
 [dts_restore_plus](https://github.com/josippapez/dts_restore_plus) adds its own DTS decoder to LG's
 GStreamer pipeline and binds its own `/etc/gst/gstcool.conf`, which names its decoder switch
-`adecswitch`. `devcaps::dts_restore_active` detects that line and the boot log says so. LG's own DTS
-decoders stay ranked 0 there, so without more the app still converts DTS on the server. Whether
-dts_restore_plus's decoder also serves this app's buffer-stream feed (and not only LG's own player)
-has not been seen on a set, so the app keeps DTS for it only under the `dtsrestore` developer trigger
-(`/tmp/nativejelly-dtsrestore`, a debug build). A set whose own DTS decoder LG ranks in, such as the
-C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected.
+`adecswitch`. `devcaps::dts_restore_active` detects that line (rank > 0). LG's own DTS decoders stay
+ranked 0 there, so the boot caps withdraw DTS as before — but per play attempt, when the patch is
+detected **and** *DTS to receiver* is on, the DTS row is kept (`devcaps::dts_restore_trusted` in
+`effective_caps`; the log line reads `audio: dts_restore detected=yes trusting=yes`). **No developer
+trigger is needed for that.** The old `dtsrestore` trigger (`/tmp/nativejelly-dtsrestore`, a debug
+build) is now the inverse override: arming it disarms the trust on a set where the patch misbehaves
+in this app's feed. Whether dts_restore_plus's decoder also serves this app's buffer-stream feed
+(and not only LG's own player) has not been seen on a set, so on webOS 25 the core below remains
+experimental and unverified — the receiver should show **DTS**. A set whose own DTS decoder LG
+ranks in, such as the C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected either way.
 
 **The PCM core.** The app packs each 48 kHz DTS core frame into an IEC 61937 burst (as FFmpeg's
 `spdif` muxer does) and declares the stream `PCM` with `pcmInfo` S16LE stereo 48 (kHz). LG allocates

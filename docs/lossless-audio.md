@@ -28,7 +28,9 @@ TV's ordinary audio path is used.
 On webOS 25 the full DTS-HD/TrueHD carrier is not used (it stays webOS 6 only): with **DTS to
 receiver** on, the sound output on a receiver and *Digital Sound Output* on Pass Through (or
 Auto), only the DTS 5.1 core is sent, as IEC 61937 bursts in stereo PCM — **experimental and
-unverified** on webOS 25, and it should show as **DTS** (not DTS-HD MA) at the receiver.
+unverified** on webOS 25, and it should show as **DTS** (not DTS-HD MA) at the receiver. On a
+rooted webOS 25 set with dts_restore_plus detected, **DTS to receiver** alone (no developer
+trigger) now keeps the DTS track admitted; the core route above is still the unverified part.
 
 A TV that had the earlier single *Lossless audio to receiver* setting on starts with both turned on.
 
