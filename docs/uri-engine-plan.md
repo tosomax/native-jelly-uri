@@ -324,3 +324,49 @@ a feed cannot resume against a server that is gone.
 mapping may decline, and the decline is a product behaviour. The module keeps its signature, but
 `Ambiguous` is now the expected answer for duplicate descriptors and must be exercised by a test that
 v1 would have passed with a wrong index.
+
+## v3 — what the brainstorming added (12 Dec)
+
+An independent brainstorming pass (different model, same inputs) produced four changes worth taking and
+one alternative worth recording.
+
+**1. Audio identity is richer than we assumed.** The service's `sourceInfo` carries
+`audioTrackInfo` (codec, PID, language, channels) and `audioInfo` names the *selected* track. A PID,
+where present, is an exact key: when both sides have one, the map is decided by PID and the
+descriptor matching only covers tracks without it. That turns "identical descriptors" from a guess
+into a rarity. `ContainerTrack` and `ServiceTrackView` therefore grow `pid: Option<i64>`, and the
+mapping prefers it. The verification after `selectTrack` also stops trusting the index alone: the
+`audioInfo` that follows must agree on codec/channels/language for the chosen index.
+
+**2. The clock needs epochs, and the reported position must not be interpolated.** Concretely: a
+monotone anchored interpolation `pos = last_ms + (mono − t)`; staleness ceiling ~2 s after which it
+freezes and logs (never free-runs); a ±2% slew below 150 ms of error, a snap above 500 ms; on pause,
+freeze at the `paused` event; on resume, re-anchor on the first `currentTime`; on seek, start an
+epoch — every sample received before the attributed `seekDone` is discarded, the floor is reset only
+there. Duration comes from `sourceInfo`/metadata, never from `currentTime`. To Jellyfin we report the
+last **confirmed** sample, not the interpolated one. A backwards jump over 2 s with no seek of ours is
+a reload inside the service: re-anchor and log it.
+
+**3. The handoff can be prepared, not improvised.** While the URI play is alive, the feed's demux can
+already be opened and seeked to the target position (~1–2 s before the last confirmed sample): it
+touches only our own HTTP client, never `com.webos.media`. After `Released`, only the Load remains.
+The handoff is complete at the feed's first `seen_frame`, and the old window is destroyed first (two
+video planes flicker).
+
+**4. The subtitle overlay has local precedent, on this very firmware.** In buffer-feed the app already
+composites its HUD and cues over an exported window on webOS 25, and the URI mode's own tests on
+webOS 26 measured app overlays composited over the pipeline's picture. So the topology is not
+speculative — what is unmeasured is the same overlay above a pipeline in *another* process on webOS
+25. The first device probe is therefore cheap: a URI play with an opaque HUD rectangle and a fake cue.
+If it fails, the fallbacks in order: shrink the video's dst rect and keep a band for cues; let the
+service draw the **embedded text** tracks (`selectTrack text` + subtitle enable, losing our styling);
+a separate subtitle window; and only last, hand off to feed.
+
+Additionally, the service's own **text subtitle** path is recorded as an option: it costs the styling,
+the position offset and the "Off" case the app controls, so it is a fallback, not the design.
+
+**Recorded, not adopted: local remux/HLS.** A server inside the app that remuxes the original to one
+audio track in the chosen order, with cues as a WebVTT rendition and the DTS bitstream untouched,
+removes the track-mapping problem, the reordering problem and the overlay dependency in one move. It
+also adds an HTTP server, an index and its own seek semantics to a player that has none — a project of
+its own. It stays on the table if the mapping or the overlay prove unworkable on the device.
