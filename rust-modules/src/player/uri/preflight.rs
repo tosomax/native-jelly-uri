@@ -324,9 +324,9 @@ mod tests {
         assert_eq!(check(&input), Err(Decline::DolbyVision));
         input.os_minor = 3;
         assert_eq!(check(&input), Ok(()));
-        input.os_major = 9;
-        input.os_minor = 9;
-        assert_eq!(check(&input), Err(Decline::DolbyVision));
+        input.os_major = 5;
+        input.os_minor = 0;
+        assert_eq!(check(&input), Err(Decline::DolbyVision), "MKV DV before 10.3 on an admitted major");
         input.os_major = 10;
         input.os_minor = 3;
         assert_eq!(check(&input), Ok(()));

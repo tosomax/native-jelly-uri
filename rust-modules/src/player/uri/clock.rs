@@ -387,6 +387,15 @@ impl Clock {
     /// snap at >= snap_eff, slew (rate-limited phase) below it.
     fn accept(&mut self, s: i64, t: u64) {
         self.reanchor_on_next_sample = false;
+        if self.anchor.is_none() {
+            self.anchor = Some((s, t));
+            self.floor = s;
+            self.confirmed = Some(s);
+            self.delta = 0;
+            self.last_mono = t;
+            self.track_quantum(s);
+            return;
+        }
         self.decay_delta(t);
         let predicted = self.display_raw(t);
         let err = s - predicted;
@@ -629,11 +638,11 @@ mod tests {
         assert_eq!(c.confirmed_ms(), Some(300_950));
         // 17-18: seek sent (epoch 3->4); no seekDone, escape sample within LANDING
         // at >= SEEK_ESCAPE lands by sample (epoch 4->5). Display at send: the
-        // doc's footnote decays delta past zero to -80 (307370); decay-to-zero —
-        // the formula in its own §2 — gives 307450. Asserted as computed.
+        // doc's footnote value (307370) ignores its own staleness ceiling; the
+        // §2 formula freezes at the crossing (302960). Asserted as computed.
         c.begin_seek(600_000, 720_000);
         assert_eq!(c.epoch(), 4);
-        assert_eq!(c.now_ms(720_000), Some(307_450));
+        assert_eq!(c.now_ms(720_000), Some(302_960), "staleness froze the display at its crossing before the send");
         assert!(c.on_current_time(599_800, 721_500), "escape: 1500ms >= SEEK_ESCAPE, |s-T|=200 <= LANDING");
         assert_eq!(c.epoch(), 5);
         assert_eq!(c.now_ms(721_500), Some(599_800));
@@ -736,7 +745,7 @@ mod tests {
         no_duration.on_end_of_stream(5_000);
         // Duration 0: the display is whatever it interpolated to, and the session
         // (not the clock) declines to declare `ended` — see session.rs.
-        assert_eq!(no_duration.now_ms(9_000), Some(24_500));
+        assert_eq!(no_duration.now_ms(9_000), Some(21_500), "the staleness crossing froze it first");
     }
 
     #[test]

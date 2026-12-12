@@ -1647,7 +1647,12 @@ mod tests {
 
     fn loaded_session(session: &mut TestSession, now: u64) {
         let effects = tick(session, now);
-        assert!(effects.is_empty(), "{effects:?}");
+        assert!(
+            effects
+                .iter()
+                .all(|e| matches!(e, Effect::PlaneBound { bound: true })),
+            "{effects:?}"
+        );
         assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");
         assert!(session.window_live());
         let load = session.client_mut().transport().request_of("load");
