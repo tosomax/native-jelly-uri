@@ -427,3 +427,53 @@ explained in Settings, not as a per-play error.
 five seconds on screen; (2) having to reason per file because preflight refuses the obvious; (3)
 losing one of the ten daily behaviours — the DTS:X badge on the receiver does not pay for an evening
 of friction.
+
+## v5 — architecture decisions (maintenance review)
+
+**D1. One live session, as a sum type.** `enum Session { Feed(Engine), Uri(UriSession) }` in the
+adapter. No `kind` flag and no `uri_tried: bool` beside it: the type is the state. `teardown` matches
+exhaustively and calls `UriSession::stop()` before every early return (today's `if !pa.is_live() … return`
+would skip the unload). The handoff permission is a **linear token** (`Option<HandoffToken>`,
+consumed), not a boolean.
+
+**D2. `SHARED` is not "one writer per field".** `playpos_ns` already has four writers
+(`mod.rs:2386`, `engine.rs:2050/2062/5196`, `pump.rs:1681`). The sum type removes the *simultaneous*
+race but not the *temporal* one: a URI callback arriving after the release would publish into a
+`SHARED` the feed has already reset. So the clock facts become private behind
+`Clock { confirmed_ns, display_ns, epoch }`, with `publish_confirmed(epoch, ns)` that rejects a stale
+epoch. `confirmed` is what is reported to Jellyfin and what `ended` uses; `display` is the
+interpolated value the HUD and subtitles read. Tests: a stale sample is rejected; a backwards jump
+with no seek of ours is clamped; `confirmed` is never interpolated; `ended` requires a duration.
+
+**D3. The engines emit primitives; the coordinator owns behaviour.** `Loaded`, `Position`,
+`SeekLanded`, `TrackConfirmed`, `EndOfStream`, `Failed`. One coordinator owns resume, episode end,
+seek landing tolerance, track confirmation, stop and reporting, so the two engines cannot drift. The
+feed's assumptions are isolated behind narrow seams: `PositionSource` (PTS at 5 Hz vs `currentTime`
+at ~1 Hz), `PictureEvidence` (presented frame vs `videoInfo`, which is not proof of a picture),
+`MediaFacts` (demux vs `sourceInfo`), `SeekMechanism` (in-place keyframe vs attributed `seekDone`),
+`TrackIntent` (demux reload vs `selectTrack`), `CueSource`.
+
+**D4. Keep URI alive without hardware.** A `UriMedia` trait injected into the state machine, with
+`HostUriMedia` built on the **existing host simulator** and 3–5 cleaned device event fixtures. The
+state machine stays pure and runs on a laptop. Do not build a GStreamer simulator: fake LS2 only.
+
+**D5. DTS support is one pure tri-state function.** R7 implemented as
+`dts_support(snapshot, sound_output, edid) -> {Unknown, PatchPresent, PipelineDtsRanked, Confirmed}`,
+with `Confirmed` only when every fact is fresh; the UI shows the tri-state with its reason, and the
+engine declines on `Unknown`. Fixtures cover `gstcool.conf` and the device table, partial patches
+included. R7 done badly is the worst debt in this design: a heuristic "detected" that lies poisons
+every report after it.
+
+**D6. Delete, don't keep.** The ACB path in URI v1 (webOS 25 declines it), the async facade, local
+subtitle demux as a default, Plyn fixtures, and the local remux. Do not build: engine traits with
+no-op defaults, a second reporter or a second clock, a TV-pipeline simulator, `bool detected` as a
+heuristic, per-phase timers, compile-time features for URI, per-engine copies of resume/report/HUD/
+subtitles, or tests on logs / mocked JSON / slept timeouts.
+
+**D7. Test pyramid that fits a 6–9 minute CI.** L0 ~150–200 pure tests (<1 s); L1 8–12 host-simulator
+scenarios (2–4 s); L2 12–15 Feed/Uri conformance scenarios run on both engines (<1 s); L3 3–5 fixtures
+(<1 s). Cost: +20–40 s on `quick.yml`, +1–2 min on CI. L4 (FFmpeg) stays where it is; L5 is the
+manual S1–S7 sequence plus the ten daily behaviours, once per milestone.
+
+**D8. Conformance is a suite, not a habit.** The same sequence (start → seek → track change → end of
+stream → stop) is executed against Feed and Uri; a refactor that breaks one engine fails the suite.
