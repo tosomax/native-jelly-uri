@@ -59,10 +59,18 @@ GStreamer pipeline and binds its own `/etc/gst/gstcool.conf`, which names its de
 `adecswitch`. `devcaps::dts_restore_active` detects that line (rank > 0). LG's own DTS decoders stay
 ranked 0 there, so the boot caps withdraw DTS as before — but per play attempt, when the patch is
 detected **and** *DTS to receiver* is on, the DTS row is kept (`devcaps::dts_restore_trusted` in
-`effective_caps`; the log line reads `audio: dts_restore detected=yes trusting=yes`). **No developer
-trigger is needed for that.** The old `dtsrestore` trigger (`/tmp/nativejelly-dtsrestore`, a debug
-build) is now the inverse override: arming it disarms the trust on a set where the patch misbehaves
-in this app's feed. Whether dts_restore_plus's decoder also serves this app's buffer-stream feed
+`effective_caps`). **No developer trigger is needed for that.** The check is deliberately
+**fail-open**: the only evidence is the `adecswitch > 0` line itself, which cannot prove the
+decoder plugin loaded — a partial patch (decoder absent, plugin not loaded, stale conf) keeps the
+row, the server does not convert, and the track can play **silently**, with no Load refusal for
+the open recovery to act on. That risk is the accepted opt-in of the setting (its copy warns the
+track can go silent; turn it off for the server conversion), and there is no extra gate. It stays
+diagnosable in one line: the first DTS play of a run logs
+`audio: dts_restore detected=yes trusting=yes evidence=gstcool adecswitch>0 route=<chosen>`, and
+`effective_caps` logs the same trust marker when its answer changes. The old `dtsrestore` trigger
+(`/tmp/nativejelly-dtsrestore`, a debug build) is now the inverse override: arming it disarms the
+trust on a set where the patch misbehaves in this app's feed. Whether dts_restore_plus's decoder
+also serves this app's buffer-stream feed
 (and not only LG's own player) has not been seen on a set, so on webOS 25 the core below remains
 experimental and unverified — the receiver should show **DTS**. A set whose own DTS decoder LG
 ranks in, such as the C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected either way.
@@ -75,8 +83,11 @@ samples per frame needs 2044 of 2040 bytes) is refused before any audio is fed, 
 converts it on the server. On webOS 25 this core is the only DTS route (the DD+ carrier stays gated
 on webOS 6 in `es_carrier::firmware_measured`) and it is unverified there: the armed log line reads
 `audio: core iec61937 on webos 25 (unverified)`, and the `/tmp/nativejelly-nocore25` developer
-trigger (a debug build) disarms it on that major alone, leaving the declaration as plain `DTS` for
-the open recovery to convert if LG refuses it.
+trigger disarms it on that major alone, leaving the declaration as plain `DTS` for the open
+recovery to convert if LG refuses it. That trigger exists **only in development builds** — without
+`devtriggers`, `devtrig::flag` is `false` at compile time, so it is not a user escape hatch and
+release builds cannot be disarmed with it; for a user, turning *DTS to receiver* off is the way
+to stop this route.
 
 **The DD+ carrier** (`player/es_carrier.rs`). LG's own audio library (liblxa, with libkadaptor and
 libpf) runs inside this process, and for a Dolby Digital Plus title it packs each E-AC-3 frame into

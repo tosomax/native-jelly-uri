@@ -704,8 +704,31 @@ static DTS_RESTORE_ACTIVE: std::sync::atomic::AtomicBool =
 /// for the feed rather than only LG's own player remains unverified on a set; trusting the row
 /// only admits DTS — the engine still decides the declaration per start, and a refused Load falls
 /// to the open recovery's server conversion.
+///
+/// **Fail-open, by decision (not by accident).** The only evidence is one config line
+/// (`adecswitch > 0` in gstcool.conf): it cannot prove the decoder plugin loaded or that the
+/// patch is whole. A partial patch therefore keeps the row, the server does not convert, and if
+/// nothing decodes the track the failure is *silence*, which the Load-refusal recovery cannot
+/// see. The owner accepted that opt-in risk for rooted sets running a working patch (the
+/// setting's own copy says the track can go silent), so there is deliberately **no additional
+/// gate** here. What keeps it diagnosable is the log evidence at the first DTS play
+/// (`audio: dts_restore detected=yes trusting=yes evidence=gstcool adecswitch>0 …`): one line
+/// that says which assumption was trusted. Pinned by
+/// `a_detected_patch_is_trusted_on_the_conf_alone_fail_open_by_decision`.
 fn dts_restore_trusted(patch_active: bool, dts_setting_on: bool, distrust_trigger: bool) -> bool {
     patch_active && dts_setting_on && !distrust_trigger
+}
+
+/// Whether `probe` detected dts_restore_plus (see `DTS_RESTORE_ACTIVE`). Read at a DTS play
+/// start so the log line there can name the evidence the trust rested on.
+pub fn dts_restore_detected() -> bool {
+    DTS_RESTORE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The live trust answer: detected patch + the owner's current *DTS to receiver* setting +
+/// the inverse trigger, evaluated now (the per-attempt form is [`attempt_passthrough`]).
+pub fn dts_restore_trusted_now() -> bool {
+    dts_restore_trusted(dts_restore_detected(), dts_passthrough(), dtsrestore_distrusted())
 }
 
 /// Is the `dtsrestore` developer trigger armed? Presence now means *do not trust* (see
@@ -730,7 +753,7 @@ fn log_dts_restore_trust(trusted: bool) {
     *last = Some(trusted);
     drop(last);
     nj_base::eventlog::log(&format!(
-        "audio: dts_restore detected=yes trusting={}",
+        "audio: dts_restore detected=yes trusting={} evidence=gstcool adecswitch>0",
         if trusted { "yes" } else { "no" }
     ));
 }
@@ -891,6 +914,35 @@ pub fn learning_firmware() -> Option<(String, String)> {
         .then(|| (info.codename.clone(), info.build.clone()))
 }
 
+/// The passthrough half of one attempt, as a pure seam over the boot snapshot: every input the
+/// statics and the sound-output reading would supply, passed in, so the whole
+/// patch × setting × receiver × trigger matrix is host-testable without a set. Returns the
+/// attempt's caps and the trust answer (for the log line).
+///
+/// Admission only: keeping the DTS row here never by itself sends a burst — the engine sends
+/// the PCM core only on its own fresh receiver reading, so a trusted-but-speakers attempt
+/// admits the track (for the patch's decoder) without IEC 61937 reaching the set's speakers.
+/// `truehd_passthrough` keeps its older rule: set only on a receiver reading.
+fn attempt_passthrough(
+    mut next: Caps,
+    patch_active: bool,
+    dts_setting: bool,
+    truehd_setting: bool,
+    receiver: bool,
+    distrust_trigger: bool,
+) -> (Caps, bool) {
+    let trusted = dts_restore_trusted(patch_active, dts_setting, distrust_trigger);
+    if receiver {
+        if dts_setting {
+            next = next.with_dts_passthrough();
+        }
+        next.truehd_passthrough = truehd_setting;
+    } else if trusted {
+        next = next.with_dts_passthrough();
+    }
+    (next, trusted)
+}
+
 /// One play attempt's capability value: the write-once boot snapshot less the
 /// stored refusals watched on this build. A set that cannot name its firmware
 /// applies none. Every route gate and the Jellyfin profile of the attempt read
@@ -911,22 +963,20 @@ pub fn effective_caps(rows: &[Refusal]) -> std::sync::Arc<Caps> {
         // turned *DTS to receiver* on — no developer trigger needed (`dtsrestore` now only
         // disarms that trust). This is decided here, not in the boot snapshot `probe` writes,
         // because `probe` runs before the setting is restored from the session; by the first
-        // play attempt the setting static above is the owner's. The PCM core still goes out
-        // only on the engine's fresh receiver reading, so this admission alone never sends
-        // IEC 61937 bursts to the set's speakers.
+        // play attempt the setting static above is the owner's.
         let patch_active = DTS_RESTORE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
-        let trusted = dts_restore_trusted(patch_active, dts, dtsrestore_distrusted());
+        let (applied, trusted) = attempt_passthrough(
+            next,
+            patch_active,
+            dts,
+            truehd,
+            sound_output::latest().is_receiver(),
+            dtsrestore_distrusted(),
+        );
         if patch_active {
             log_dts_restore_trust(trusted);
         }
-        if sound_output::latest().is_receiver() {
-            if dts {
-                next = next.with_dts_passthrough();
-            }
-            next.truehd_passthrough = truehd;
-        } else if trusted {
-            next = next.with_dts_passthrough();
-        }
+        next = applied;
     }
     std::sync::Arc::new(next)
 }
@@ -1634,6 +1684,90 @@ mod tests {
         assert!(!kept(NO_DTS, true, true));
         assert!(!kept(NO_DTS, false, false));
         assert!(!kept(NO_DTS, false, true));
+    }
+
+    /// **Fail-open, written down.** A conf that names only `adecswitch=320` — no decoder
+    /// element ranked in, nothing proving the plugin loaded — still counts as detected, and
+    /// with the setting on the DTS row is kept. That is the owner's accepted opt-in risk on
+    /// a rooted set with a working patch: a partial patch can leave the track silent, with
+    /// no Load refusal for the recovery to act on. This test pins that as a decision (see
+    /// `dts_restore_trusted`), not as an accident of the rank check; the safeguard is the
+    /// setting copy's silence warning and the `evidence=gstcool adecswitch>0` log line.
+    #[test]
+    fn a_detected_patch_is_trusted_on_the_conf_alone_fail_open_by_decision() {
+        // LG ranks every DTS decoder out and names no software decoder at all: the conf
+        // alone, with its one `adecswitch` line, is the entire evidence.
+        const PARTIAL: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\nadecswitch=320\n";
+        assert!(dts_restore_active(PARTIAL), "the rank line is the detection evidence");
+        let trust = dts_restore_trusted(dts_restore_active(PARTIAL), true, false);
+        assert!(trust, "patch + setting on + trigger off trusts, on the conf alone");
+        let mut caps = parse(REAL).unwrap();
+        apply_audio_restrictions_with(&mut caps, "unmeasured", PARTIAL, trust);
+        assert!(caps.audio_has("dts"), "fail-open: the row is kept even for a partial patch");
+    }
+
+    /// The `effective_caps` passthrough half, through its pure seam: all sixteen
+    /// patch × setting × receiver × trigger combinations (the required 2×2×2 at trigger
+    /// off, plus the trigger-on row). The row is kept exactly when the setting is on and
+    /// (a receiver is read **or** the patch is trusted); with no receiver and no trust the
+    /// caps come back byte-identical — no admission, hence no burst route at all.
+    #[test]
+    fn attempt_passthrough_matrix_patch_setting_receiver_trigger() {
+        const NO_DTS: &str = "[rank]\ndts_audiodec=0\n[sw_decoder]\navdec_dca=0\n";
+        let mut base = parse(REAL).unwrap();
+        apply_audio_restrictions_with(&mut base, "unmeasured", NO_DTS, false);
+        assert!(!base.audio_has("dts") && !base.dts_passthrough, "boot caps withdrew DTS");
+        for patch in [false, true] {
+            for setting in [false, true] {
+                for receiver in [false, true] {
+                    for trigger in [false, true] {
+                        let trusted = dts_restore_trusted(patch, setting, trigger);
+                        let (out, got_trusted) = attempt_passthrough(
+                            base.clone(),
+                            patch,
+                            setting,
+                            false,
+                            receiver,
+                            trigger,
+                        );
+                        let tag = format!(
+                            "patch={patch} setting={setting} receiver={receiver} trigger={trigger}"
+                        );
+                        assert_eq!(got_trusted, trusted, "{tag}");
+                        let want = setting && (receiver || trusted);
+                        assert_eq!(out.audio_has("dts"), want, "{tag}");
+                        assert_eq!(out.dts_passthrough, want, "{tag}");
+                        if want {
+                            assert!(out.audio_supports("dts", 6), "{tag}: admitted at 5.1");
+                        }
+                        if !receiver && !trusted {
+                            assert_eq!(out, base, "{tag}: no admission — caps unchanged");
+                        }
+                        assert!(!out.truehd_passthrough, "{tag}: TrueHD setting was off");
+                    }
+                }
+            }
+        }
+        // The named cells, spelled out:
+        let kept = |patch: bool, setting: bool, receiver: bool, trigger: bool| {
+            attempt_passthrough(base.clone(), patch, setting, false, receiver, trigger)
+                .0
+                .audio_has("dts")
+        };
+        assert!(kept(true, true, true, false), "patch + setting + receiver keeps DTS");
+        assert!(
+            kept(true, true, false, false),
+            "trusted patch keeps DTS without a receiver reading"
+        );
+        assert!(!kept(true, false, true, false), "patch + setting off: DTS gone");
+        assert!(kept(false, true, true, false), "no patch + receiver: unchanged behaviour keeps it");
+        assert!(!kept(false, true, false, false), "no patch, no receiver: DTS gone, no burst route");
+        assert!(!kept(true, true, true, true), "the trigger disarms trust even on a receiver");
+        // TrueHD keeps its receiver-only rule inside the same seam.
+        let (out, _) = attempt_passthrough(base.clone(), true, true, true, false, false);
+        assert!(out.audio_has("dts") && !out.truehd_passthrough, "trusted DTS admitted, TrueHD not");
+        let (out, _) = attempt_passthrough(base.clone(), false, false, true, true, false);
+        assert!(out.truehd_passthrough && !out.audio_has("dts"), "receiver sets TrueHD alone");
     }
 
     #[test]

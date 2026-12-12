@@ -1748,8 +1748,11 @@ fn start_bufferfeed_inner(
             // WebOS 25: the core is the only DTS route there (the carrier below is never
             // available on that major), so it is armed as on any other set — but it is
             // unverified on that firmware, and the `nocore25` developer trigger disarms it
-            // (dev builds only) if it breaks on a set, without touching the owner's
-            // `DTS to receiver` setting or any other major's behaviour.
+            // if it breaks on a set, without touching the owner's `DTS to receiver` setting
+            // or any other major's behaviour. That trigger is a DEVELOPMENT instrument
+            // only: without the `devtriggers` feature `devtrig::flag` is `false` at compile
+            // time, so a release build cannot be disarmed this way — it is not a user escape
+            // hatch, and the user-facing way to stop this route is the setting itself.
             let major = nj_platform::tv::device::info().major;
             if dts_iec && !core_allowed(major, nj_base::devtrig::flag("nocore25")) {
                 dts_iec = false;
@@ -1765,7 +1768,29 @@ fn start_bufferfeed_inner(
             } else if dts_iec && core_unverified(major) {
                 log("audio: core iec61937 on webos 25 (unverified)");
             }
+            let dts_play = ac == "DTS";
             let ac = if carrier || truehd { "AC3 PLUS" } else if dts_iec { "PCM" } else { ac };
+            // First DTS play of this run on a set where dts_restore_plus was detected: name
+            // the route chosen and the evidence the trust rested on, in one line — a silent
+            // track from a partial patch (fail-open, `devcaps::dts_restore_trusted`) is
+            // diagnosable from this line alone.
+            if dts_play && nj_platform::devcaps::dts_restore_detected() {
+                static DTS_RESTORE_ROUTE_LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !DTS_RESTORE_ROUTE_LOGGED.swap(true, Ordering::AcqRel) {
+                    let route = if carrier {
+                        "ddplus-carrier"
+                    } else if dts_iec {
+                        "pcm-core"
+                    } else {
+                        "dts-declared"
+                    };
+                    log(&format!(
+                        "audio: dts_restore detected=yes trusting={} evidence=gstcool adecswitch>0 route={route}",
+                        if nj_platform::devcaps::dts_restore_trusted_now() { "yes" } else { "no" }
+                    ));
+                }
+            }
             SHARED.dg_load_a.store(diagnostic, Ordering::Relaxed);
             audio_declared = ac;
             // The sink envelope — `adaptiveStreaming`'s maxWidth/maxHeight/maxFrameRate — used

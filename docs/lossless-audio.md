@@ -31,6 +31,11 @@ Auto), only the DTS 5.1 core is sent, as IEC 61937 bursts in stereo PCM — **ex
 unverified** on webOS 25, and it should show as **DTS** (not DTS-HD MA) at the receiver. On a
 rooted webOS 25 set with dts_restore_plus detected, **DTS to receiver** alone (no developer
 trigger) now keeps the DTS track admitted; the core route above is still the unverified part.
+Detection reads only the patch's configuration line, not whether its decoder actually loaded:
+**if the patch is not working, the DTS track can play silently** — turn **DTS to receiver** off
+and the server converts the track instead. (The `nocore25` switch mentioned in the developer
+docs exists only in development builds; it is not a setting you can use — the setting above is
+the way to stop this route.)
 
 A TV that had the earlier single *Lossless audio to receiver* setting on starts with both turned on.
 
