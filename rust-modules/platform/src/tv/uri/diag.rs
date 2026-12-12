@@ -1077,7 +1077,14 @@ mod tests {
         // caller extracts only the numeric code (protocol::decode already scrubs; the
         // serializer could not carry the text even if handed it).
         let hostile = "http://10.0.0.5:8096/Videos/x/stream.mkv?ApiKey=SEGRETO fail";
-        let code: i64 = hostile.split("ApiKey=").nth(1).unwrap().len() as i64;
+        let code: i64 = hostile
+            .split("ApiKey=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .len() as i64;
         let line = UriDiag::ServiceError {
             attempt: 9,
             code,

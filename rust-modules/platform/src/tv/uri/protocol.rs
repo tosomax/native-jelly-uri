@@ -339,6 +339,13 @@ impl IfEmptyThen for String {
 ///
 /// `audioInfo.track` (the selected index) marks its entry `selected`.
 fn service_tracks(info: &Value) -> Vec<ServiceTrack> {
+    if let Some(list) = info.as_array() {
+        return list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| track_from(entry, i as i64, None))
+            .collect();
+    }
     let selected_index = info.get("track").and_then(Value::as_i64);
     let list = if let Some(list) = info.get("tracks").and_then(Value::as_array) {
         Some(list.clone())
@@ -630,7 +637,7 @@ mod tests {
             decode(r#"{"error":"failure","errorCode":104}"#).events,
             [UriEvent::Error {
                 code: 104,
-                text: String::new()
+                text: "failure".into()
             }]
         );
         assert!(decode(r#"{"errorCode":0,"playing":true}"#).events.contains(&UriEvent::Playing));

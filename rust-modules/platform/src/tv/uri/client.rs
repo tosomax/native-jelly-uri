@@ -901,7 +901,7 @@ impl UriMedia for UnavailableTransport {
 // PLAN-DEVIATION: see the module doc — the worker exists only in the configurations
 // `webos::ls2` exists in, because those are the only ones that link libluna-service2.
 #[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
-pub type DefaultTransport = WorkerTransport;
+pub type DefaultTransport = worker::WorkerTransport;
 #[cfg(not(all(
     not(feature = "hostsim"),
     not(any(test, feature = "test-support"))
@@ -1296,7 +1296,7 @@ mod worker {
             if self.session != Some(session) {
                 return Vec::new();
             }
-            self.shared.as_ref().map_or_else(Vec::new, Shared::drain)
+            self.shared.as_ref().map_or_else(Vec::new, |s| s.drain())
         }
 
         fn close(&mut self, session: SessionId) {
@@ -1314,7 +1314,7 @@ mod worker {
                 && self
                     .shared
                     .as_ref()
-                    .is_some_and(Shared::is_released)
+                    .is_some_and(|s| s.is_released())
         }
     }
 }
