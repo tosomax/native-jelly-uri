@@ -1,0 +1,1327 @@
+//! The URI play session: the plan's state machine, its timeouts, and the one-way,
+//! at-most-once handoff to the feed path — with the v2/v3 corrections built in.
+//!
+//! ```
+//! Idle -register-> Registered -window-> WindowReady -load-> Loaded
+//! Loaded -audioInfo-> Mapped -[selectTrack]-> Selected -play-> Playing
+//! Playing <-pause/resume-> Playing
+//! Playing -seek-> Seeking -seekDone+currentTime-> Playing
+//! Playing -endOfStream-> Ended
+//! any failure/timeout -> HandedOff (feed), never back
+//! ```
+//!
+//! # Ownership and the latch (v2 §1) — integration contract for the route lane
+//!
+//! `start_bufferfeed_inner` is the entry of every load (`reload_at` and
+//! `switch_audio_native` return to it), so the branch to URI must be taken there, behind
+//! a latch read **before** the backend is chosen: [`UriLatch`] (or a `uri_tried` flag on
+//! `PlaybackSession` carrying the same semantics) allows URI exactly once per play.
+//! In URI there is no `reload_at`: a reload is `stop()` + `begin()` under the same
+//! latch (this session re-begins cleanly after a terminal release). `teardown`
+//! (`engine.rs:2313`) treats "no Engine" as nothing-to-close, so it needs the explicit
+//! branch: `kind == SessionKind::Uri` → `uri_session.stop(now)`, then keep polling with
+//! the main-thread token until the `Released` effect — unload → fence (the transport's
+//! linger + confirmed unregister) → window destroy, in that order, or BACK leaves the
+//! system pipeline alive. `SessionKind` is the adapter-side discriminant the route lane
+//! stores beside the session this machine is handed through.
+//!
+//! # The `SHARED` contract (v2 §2)
+//!
+//! One writer per fact today; URI must not leave the spinner spinning:
+//!
+//! * every accepted `CurrentTime` writes `SHARED.playpos_ns` (and the clock's
+//!   *confirmed* sample is what Jellyfin is reported — v3);
+//! * duration comes from the route runtime, passed to [`begin`](Session::begin) and
+//!   written to `SHARED.duration_ns` (never derived from `currentTime`);
+//! * the first `VideoInfo` sets `SHARED.seen_frame`;
+//! * `EndOfStream` sets `SHARED.ended`;
+//! * seeks raise/clear `SHARED.seeking`;
+//! * the caller starts the normal `timeline_thread` with the same lease as a feed play
+//!   (its gates — picture seen, duration known — are exactly the writes above).
+//!
+//! # Window, seam, handoff (v2 §5/§9, v3 §3)
+//!
+//! The exported window is the C singleton behind the sink (`with_window_id`'s owner):
+//! this session reaches it only through the platform `ExportedWindow` verbs
+//! (create/place/release under the main-thread token the pump's `poll` carries) — no
+//! second owner. On failure the session first emits [`Effect::PrepareFeed`]: while the
+//! URI play is still alive (and before `Released`), the caller may open the feed's demux
+//! and seek it to `confirmed − ~1.5 s` — that touches only our own HTTP client, never
+//! `com.webos.media`. [`Effect::HandedOff`] fires only after the release fence *and*
+//! the old window's destroy; the handoff is complete at the feed's first `seen_frame`.
+//!
+//! Time is injected (`now_ms` on every entry point) so the machine is deterministic
+//! under test, except the token `poll` carries for the window verbs. Log lines use the
+//! plan's fixed vocabulary: `uri: load ok`, `uri: handed off (<reason>)`.
+
+use super::clock::UriClock;
+use nj_base::task::MainThread;
+use nj_platform::tv::uri::{
+    ClientError, ClientPhase, ExportedWindow, Ls2Transport, ServiceTrack, TrackKind, UriClient,
+    UriEvent,
+};
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Registration must answer within this (plan timeouts).
+pub const REGISTER_TIMEOUT_MS: u64 = 10_000;
+/// The `load` must reach `loadCompleted` within this.
+pub const LOAD_TIMEOUT_MS: u64 = 15_000;
+/// A sent `play` (startup or resume) must reach `playing` within this; also the budget
+/// for the audio-info/selection step to settle before play.
+pub const PLAY_TIMEOUT_MS: u64 = 10_000;
+/// A sent seek must land (`seekDone` + first `currentTime`) within this.
+pub const SEEK_TIMEOUT_MS: u64 = 30_000;
+/// After a failure the service release is awaited at most this long before the handoff
+/// is emitted anyway — a quarantined bus session must not strand the play (the reference
+/// implementation's release allowance).
+pub const RELEASE_ALLOWANCE_MS: u64 = 10_000;
+/// The prepared handoff seeks the feed demux this far before the last confirmed sample
+/// (plan v3: ~1–2 s), so the feed's Load lands on a keyframe-backed position.
+pub const PREPARE_FEED_BACKOFF_MS: u64 = 1_500;
+
+/// Which backend a play is on — the adapter's discriminant (v2 §1). The route lane
+/// stores it beside the live session; `teardown` branches on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Feed,
+    Uri,
+}
+
+/// The URI latch: URI may be tried exactly once per play, however many times
+/// `start_bufferfeed_inner` is re-entered by reloads and audio switches. Reset by the
+/// caller on a fresh play (a new `PlaybackSession` starts untried).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UriLatch {
+    tried: bool,
+}
+
+impl UriLatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True the first time a play asks (and latches), false forever after until reset.
+    pub fn try_uri(&mut self) -> bool {
+        if self.tried {
+            false
+        } else {
+            self.tried = true;
+            true
+        }
+    }
+
+    pub fn tried(&self) -> bool {
+        self.tried
+    }
+
+    pub fn reset(&mut self) {
+        self.tried = false;
+    }
+}
+
+/// The plan's states. `paused` is a flag on `Playing`, as the plan's machine draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Registering,
+    WindowReady,
+    Loaded,
+    Mapped,
+    Selected,
+    Playing,
+    Seeking,
+    Ended,
+    HandedOff,
+    Released,
+}
+
+/// What the caller (engine integration) must do after a `poll`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Failure is decided; prepare the feed now, while the URI play still lives:
+    /// open its demux and seek to `position_ms` (confirmed − backoff). Touches only
+    /// our HTTP client, never `com.webos.media`.
+    PrepareFeed { position_ms: Option<u64> },
+    /// The one handoff: start the feed. Emitted once, after the release fence and
+    /// after the old window was destroyed. Complete at the feed's first `seen_frame`.
+    HandedOff {
+        position_ms: Option<u64>,
+        reason: &'static str,
+    },
+    /// The service reached end of stream and released.
+    Ended,
+    /// A user stop released the service.
+    Released,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    HandedOff(&'static str),
+    Ended,
+    Stopped,
+}
+
+struct SeekNow {
+    sent_ms: u64,
+    /// Startup seek: resume by playing once it lands. Runtime seek: return to Playing.
+    resume_play: bool,
+    seek_done: bool,
+}
+
+struct PendingSelect {
+    index: i64,
+    sent_ms: u64,
+    /// Hot switch: resume playing once the selection verifies.
+    resume_after: bool,
+}
+
+/// One URI play, from `begin` to a terminal effect. `T` is the bus transport, `W` the
+/// exported-window owner (the sink-backed one in production, a fake in tests).
+pub struct Session<T: Ls2Transport, W: ExportedWindow> {
+    client: UriClient<T>,
+    window: W,
+    window_id: Option<String>,
+    window_live: bool,
+    clock: UriClock,
+    state: SessionState,
+    paused: bool,
+    begin_ms: u64,
+    load_sent_ms: Option<u64>,
+    loaded_ms: Option<u64>,
+    desired_audio: Option<i64>,
+    selected_audio: Option<i64>,
+    tracks: Vec<ServiceTrack>,
+    source_tracks: Vec<ServiceTrack>,
+    resume_ms: Option<u64>,
+    duration_ns: i64,
+    startup_seek_done: bool,
+    play_sent_ms: Option<u64>,
+    seek: Option<SeekNow>,
+    pending_select: Option<PendingSelect>,
+    terminal: Option<Terminal>,
+    terminal_since_ms: u64,
+    handoff_position_ms: Option<u64>,
+    queued_effects: Vec<Effect>,
+}
+
+impl<T: Ls2Transport, W: ExportedWindow> Session<T, W> {
+    pub fn new(transport: T, window: W) -> Self {
+        Self {
+            client: UriClient::new(transport),
+            window,
+            window_id: None,
+            window_live: false,
+            clock: UriClock::new(),
+            state: SessionState::Idle,
+            paused: false,
+            begin_ms: 0,
+            load_sent_ms: None,
+            loaded_ms: None,
+            desired_audio: None,
+            selected_audio: None,
+            tracks: Vec::new(),
+            source_tracks: Vec::new(),
+            resume_ms: None,
+            duration_ns: 0,
+            startup_seek_done: false,
+            play_sent_ms: None,
+            seek: None,
+            pending_select: None,
+            terminal: None,
+            terminal_since_ms: 0,
+            handoff_position_ms: None,
+            queued_effects: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn clock(&self) -> &UriClock {
+        &self.clock
+    }
+
+    pub fn clock_mut(&mut self) -> &mut UriClock {
+        &mut self.clock
+    }
+
+    pub fn selected_audio(&self) -> Option<i64> {
+        self.selected_audio
+    }
+
+    /// The service's `audioInfo` list as last seen (with `selected` derived from
+    /// `audioInfo.track`).
+    pub fn tracks(&self) -> &[ServiceTrack] {
+        &self.tracks
+    }
+
+    /// The latest `sourceInfo.audioTrackInfo` list (PID identity), for `map_tracks`.
+    pub fn source_tracks(&self) -> &[ServiceTrack] {
+        &self.source_tracks
+    }
+
+    pub fn duration_ns(&self) -> i64 {
+        self.duration_ns
+    }
+
+    /// Whether this session created a window that has not been released yet.
+    pub fn window_live(&self) -> bool {
+        self.window_live
+    }
+
+    pub fn client(&self) -> &UriClient<T> {
+        &self.client
+    }
+
+    pub fn client_mut(&mut self) -> &mut UriClient<T> {
+        &mut self.client
+    }
+
+    /// Begin a play. `url` is the already-built Jellyfin direct-play URL (never logged);
+    /// `desired_audio` is the *service* index the audio lane mapped the viewer's choice
+    /// to (None: leave the service's own selection alone); `resume_ms` is the startup
+    /// seek target; `duration_ns` is the route runtime written to `SHARED.duration_ns`.
+    /// The window is created inside `poll` at `WindowReady`, after registration and
+    /// before the load that names its id.
+    pub fn begin(
+        &mut self,
+        url: String,
+        app_id: &str,
+        desired_audio: Option<i64>,
+        resume_ms: Option<u64>,
+        duration_ns: i64,
+        now_ms: u64,
+    ) {
+        self.clock.reset();
+        self.paused = false;
+        self.begin_ms = now_ms;
+        self.load_sent_ms = None;
+        self.loaded_ms = None;
+        self.window_id = None;
+        self.desired_audio = desired_audio;
+        self.selected_audio = None;
+        self.tracks.clear();
+        self.source_tracks.clear();
+        self.resume_ms = resume_ms;
+        self.duration_ns = duration_ns;
+        if duration_ns > 0 {
+            crate::player::SHARED
+                .duration_ns
+                .store(duration_ns, Relaxed);
+        }
+        self.startup_seek_done = resume_ms.is_none();
+        self.play_sent_ms = None;
+        self.seek = None;
+        self.pending_select = None;
+        self.terminal = None;
+        self.handoff_position_ms = None;
+        self.queued_effects.clear();
+        self.state = SessionState::Registering;
+        self.client.begin_register(url, app_id.to_owned(), false, now_ms);
+    }
+
+    /// Drive the machine: drain the client, walk transitions, enforce deadlines, and
+    /// settle a pending terminal release. The pump calls this every frame with the
+    /// main-thread token (the window verbs run under it). Returns the effects to act on.
+    pub fn poll(&mut self, now_ms: u64, mt: &MainThread) -> Vec<Effect> {
+        let mut effects: Vec<Effect> = Vec::new();
+        if self.state == SessionState::Idle
+            || matches!(
+                self.state,
+                SessionState::Ended | SessionState::HandedOff | SessionState::Released
+            )
+        {
+            return effects;
+        }
+        let events = self.client.poll(now_ms);
+        if !self.client.last_source_info_tracks().is_empty() {
+            self.source_tracks = self.client.last_source_info_tracks().to_vec();
+        }
+        if self.terminal.is_some() {
+            self.settle_terminal(now_ms, mt, &mut effects);
+            return effects;
+        }
+        if self.client.phase() == ClientPhase::Failed {
+            self.fail("service-failed", now_ms);
+            self.settle_terminal(now_ms, mt, &mut effects);
+            return effects;
+        }
+        // Registration settled: make the window (the existing owner, via the sink)
+        // before the load names its id, and place it on the canvas at once.
+        if self.client.phase() == ClientPhase::Registered && self.state == SessionState::Registering {
+            self.window_id = self.window.create(mt);
+            self.window_live = self.window_id.is_some();
+            if self.window_live {
+                self.window.place(mt, None);
+            }
+            self.state = SessionState::WindowReady;
+        }
+        if self.state == SessionState::WindowReady && self.client.phase() == ClientPhase::Registered {
+            let window_id = self.window_id.clone();
+            // A refusal here is the client's ladder speaking (climb or fail); the next
+            // Registered phase re-enters this arm with the same window held.
+            let _ = self.client.send_load(window_id, now_ms);
+            if self.client.phase() == ClientPhase::Loading {
+                self.load_sent_ms = Some(now_ms);
+            }
+        }
+        for event in events {
+            if self.terminal.is_some() {
+                break;
+            }
+            self.on_event(event, now_ms, mt);
+        }
+        if self.terminal.is_none() && self.client.phase() == ClientPhase::Failed {
+            self.fail("service-failed", now_ms);
+        }
+        if self.terminal.is_none() {
+            if self.client.phase() == ClientPhase::Loading {
+                let since = self.client.phase_since_ms();
+                if self.load_sent_ms.is_none_or(|sent| since > sent) {
+                    self.load_sent_ms = Some(since);
+                }
+            }
+            self.maybe_start_playback(now_ms);
+            self.check_timeouts(now_ms);
+        }
+        if self.terminal.is_some() {
+            self.settle_terminal(now_ms, mt, &mut effects);
+        }
+        effects
+    }
+
+    fn on_event(&mut self, event: UriEvent, now_ms: u64, mt: &MainThread) {
+        match event {
+            UriEvent::LoadCompleted => {
+                if matches!(self.state, SessionState::Registering | SessionState::WindowReady) {
+                    self.state = SessionState::Loaded;
+                    self.loaded_ms = Some(now_ms);
+                    nj_base::eventlog::log("uri: load ok");
+                }
+                self.settle_desired_audio(now_ms);
+            }
+            UriEvent::AudioInfo { tracks } => {
+                self.tracks = tracks;
+                if self.state == SessionState::Loaded {
+                    self.state = SessionState::Mapped;
+                }
+                self.settle_desired_audio(now_ms);
+            }
+            UriEvent::VideoInfo { width, height } => {
+                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                if self.window_live {
+                    self.window.place(mt, Some((width, height)));
+                }
+            }
+            UriEvent::TrackSelected {
+                kind: TrackKind::Audio,
+                index,
+            } => self.on_track_selected(index, now_ms),
+            UriEvent::TrackSelected { .. } => {}
+            UriEvent::CurrentTime { ms } => {
+                self.clock.on_current_time(ms, now_ms);
+                if let Some(confirmed) = self.clock.confirmed_ms() {
+                    crate::player::SHARED
+                        .playpos_ns
+                        .store((confirmed as i64).saturating_mul(1_000_000), Relaxed);
+                }
+                self.on_current_time_after_seek();
+            }
+            UriEvent::SeekDone { .. } => {
+                if self.seek.is_some() {
+                    self.clock.on_seek_done();
+                    if let Some(seek) = self.seek.as_mut() {
+                        seek.seek_done = true;
+                    }
+                }
+            }
+            UriEvent::Playing => self.on_playing(now_ms),
+            UriEvent::Paused => {
+                if self.state == SessionState::Playing && !self.paused {
+                    self.paused = true;
+                    self.clock.on_paused(now_ms);
+                }
+            }
+            UriEvent::BufferingStart => self.clock.on_buffering_start(now_ms),
+            UriEvent::BufferingEnd => self.clock.on_buffering_end(now_ms),
+            UriEvent::EndOfStream => {
+                crate::player::SHARED.ended.store(true, Relaxed);
+                self.begin_terminal(Terminal::Ended, now_ms);
+            }
+            UriEvent::Error { .. } => self.fail("service-error", now_ms),
+            UriEvent::UnloadCompleted => {}
+        }
+    }
+
+    fn on_current_time_after_seek(&mut self) {
+        let landed = self
+            .seek
+            .as_ref()
+            .is_some_and(|seek| seek.seek_done && !self.clock.awaiting_anchor());
+        if !landed {
+            return;
+        }
+        let seek = self.seek.take().expect("seek present");
+        self.startup_seek_done = true;
+        crate::player::SHARED.seeking.store(false, Relaxed);
+        if seek.resume_play {
+            self.state = if self.selected_audio.is_some() || self.desired_audio.is_none() {
+                SessionState::Loaded
+            } else {
+                SessionState::Mapped
+            };
+        } else {
+            self.state = SessionState::Playing;
+        }
+    }
+
+    fn on_playing(&mut self, now_ms: u64) {
+        if self.play_sent_ms.take().is_some() {
+            self.state = SessionState::Playing;
+            self.paused = false;
+            self.clock.on_playing(now_ms);
+        } else if self.state == SessionState::Playing && !self.paused {
+            // A duplicate `playing` while already playing is harmless.
+        } else {
+            // Plan rule: `playing` without a `play` we sent is a failure, not a success.
+            self.fail("unsolicited-playing", now_ms);
+        }
+    }
+
+    fn on_track_selected(&mut self, index: i64, now_ms: u64) {
+        let Some(pending) = self.pending_select.take() else {
+            return;
+        };
+        if pending.index != index {
+            self.fail("track-select-mismatch", now_ms);
+            return;
+        }
+        self.selected_audio = Some(index);
+        if matches!(self.state, SessionState::Loaded | SessionState::Mapped) {
+            self.state = SessionState::Selected;
+        }
+        if pending.resume_after {
+            self.send_play(now_ms);
+        }
+    }
+
+    /// After `audioInfo`: settle the desired audio without a wire call when the service
+    /// already selected it, else send the one verified `selectTrack`. Verification is
+    /// the follow-up `audioInfo`/`trackSelected` agreeing on the chosen index (the
+    /// client's attribution); a mismatch or an error fails to handoff.
+    fn settle_desired_audio(&mut self, now_ms: u64) {
+        let Some(desired) = self.desired_audio else {
+            return;
+        };
+        if self.tracks.is_empty() {
+            return;
+        }
+        if self.selected_audio == Some(desired) || self.pending_select.is_some() {
+            return;
+        }
+        if !matches!(self.state, SessionState::Loaded | SessionState::Mapped | SessionState::Selected) {
+            return;
+        }
+        let already = self.tracks.iter().any(|t| t.index == desired && t.selected);
+        if already {
+            self.selected_audio = Some(desired);
+            self.state = SessionState::Selected;
+            nj_base::eventlog::log(&format!(
+                "uri: audio index={desired} is already selected (audioInfo); no selectTrack sent"
+            ));
+            return;
+        }
+        match self.client.select_track(TrackKind::Audio, desired, now_ms) {
+            Ok(_) => {
+                self.pending_select = Some(PendingSelect {
+                    index: desired,
+                    sent_ms: now_ms,
+                    resume_after: false,
+                });
+            }
+            Err(_) => self.fail("track-select-refused", now_ms),
+        }
+    }
+
+    /// The startup sequence once loaded: track (settled by `audioInfo`), then the
+    /// resume seek if any — before the first play — then play. Each confirmed before
+    /// the next is sent.
+    fn maybe_start_playback(&mut self, now_ms: u64) {
+        if self.terminal.is_some() || self.play_sent_ms.is_some() || self.seek.is_some() {
+            return;
+        }
+        if !matches!(
+            self.state,
+            SessionState::Loaded | SessionState::Mapped | SessionState::Selected
+        ) {
+            return;
+        }
+        if self.desired_audio.is_some() && self.selected_audio.is_none() {
+            return;
+        }
+        if !self.startup_seek_done {
+            let Some(target) = self.resume_ms else {
+                self.startup_seek_done = true;
+                return;
+            };
+            match self.client.seek(target, now_ms) {
+                Ok(_) => {
+                    self.clock.begin_seek(target);
+                    crate::player::SHARED.seeking.store(true, Relaxed);
+                    self.seek = Some(SeekNow {
+                        sent_ms: now_ms,
+                        resume_play: true,
+                        seek_done: false,
+                    });
+                    self.state = SessionState::Seeking;
+                }
+                Err(_) => self.fail("seek-refused", now_ms),
+            }
+            return;
+        }
+        self.send_play(now_ms);
+    }
+
+    fn send_play(&mut self, now_ms: u64) {
+        match self.client.play(now_ms) {
+            Ok(_) => self.play_sent_ms = Some(now_ms),
+            Err(_) => self.fail("play-refused", now_ms),
+        }
+    }
+
+    fn check_timeouts(&mut self, now_ms: u64) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let due = |limit: u64, since: u64| now_ms.saturating_sub(since) > limit;
+        if self.loaded_ms.is_none() {
+            match self.client.phase() {
+                ClientPhase::Loading => {
+                    let since = self.load_sent_ms.unwrap_or(self.begin_ms);
+                    if due(LOAD_TIMEOUT_MS, since) {
+                        self.fail("load-timeout", now_ms);
+                    }
+                    return;
+                }
+                ClientPhase::Registering | ClientPhase::Registered => {
+                    if due(REGISTER_TIMEOUT_MS, self.begin_ms) {
+                        self.fail("register-timeout", now_ms);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match self.state {
+            SessionState::Loaded | SessionState::Mapped => {
+                if self.desired_audio.is_some() && self.selected_audio.is_none() {
+                    let since = self
+                        .pending_select
+                        .as_ref()
+                        .map_or_else(|| self.loaded_ms.unwrap_or(self.begin_ms), |p| p.sent_ms);
+                    if due(PLAY_TIMEOUT_MS, since) {
+                        self.fail("track-select-timeout", now_ms);
+                    }
+                }
+            }
+            SessionState::Selected => {
+                if let Some(pending) = &self.pending_select {
+                    if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
+                        self.fail("track-select-timeout", now_ms);
+                    }
+                }
+            }
+            SessionState::Seeking => {
+                if let Some(seek) = &self.seek {
+                    if due(SEEK_TIMEOUT_MS, seek.sent_ms) {
+                        self.fail("seek-timeout", now_ms);
+                    }
+                }
+            }
+            SessionState::Playing => {
+                if let Some(sent) = self.play_sent_ms {
+                    if due(PLAY_TIMEOUT_MS, sent) {
+                        self.fail("play-timeout", now_ms);
+                    }
+                }
+                if let Some(pending) = &self.pending_select {
+                    if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
+                        self.fail("track-select-timeout", now_ms);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fail(&mut self, reason: &'static str, now_ms: u64) {
+        if self.terminal.is_some() {
+            return;
+        }
+        self.handoff_position_ms = self.clock.now_ms(now_ms);
+        // Prepared handoff (v3): the caller learns the target now, while the URI play
+        // is still alive and the release fence runs.
+        let prepare = self
+            .clock
+            .confirmed_ms()
+            .map(|confirmed| confirmed.saturating_sub(PREPARE_FEED_BACKOFF_MS));
+        self.queued_effects.push(Effect::PrepareFeed {
+            position_ms: prepare,
+        });
+        self.begin_terminal(Terminal::HandedOff(reason), now_ms);
+    }
+
+    fn begin_terminal(&mut self, terminal: Terminal, now_ms: u64) {
+        if self.terminal.is_some() {
+            return;
+        }
+        self.terminal = Some(terminal);
+        self.terminal_since_ms = now_ms;
+        crate::player::SHARED.seeking.store(false, Relaxed);
+        self.client.stop(now_ms);
+    }
+
+    /// The terminal effect fires once the bus release is confirmed (window destroyed
+    /// after it), or the release allowance lapses — then the window is left alone:
+    /// destroying it into a quarantined session is worse than leaking it to exit.
+    fn settle_terminal(&mut self, now_ms: u64, mt: &MainThread, effects: &mut Vec<Effect>) {
+        effects.extend(self.queued_effects.drain(..));
+        let Some(terminal) = self.terminal else {
+            return;
+        };
+        let released = self.client.released(now_ms);
+        let allowance_lapsed = now_ms.saturating_sub(self.terminal_since_ms) > RELEASE_ALLOWANCE_MS;
+        if !released && !allowance_lapsed {
+            return;
+        }
+        self.terminal = None;
+        if released && self.window_live {
+            self.window.release(mt);
+            self.window_live = false;
+            self.window_id = None;
+        }
+        match terminal {
+            Terminal::HandedOff(reason) => {
+                self.state = SessionState::HandedOff;
+                nj_base::eventlog::log(&format!("uri: handed off ({reason})"));
+                effects.push(Effect::HandedOff {
+                    position_ms: self.handoff_position_ms,
+                    reason,
+                });
+            }
+            Terminal::Ended => {
+                self.state = SessionState::Ended;
+                effects.push(Effect::Ended);
+            }
+            Terminal::Stopped => {
+                self.state = SessionState::Released;
+                effects.push(Effect::Released);
+            }
+        }
+    }
+
+    /// Pause a playing session. The clock freezes at once: the service sends no
+    /// `currentTime` while paused to correct it with.
+    pub fn pause(&mut self, now_ms: u64) -> Result<(), ClientError> {
+        if self.state != SessionState::Playing || self.paused {
+            return Err(ClientError::Busy);
+        }
+        self.client.pause(now_ms)?;
+        self.paused = true;
+        self.clock.on_paused(now_ms);
+        Ok(())
+    }
+
+    /// Resume a paused session. Confirmation is the `playing` event (and the first
+    /// `currentTime` after it), never the play reply.
+    pub fn resume(&mut self, now_ms: u64) -> Result<(), ClientError> {
+        if self.state != SessionState::Playing || !self.paused {
+            return Err(ClientError::Busy);
+        }
+        self.send_play(now_ms);
+        if self.terminal.is_some() {
+            return Err(ClientError::Refused("play-refused".into()));
+        }
+        Ok(())
+    }
+
+    /// Seek while playing. Confirmation is the attributed `seekDone` plus the first
+    /// `currentTime` after it; until then the clock reports the target and the epoch
+    /// discards old-epoch samples.
+    pub fn seek(&mut self, target_ms: u64, now_ms: u64) -> Result<(), ClientError> {
+        if self.state != SessionState::Playing || self.paused || self.seek.is_some() {
+            return Err(ClientError::Busy);
+        }
+        self.client.seek(target_ms, now_ms)?;
+        self.clock.begin_seek(target_ms);
+        crate::player::SHARED.seeking.store(true, Relaxed);
+        self.seek = Some(SeekNow {
+            sent_ms: now_ms,
+            resume_play: false,
+            seek_done: false,
+        });
+        self.state = SessionState::Seeking;
+        Ok(())
+    }
+
+    /// Switch audio track mid-play (hot switch). Across a descriptor change
+    /// (codec class / channels / language, plan v3) the switch pauses first, selects,
+    /// verifies by the attributed confirmation, then resumes; a failed verification
+    /// hands off at the current position (the pause freezes the clock). Between two
+    /// tracks of the *same* descriptor a hot switch is refused: nothing can verify
+    /// which of them the service took, so the caller keeps the current track (the
+    /// startup mapping lane declines such duplicates to feed instead).
+    pub fn select_audio(&mut self, service_index: i64, now_ms: u64) -> Result<(), ClientError> {
+        if self.pending_select.is_some() || self.selected_audio == Some(service_index) {
+            return Ok(());
+        }
+        if !matches!(
+            self.state,
+            SessionState::Playing | SessionState::Selected | SessionState::Mapped | SessionState::Loaded
+        ) {
+            return Err(ClientError::Busy);
+        }
+        let descriptor_of = |index: i64| {
+            self.tracks
+                .iter()
+                .find(|t| t.index == index)
+                .map(|t| (codec_class(&t.codec), t.channels, t.lang.to_ascii_lowercase()))
+        };
+        let crosses = match (self.selected_audio.and_then(descriptor_of), descriptor_of(service_index)) {
+            (Some(current), Some(next)) => {
+                if current == next {
+                    return Err(ClientError::Busy);
+                }
+                true
+            }
+            _ => self.state == SessionState::Playing && !self.paused,
+        };
+        if crosses && self.state == SessionState::Playing && !self.paused {
+            self.pause(now_ms)?;
+        }
+        self.client.select_track(TrackKind::Audio, service_index, now_ms)?;
+        self.pending_select = Some(PendingSelect {
+            index: service_index,
+            sent_ms: now_ms,
+            resume_after: crosses && self.state == SessionState::Playing,
+        });
+        Ok(())
+    }
+
+    /// User stop: unload → fence → destroy, driven by `poll`. This is the verb
+    /// `teardown`'s URI branch calls (v2 §1); there is no handoff from a user stop.
+    pub fn stop(&mut self, now_ms: u64) {
+        if self.terminal.is_none()
+            && !matches!(
+                self.state,
+                SessionState::Idle
+                    | SessionState::Ended
+                    | SessionState::HandedOff
+                    | SessionState::Released
+            )
+        {
+            self.begin_terminal(Terminal::Stopped, now_ms);
+        }
+    }
+}
+
+/// The codec-class fold the hot-switch descriptor keys on: spellings of one class are
+/// one class (`EAC3`/`EC-3` are the service's AC3 PLUS, `DCA` is its DTS).
+fn codec_class(codec: &str) -> String {
+    let upper = codec.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "EC-3" | "EAC3" | "AC3 PLUS" => "AC3 PLUS".into(),
+        "DCA" => "DTS".into(),
+        _ => upper,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nj_platform::tv::uri::{Inbound, RequestId, SessionId, Shape, TransportError};
+    use std::collections::VecDeque;
+
+    // A scripted bus: register outcomes auto-answer unless silenced, every call is
+    // recorded, inbound messages are pushed by the test, close proves its release.
+    #[derive(Default)]
+    struct Fake {
+        sent: Vec<(u64, String, String)>,
+        inbound: VecDeque<(u64, String, String)>,
+        released_sessions: Vec<u64>,
+        next_session: u64,
+        silent_register: bool,
+    }
+
+    impl Fake {
+        fn queue(&mut self, request: u64, method: &str, payload: &str) {
+            self.inbound.push_back((request, method.into(), payload.into()));
+        }
+        fn methods(&self) -> Vec<&str> {
+            self.sent.iter().map(|(_, m, _)| m.as_str()).collect()
+        }
+        fn request_of(&self, method: &str) -> u64 {
+            self.sent
+                .iter()
+                .rev()
+                .find(|(_, m, _)| m == method)
+                .map(|(r, _, _)| *r)
+                .expect("call sent")
+        }
+    }
+
+    impl Ls2Transport for Fake {
+        fn register(&mut self, shape: Shape) -> Result<SessionId, TransportError> {
+            self.next_session += 1;
+            if !self.silent_register {
+                self.queue(0, "register", "");
+            }
+            Ok(SessionId(self.next_session))
+        }
+        fn call(
+            &mut self,
+            _session: SessionId,
+            request: RequestId,
+            method: &str,
+            payload: &str,
+        ) -> Result<(), TransportError> {
+            self.sent.push((request.0, method.into(), payload.into()));
+            Ok(())
+        }
+        fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+            self.inbound
+                .drain(..)
+                .map(|(request, method, payload)| Inbound {
+                    request: RequestId(request),
+                    method,
+                    payload,
+                    bus_ok: true,
+                })
+                .collect()
+        }
+        fn close(&mut self, session: SessionId) {
+            self.released_sessions.push(session.0);
+        }
+        fn released(&self, session: SessionId) -> bool {
+            self.released_sessions.contains(&session.0)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeWindow {
+        id: Option<String>,
+        released: bool,
+    }
+
+    impl ExportedWindow for FakeWindow {
+        fn create(&mut self, _mt: &MainThread) -> Option<String> {
+            self.id = Some("win-1".into());
+            self.id.clone()
+        }
+        fn place(&mut self, _mt: &MainThread, _coded: Option<(u32, u32)>) -> bool {
+            true
+        }
+        fn release(&mut self, _mt: &MainThread) {
+            self.id = None;
+            self.released = true;
+        }
+        fn window_id(&self) -> Option<&str> {
+            self.id.as_deref()
+        }
+    }
+
+    type TestSession = Session<Fake, FakeWindow>;
+
+    fn tick(session: &mut TestSession, now: u64) -> Vec<Effect> {
+        // SAFETY: test-only token, the pattern player/mod.rs's own tests use; the fake
+        // window ignores it and no sink is reached.
+        let mt = unsafe { MainThread::assume() };
+        session.poll(now, &mt)
+    }
+
+    fn begun(desired: Option<i64>, resume: Option<u64>) -> TestSession {
+        let mut session = Session::new(Fake::default(), FakeWindow::default());
+        session.begin("http://h/v.mkv?ApiKey=t".into(), "app", desired, resume, 0, 0);
+        session
+    }
+
+    fn loaded_session(session: &mut TestSession, now: u64) {
+        let effects = tick(session, now);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");
+        assert!(session.window_live());
+        let load = session.client_mut().transport().request_of("load");
+        session
+            .client_mut()
+            .transport()
+            .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+        tick(session, now + 1);
+    }
+
+    fn playing_session() -> TestSession {
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
+        tick(&mut session, 22);
+        session
+    }
+
+    #[test]
+    fn latch_allows_uri_once_per_play() {
+        let mut latch = UriLatch::new();
+        assert!(latch.try_uri());
+        assert!(!latch.try_uri(), "reloads and audio switches re-enter behind the latch");
+        assert!(latch.tried());
+        latch.reset();
+        assert!(latch.try_uri());
+        let _kind = SessionKind::Uri;
+    }
+
+    #[test]
+    fn happy_path_registers_windows_loads_and_plays() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(None, None);
+        assert_eq!(session.state(), SessionState::Registering);
+        loaded_session(&mut session, 10);
+        let sent = session.client_mut().transport().sent.clone();
+        let load = sent.iter().find(|(_, m, _)| m == "load").unwrap();
+        assert!(load.2.contains(r#""windowId":"win-1""#), "{}", load.2);
+        assert!(sent.iter().any(|(_, m, _)| m == "subscribe"));
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":{"mediaId":"m1"}}"#);
+        let effects = tick(&mut session, 21);
+        assert!(effects.is_empty());
+        assert_eq!(session.state(), SessionState::Playing);
+    }
+
+    #[test]
+    fn register_timeout_hands_off_once_at_no_position() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = Session::new(
+            Fake {
+                silent_register: true,
+                ..Fake::default()
+            },
+            FakeWindow::default(),
+        );
+        session.begin("http://h/v".into(), "app", None, None, 0, 0);
+        let effects = tick(&mut session, REGISTER_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: None, reason, .. } if *reason == "register-timeout")),
+            "{effects:?}"
+        );
+        assert_eq!(session.state(), SessionState::HandedOff);
+        assert!(tick(&mut session, u64::MAX / 2).is_empty(), "handoff exactly once");
+    }
+
+    #[test]
+    fn load_timeout_hands_off_once() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(None, None);
+        tick(&mut session, 1);
+        assert_eq!(session.state(), SessionState::WindowReady);
+        let effects = tick(&mut session, 1 + LOAD_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "load-timeout")),
+            "{effects:?}"
+        );
+        assert_eq!(session.state(), SessionState::HandedOff);
+    }
+
+    #[test]
+    fn unsolicited_playing_fails_the_play() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(Some(1), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        let effects = tick(&mut session, 100);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "unsolicited-playing")),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn pause_freezes_the_clock_and_resume_continues() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        assert_eq!(session.clock().confirmed_ms(), Some(5000));
+        session.pause(100).unwrap();
+        assert!(session.is_paused());
+        let pause_req = session.client_mut().transport().request_of("pause");
+        session
+            .client_mut()
+            .transport()
+            .queue(pause_req, "pause", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"paused":true,"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.clock_mut().now_ms(5_000), Some(5078));
+        session.resume(200).unwrap();
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 201);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 202);
+        assert!(!session.is_paused());
+        assert_eq!(session.clock_mut().now_ms(1_202), Some(6078));
+    }
+
+    #[test]
+    fn seek_reanchors_on_seek_done_plus_first_current_time() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        assert_eq!(session.state(), SessionState::Seeking);
+        let seek = session.client_mut().transport().request_of("seek");
+        session
+            .client_mut()
+            .transport()
+            .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(sub, "subscribe", r#"{"seekDone":true}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.state(), SessionState::Seeking, "an unattributed seekDone lands nothing");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":59400}"#);
+        tick(&mut session, 103);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert_eq!(session.clock_mut().now_ms(1_103), Some(60_400));
+        assert_eq!(session.clock().confirmed_ms(), Some(59_400));
+    }
+
+    #[test]
+    fn seek_timeout_hands_off_at_the_target() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        let effects = tick(&mut session, 100 + SEEK_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: Some(60_000), .. })),
+            "{effects:?}"
+        );
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::PrepareFeed { position_ms: Some(3_500) })),
+            "prepare targets confirmed (5000) minus the 1.5s backoff: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn desired_audio_already_selected_sends_no_select_track() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(Some(3), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":3,"codec":"DTS","channels":6,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        assert_eq!(session.selected_audio(), Some(3));
+        assert!(!session.client_mut().transport().methods().contains(&"selectTrack"));
+        assert!(session.client_mut().transport().methods().contains(&"play"));
+    }
+
+    #[test]
+    fn desired_audio_is_selected_and_verified_before_play() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(Some(2), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":2,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        assert!(session.client_mut().transport().methods().contains(&"selectTrack"));
+        assert!(!session.client_mut().transport().methods().contains(&"play"));
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.selected_audio(), Some(2));
+        assert!(session.client_mut().transport().methods().contains(&"play"));
+    }
+
+    #[test]
+    fn service_error_prepares_the_feed_then_hands_off_once() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"error":{"errorCode":200,"errorText":"Audio Codec Not Supported"},"mediaId":"m1"}"#,
+        );
+        let effects = tick(&mut session, 1_000);
+        let prepare_at = effects.iter().position(|e| matches!(e, Effect::PrepareFeed { .. }));
+        let handoff_at = effects.iter().position(|e| matches!(e, Effect::HandedOff { .. }));
+        assert!(prepare_at.is_some() && handoff_at.is_some() && prepare_at < handoff_at, "{effects:?}");
+        assert!(matches!(
+            &effects[handoff_at.unwrap()],
+            Effect::HandedOff { position_ms: Some(p), .. } if *p > 5_000
+        ));
+        assert!(!session.window_live(), "the old window is destroyed before the handoff");
+        assert!(tick(&mut session, 2_000).is_empty(), "exactly once");
+    }
+
+    #[test]
+    fn end_of_stream_sets_ended_and_releases_without_a_handoff() {
+        let _serial = nj_base::testlock::serial();
+        crate::player::SHARED.reset_session();
+        let mut session = playing_session();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"endOfStream":true,"mediaId":"m1"}"#);
+        let effects = tick(&mut session, 100);
+        assert_eq!(effects, [Effect::Ended]);
+        assert_eq!(session.state(), SessionState::Ended);
+        assert!(crate::player::SHARED.ended.load(Relaxed));
+        assert!(tick(&mut session, 200).is_empty());
+    }
+
+    #[test]
+    fn user_stop_releases_without_a_handoff() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.stop(100);
+        let effects = tick(&mut session, 101);
+        assert_eq!(effects, [Effect::Released]);
+        assert_eq!(session.state(), SessionState::Released);
+        assert!(!session.window_live());
+    }
+
+    #[test]
+    fn shared_contract_writes_duration_playpos_and_seen_frame() {
+        let _serial = nj_base::testlock::serial();
+        crate::player::SHARED.reset_session();
+        let mut session = Session::new(Fake::default(), FakeWindow::default());
+        session.begin(
+            "http://h/v.mkv".into(),
+            "app",
+            None,
+            None,
+            3_600_000_000_000,
+            0,
+        );
+        assert_eq!(crate::player::SHARED.duration_ns.load(Relaxed), 3_600_000_000_000);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"currentTime":12345,"videoInfo":{"width":1920,"height":1040},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 100);
+        assert_eq!(crate::player::SHARED.playpos_ns.load(Relaxed), 12_345_000_000);
+        assert!(crate::player::SHARED.seen_frame.load(Relaxed), "first VideoInfo presents");
+        crate::player::SHARED.reset_session();
+    }
+
+    #[test]
+    fn hot_switch_across_descriptors_pauses_selects_and_resumes() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(Some(0), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":1,"codec":"DTS","channels":6},{"index":2,"codec":"AAC","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 50);
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 51);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 52);
+        assert_eq!(session.state(), SessionState::Playing);
+        // Same descriptor as the current track (AAC 6ch): a hot switch cannot verify.
+        assert_eq!(session.select_audio(2, 90), Err(ClientError::Busy));
+        let before = session.client_mut().transport().sent.len();
+        session.select_audio(1, 100).unwrap();
+        let sent = &session.client_mut().transport().sent[before..];
+        assert_eq!(sent[0].1, "pause", "pause first across a descriptor change");
+        assert_eq!(sent[1].1, "selectTrack");
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.selected_audio(), Some(1));
+        assert!(
+            session.client_mut().transport().methods().iter().filter(|m| **m == "play").count() >= 2,
+            "resumed after the verified switch"
+        );
+    }
+}
