@@ -443,10 +443,10 @@ fn handoff_resumes_from_confirmed_minus_backoff() {
         }
         _ => panic!("expected the one handoff"),
     }
-    // And no second handoff: the session is terminal, so the next frame is a
-    // quiet Live (its poll returns nothing) — never another HandedOff outcome.
+    // And no second handoff: the terminal state persists in the session, so the
+    // latch turns later frames into a plain Ended — never another HandedOff.
     let again = pump(&mut ps, &mut session, &mut glue, 100 + SEEK_TIMEOUT_MS + 2);
-    assert!(matches!(again, UriPumpOutcome::Live), "the handoff fired exactly once");
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
 }
 
 #[test]
@@ -634,6 +634,7 @@ fn feed_conformance_half() {
     pa.install(eng);
     assert_eq!(pa.which(), Some(super::uri_route::Which::Feed), "start: feed arm");
     SHARED.duration_ns.store(7_200_000_000_000, Relaxed);
+    SHARED.file_size.store(50_000_000_000, Relaxed); // the seek branch's direct-play gate
     SHARED.playpos_ns.store(60_000_000_000, Relaxed);
     crate::player::set_seek_mode(super::SeekMode::NativeSeek);
     let mut ps = crate::route::PlaybackSession::default();
