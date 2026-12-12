@@ -82,6 +82,10 @@ pub(crate) struct UriGlue {
     /// A stop was requested BY THE GLUE (startup mapping refused) so the release
     /// that follows is a handoff, not a user stop. Consumed once.
     handoff_reason: Option<&'static str>,
+    /// The terminal `HandedOff` state was already surfaced as an outcome: the
+    /// state persists in the session, so without this latch the pump would run
+    /// the handoff (a reload) on every frame until the caller clears the slot.
+    handoff_reported: bool,
     /// A seek this glue sent has not landed yet (its landing is the session's
     /// `seekDone` + first sample, observed as state returning to `Playing`).
     seek_in_flight: bool,
@@ -366,6 +370,10 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     match u.state() {
         SessionState::Ended => return UriPumpOutcome::Ended,
         SessionState::HandedOff => {
+            if glue.handoff_reported {
+                return UriPumpOutcome::Ended;
+            }
+            glue.handoff_reported = true;
             return UriPumpOutcome::HandedOff {
                 position_ms: handoff_position(u, None),
                 reason: "handoff",
