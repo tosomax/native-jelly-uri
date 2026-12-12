@@ -460,12 +460,18 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
     queue_tracks(
         &mut session,
-        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":1,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":0,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
         r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
     );
     pump(&mut ps, &mut session, &mut glue, 30);
     assert_eq!(session.source_tracks().len(), 2, "premise: sourceInfo landed");
     assert_eq!(session.tracks().len(), 2, "premise: audioInfo landed");
+    // Scripted-service consistency: sourceInfo lists tracks in FILE order
+    // (DTS, AAC) with each entry's "index" naming its SERVICE index (AAC=0,
+    // DTS=1), exactly as the merged core verifies them (got_descriptor_of);
+    // audioInfo lists them in service order. (An earlier script keyed
+    // sourceInfo by list position, contradicting audioInfo — the core's
+    // mismatch guard rightly refused that landing.)
     // The merged core records the SERVICE-selected track (audioInfo.track = 0)
     // as selected_audio when no desired track was given at begin: Some(0) here
     // is that current track, not a landed switch. The switch below must be the
@@ -553,7 +559,7 @@ fn uri_conformance_half() {
     pump(&mut ps, &mut session, &mut glue, 11);
     queue_tracks(
         &mut session,
-        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":1,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":0,"codec":"AAC","channels":2,"language":"en","pid":258}]}}"#,
         r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
     );
     pump(&mut ps, &mut session, &mut glue, 12);
@@ -594,7 +600,9 @@ fn uri_conformance_half() {
     assert_eq!(session.clock().confirmed_ms(), Some(29_500));
     assert!(!SHARED.seeking.load(Relaxed));
 
-    // Track: container 0 (DTS) is service 1 here; verified before it counts.
+    // Track: container 0 (DTS) is service 1 here (sourceInfo scripted in file
+    // order with service indexes, as in the audio-switch test); verified
+    // before it counts.
     // (selected_audio already holds the service-selected track 0 from audioInfo
     // — see audio_switch_waits_for_audioinfo_agreement — and must stay there
     // until the select agrees.)
