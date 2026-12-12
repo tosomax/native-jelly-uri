@@ -32,6 +32,32 @@ A sandboxed app cannot take that path (dts_restore_plus's own documentation says
 Jelly). The TV pipeline is therefore the only route to DTS-HD/X on webOS 25 — the same route Moonfin
 and the official Plex app take.
 
+What the feed path *can* still do on webOS 25 is the **DTS 5.1 core**: pack the 48 kHz core as IEC
+61937 inside a 16-bit stereo PCM stream and declare PCM, which needs no privilege at all
+(`webos25/docs/PASSTHROUGH.md`, "DTS core over optical"). This repository already implements that
+packing; it is gated with the rest of the bitstream work on webOS 6 and has never been tried on the
+new stack. That is a separate, smaller workstream (`audio/core-webos25`), tracked outside this plan
+because it touches the feed path, and it is worth having regardless: it is the fallback that gives a
+receiver `DTS` with no root and no patch.
+
+## The playable URL
+
+The app already builds exactly what the TV's pipeline needs, and measurement backs it: on Jellyfin 12
+only the header form (`Authorization: MediaBrowser … Token=`) and the query form `ApiKey=` are
+accepted (`?api_key=` and `X-Emby-Token` answer 401; measured, `docs/jf-spikes.md` S1). The URL is
+
+```
+{origin}/Videos/{itemId}/stream.{ext}?static=true&MediaSourceId={msid}&PlaySessionId={psid}&ApiKey={token}
+```
+
+built today by `jf/convert.rs` (`part_key`), `jf/playback.rs` (PlaySessionId) and appended last by
+`direct_play_url` — the same shape Plyn uses with `X-Plex-Token`. **No local proxy is needed for
+authentication.** `static=true` is also what makes the server answer `206` with `Accept-Ranges`, which
+the pipeline needs for seeking. Two cases stay out of reach and are gates already: a server that
+demands exotic `RequiredHttpHeaders` (the app withdraws direct play for those), and a self-signed or
+bare-IP HTTPS origin, which the TV's own fetch cannot be told to trust. Plain HTTP on the LAN is the
+common case and works.
+
 ## Non-goals
 
 - The app **never** installs kernel modules and **never** patches the TV. If a module is present, we
