@@ -1,0 +1,108 @@
+name: Quick CI
+
+# WHAT THIS IS: the fast gate for this fork's `uri/**`, `ci/**` and `fix/**` lanes —
+# ONLY the two host jobs copied/adapted from ci.yml's host split (`host-lint` and
+# `host-unit-default`). It answers "does it still compile checked, and does the
+# default-feature unit suite still pass" in a few minutes on a warm cache. WHAT IT
+# DOES NOT MEAN is the same in ci.yml's own header: no host run here proves the app
+# boots, binds the video plane, decodes a frame or renders — there is no host
+# runtime for the `extern "C"` TV surface. The full ci.yml gate (main / PR) and
+# `./tests/run.py` on the television remain the evidence for any of that.
+#
+# EXCLUDED ON PURPOSE (every one still runs in ci.yml on main and on pull requests):
+#   - host-unit-hostsim   (a second full unit compile for the hostsim feature set)
+#   - host-python         (python/shell/C gates; no cargo, but minutes of its own)
+#   - host-checks         (the aggregator over all four; meaningless with two)
+#   - cross-build         (ARMv7 compile on ubuntu-24.04-arm + FFmpeg + `make ipk`
+#                          + ELF/package/fwcompat/webosbrew assertions — the long
+#                          pole of ci.yml, and packaging, which this gate must not do)
+#
+# TRIMMED INSIDE THE COPIED JOBS (adaptation, not a dropped gate):
+#   - host-lint keeps ci.yml's `make check-cargo-lint`, the `--no-default-features`
+#     release-set type-check and the build-budgets graph check (warm-incremental /
+#     `cargo metadata` only — seconds), but drops ci.yml's two `hostsim` type-checks:
+#     that feature set is a whole extra compile, and it is still compiled by
+#     ci.yml's host-unit-hostsim on the full gate.
+#   - host-unit-default keeps ci.yml's `make check-cargo-unit-default` as its only
+#     cargo step, but drops the `cargo --timings` pre-build, its artifact upload and
+#     the test-count step: those are build-health evidence and aggregator accounting
+#     for ci.yml's `host-checks`, not correctness gates. The compile ci.yml does in
+#     the timings step is the same fingerprint the make target builds, so nothing
+#     is compiled twice or skipped by dropping it.
+#
+# DEPENDENCY AUDIT (why nothing else had to be excluded): `host-unit-default` needs
+# no NDK, no FFmpeg build, no `make ipk`, no secrets and no repository variables —
+# `$(TELEMETRY_ENV)` in the Makefile expands empty when no telemetry variable is
+# set, exactly as in ci.yml's own host jobs, and the crate treats blank and unset
+# alike. Its only heavy prerequisite is LINKING the test binary against the desktop
+# SDL/GL libraries, provided by ./.github/actions/host-rust with `sdl: "true"`
+# (./.github/actions/apt-install caches the .debs; host-lint installs no SDL
+# because clippy/`cargo check` never link). `fetch-depth: 0` is kept from ci.yml so
+# this gate grades the same tree the full gate does. The job ids are ci.yml's own,
+# so Swatinem/rust-cache keys line up with the caches ci.yml saves on main (the
+# cache key carries the calling job's id); on a cold fork cache the first run is a
+# full compile and the 1-3 minute figure is the warm-cache one.
+
+on:
+  push:
+    branches: ['uri/**', 'ci/**', 'fix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-lint:
+    name: host lint + type-checks
+    runs-on: ubuntu-latest
+    # Kept from ci.yml (measured max 3.8 min there); quick drops the hostsim checks.
+    timeout-minutes: 10
+    env:
+      RUST_NIGHTLY: nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      # No SDL/GL packages here: clippy and `cargo check` never link a test binary.
+      - uses: ./.github/actions/host-rust
+
+      - name: make check-cargo-lint (clippy + the lab-diagnostics type-check)
+        run: make check-cargo-lint
+
+      - name: Type-check the RELEASE feature set
+        # Same rationale as ci.yml: `make check` builds the DEFAULT feature set
+        # only, and every shipped binary is `--no-default-features` — first
+        # compiled at release time without this step. Warm-incremental here
+        # (cargo keys fingerprints by feature set), so it costs seconds, kept.
+        run: cd rust-modules && cargo "+$RUST_NIGHTLY" check --lib --no-default-features
+
+      - name: Build budgets (dependency graph and source size)
+        # `cargo metadata` resolves; it compiles nothing. Deterministic, kept.
+        run: python3 ci/check-build-budgets.py --graph --src rust-modules/src --src rust-modules/base/src --src rust-modules/machine/src --src rust-modules/net/src --src rust-modules/platform/src --src rust-modules/gfx/src
+
+  host-unit-default:
+    name: host unit tests (default features)
+    runs-on: ubuntu-latest
+    # Kept from ci.yml (measured max 10.6 min there, cold; warm cache is the
+    # quick case this workflow exists for).
+    timeout-minutes: 25
+    env:
+      RUST_NIGHTLY: nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      # This job LINKS the default `cargo test --lib` binary, so it needs the real
+      # desktop SDL/GL libraries (build.rs links them for every host test binary).
+      - uses: ./.github/actions/host-rust
+        with:
+          sdl: "true"
+
+      - name: make check-cargo-unit-default
+        run: make check-cargo-unit-default
