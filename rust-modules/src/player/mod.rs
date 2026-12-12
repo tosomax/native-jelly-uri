@@ -578,7 +578,7 @@ pub(crate) fn observe_video_plane(
     // without this the app surface stayed opaque over a URI picture: HUD on black,
     // audio and clock perfect, no log line anywhere.
     let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage))
-        || pa.uri().is_some_and(uri_route::surface_bound);
+        || pa.uri().is_some_and(|u| uri_route::surface_bound(u));
     pl.set_video_plane_bound(bound)
 }
 

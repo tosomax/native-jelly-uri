@@ -350,8 +350,11 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
         None,
         uri_now_ms(),
     );
+    let ticket = crate::route::begin_route_start().expect("mint a start transaction");
+    assert!(crate::route::prepare_route_start(ticket));
+    let attempt = crate::route::claim_route_start_attempt(ticket).expect("claim it");
     pa.install_session(Session::Uri {
-        attempt: crate::route::RouteStartAttempt::fixture(1),
+        attempt,
         session: prod,
         glue: UriGlue::default(),
     });
