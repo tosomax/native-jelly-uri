@@ -40,7 +40,9 @@ working, the DTS track can play silently** — turn **DTS to receiver** off and 
 the track instead. With a soundbar that does not declare DTS-HD in its eARC format list (such
 as a Samsung HW-Q70T, which plays DTS:X anyway), what the patch does with DTS depends on the
 DTS Enabler app's *My receiver plays DTS-HD anyway* switch: off, the patch decodes DTS on the
-TV; on, DTS goes to the soundbar. Native Jelly never reads the soundbar's declared format list
+TV; on, DTS goes to the soundbar as a bitstream. (On the owner's Q70T setup that switch is on,
+so bitstream is the expected state and a `decode` marker in the log would be an anomaly to
+report, not a normal outcome.) Native Jelly never reads the soundbar's declared format list
 to make this decision — it only reports the patch's markers in its log (`audio: dts markers …`)
 so you can see which side the patch is on. (The `nocore25` switch mentioned in the developer
 docs exists only in development builds; it is not a setting you can use — the setting above is

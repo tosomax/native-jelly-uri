@@ -790,6 +790,25 @@ pub fn dts_markers() -> (Option<bool>, Option<bool>) {
     )
 }
 
+/// The patch's own route verdict from its two markers, in the same vocabulary as
+/// `tools/dts-verify.sh`'s `dts_route=` (docs/verify-passthrough.md §T3), as far as these two
+/// markers alone decide it: the `rx-plays-dtshd` override wins (`bitstream`), else a present
+/// `decode-dts` means the patch decodes DTS on the TV (`decode`), else with both markers
+/// definitely absent `default`. Any unreadable marker the verdict would need makes it
+/// `unknown` — on the owner's recorded configuration (override on; see verify-passthrough.md)
+/// `decode` is an anomaly to report (stale watcher or switch state), not an expected state.
+fn dts_route_word(decode: Option<bool>, rx_plays_dtshd: Option<bool>) -> &'static str {
+    if rx_plays_dtshd == Some(true) {
+        "bitstream"
+    } else if decode == Some(true) {
+        "decode"
+    } else if decode == Some(false) && rx_plays_dtshd == Some(false) {
+        "default"
+    } else {
+        "unknown"
+    }
+}
+
 fn markers_line(decode: Option<bool>, rx_plays_dtshd: Option<bool>) -> String {
     fn word(v: Option<bool>) -> &'static str {
         match v {
@@ -799,9 +818,10 @@ fn markers_line(decode: Option<bool>, rx_plays_dtshd: Option<bool>) -> String {
         }
     }
     format!(
-        "audio: dts markers decode={} rx-plays-dtshd={}",
+        "audio: dts markers decode={} rx-plays-dtshd={} dts_route={}",
         word(decode),
-        word(rx_plays_dtshd)
+        word(rx_plays_dtshd),
+        dts_route_word(decode, rx_plays_dtshd)
     )
 }
 
@@ -1847,16 +1867,28 @@ mod tests {
         );
         assert_eq!(
             markers_line(Some(true), Some(false)),
-            "audio: dts markers decode=yes rx-plays-dtshd=no"
+            "audio: dts markers decode=yes rx-plays-dtshd=no dts_route=decode"
         );
         assert_eq!(
             markers_line(Some(false), Some(true)),
-            "audio: dts markers decode=no rx-plays-dtshd=yes"
+            "audio: dts markers decode=no rx-plays-dtshd=yes dts_route=bitstream"
+        );
+        assert_eq!(
+            markers_line(Some(false), Some(false)),
+            "audio: dts markers decode=no rx-plays-dtshd=no dts_route=default"
         );
         assert_eq!(
             markers_line(None, None),
-            "audio: dts markers decode=unknown rx-plays-dtshd=unknown"
+            "audio: dts markers decode=unknown rx-plays-dtshd=unknown dts_route=unknown"
         );
+        // The route classification itself (dts-verify.sh's precedence: the override wins):
+        assert_eq!(dts_route_word(Some(true), Some(true)), "bitstream", "override present wins");
+        assert_eq!(dts_route_word(Some(true), Some(false)), "decode");
+        assert_eq!(dts_route_word(Some(false), Some(false)), "default");
+        assert_eq!(dts_route_word(None, Some(true)), "bitstream", "a present override decides alone");
+        assert_eq!(dts_route_word(Some(true), None), "decode", "a present decode marker decides alone");
+        assert_eq!(dts_route_word(Some(false), None), "unknown", "unreadable override: no verdict");
+        assert_eq!(dts_route_word(None, Some(false)), "unknown", "unreadable decode: no verdict");
     }
 
     #[test]

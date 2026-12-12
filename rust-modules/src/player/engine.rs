@@ -1179,6 +1179,18 @@ fn core_allowed(major: u32, core25_disabled: bool) -> bool {
 /// the IEC 61937 carrier of a DTS core. Declared as `DTS`, the C1 (webOS 6) refuses the Load with
 /// `601 Resource Allocation Error`. `sampleRate` is in kilohertz, the unit libpf matches it in.
 /// Spliced at the `provider` anchor like [`with_opus_info`]; any other declaration is unchanged.
+///
+/// Why the patched LG graph cannot swallow this stream (the premise for the core coexisting
+/// with dts_restore_plus in HD mode): the patch's `adecswitch` bin lists only compressed-codec
+/// sink caps (`audio/x-ac3|eac3|true-hd|mlp|dts|private1-dts|x-unknown,A_DTS` — no
+/// `audio/x-raw`; `gstadecswitch.c` sink template in dts_restore_plus) and its factory lookup
+/// returns `NULL` for anything else, so a `PCM`-declared, `audio/x-raw` feed can never enter
+/// `adecswitch`/`dtsdec` — `decode-dts` governs DTS-declared streams in LG's own pipelines, not
+/// this declaration. The watcher only observes the sound output (it writes
+/// `/run/dts25/sound-output`; `init_dts25.sh` contains no output-setting call), so the remaining
+/// shared state is the kernel route itself — which is why acceptance reads `sndout`
+/// (docs/verify-passthrough.md), not the patch graph. `multich` (decoded 5.1 PCM) is off in the
+/// owner's recorded configuration and this declaration is stereo regardless.
 fn with_iec_pcm_info(p: &str, audio: &str) -> String {
     if audio != "PCM" {
         return p.to_string();

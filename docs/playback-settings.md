@@ -85,9 +85,17 @@ declares no DTS-HD (e.g. a Samsung HW-Q70T, which plays DTS:X regardless) is nei
 nor switched off by us. The one place that list decides anything is the patch's own watcher:
 without its *My receiver plays DTS-HD anyway* switch (`rx-plays-dtshd`) it writes `decode-dts`
 and the patch decodes DTS on the TV; with the switch it leaves DTS to the receiver. Every DTS
-play start logs those markers (`audio: dts markers decode=yes|no|unknown
-rx-plays-dtshd=yes|no|unknown`; `unknown` when the jailed app cannot read them) — reported,
-never acted on. A set whose own DTS decoder LG ranks in, such as the C3 on webOS 11.2
+play start logs those markers with the same route verdict as `tools/dts-verify.sh`
+(`audio: dts markers decode=yes|no|unknown rx-plays-dtshd=yes|no|unknown
+dts_route=bitstream|decode|default|unknown`; `unknown` when the jailed app cannot read them) —
+reported, never acted on. The owner's recorded configuration (docs/verify-passthrough.md:
+DTS Enabler, *Sound to your receiver = DTS-HD and TrueHD*, *My receiver plays DTS-HD anyway*
+**on**, *Send decoded sound as 5.1 PCM* **off**, HW-Q70T on eARC) therefore expects
+`dts_route=bitstream`: on that set a `decode-dts` marker is an **anomaly to report** (switch or
+watcher state), not an expected state — and our `PCM`-declared core cannot be decoded by the
+patch either way, since `adecswitch`'s sink caps carry no `audio/x-raw` (see the
+`with_iec_pcm_info` comment in `player/engine.rs`). A set whose own DTS decoder LG ranks in, such
+as the C3 on webOS 11.2
 (`dts_audiodec=290`), is unaffected either way.
 
 **The PCM core.** The app packs each 48 kHz DTS core frame into an IEC 61937 burst (as FFmpeg's
