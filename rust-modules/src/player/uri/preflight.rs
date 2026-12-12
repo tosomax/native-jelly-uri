@@ -8,10 +8,12 @@
 //!
 //! * **Audio and subtitle counts are not gates** — several audio tracks are mapped and
 //!   verified at runtime, and subtitles are drawn by this app over the URI picture.
-//! * **The `dts_restore_plus` patch is not a gate.** The target set is rooted with the
-//!   patch installed and the user's opt-in is the whole guarantee; without the patch the
-//!   LG player behaves as it always has. Patch detection lives only in the settings text
-//!   and the `audio: dts_restore detected=…` diagnostic (see `tv::uri`).
+//! * **The `dts_restore_plus` patch is not a gate** (owner decision, final):
+//!   "I have root and dts_restore_plus installed: the opt-in is fine on a TV like
+//!   mine." [`DtsSupport`] is carried only so the caller can state it in
+//!   diagnostics (the T15 expectation basis, the settings line); it never decides
+//!   whether the play is offered. The user chooses; the patch is diagnosed, not
+//!   required. Unknown/present alike offer the play.
 
 /// Everything the gates read, gathered by the caller per play.
 #[derive(Clone, Debug)]
@@ -36,24 +38,15 @@ pub struct PreflightInput {
     /// origin is declined before the load (plan v2 §10) — the pipeline cannot be told
     /// to trust it.
     pub origin_tv_trusted: bool,
-    /// DTS support tri-state for this set (v5 D5): the pure predicate the route
-    /// lane computes from fresh sound-output, EDID and patch markers. Only
-    /// `PipelineDtsRanked`/`Confirmed` may be offered URI; `Unknown` and a
-    /// merely `PatchPresent` patch decline (a partial patch that the TV
-    /// pipeline cannot use is the mute-bitstream trap).
+    /// DTS support tri-state for this set (v5 D5), carried for diagnostics only
+    /// (the caller's expectation basis / settings line). **Not a gate** — see the
+    /// module doc (owner decision): every state offers the play.
     pub dts_support: DtsSupport,
     /// Dolby Vision facts, when the file carries DV.
     pub dolby_vision: Option<DvFacts>,
     /// The set's webOS version.
     pub os_major: u32,
     pub os_minor: u32,
-}
-
-impl DtsSupport {
-    /// The closed decline token for the declining states.
-    pub fn decline_reason(&self) -> &'static str {
-        nj_platform::tv::uri::diag::GateReason::DtsSupportUnknown.wire()
-    }
 }
 
 /// Dolby Vision facts the demuxer gate needs.
@@ -91,7 +84,6 @@ pub enum Decline {
     Rate,
     AudioEnhancement,
     VideoCodec,
-    DtsSupportUnknown,
     DolbyVision,
 }
 
@@ -115,7 +107,6 @@ impl Decline {
             Decline::Rate => Reason::Rate,
             Decline::AudioEnhancement => Reason::Enhancement,
             Decline::VideoCodec => Reason::VideoCodec,
-            Decline::DtsSupportUnknown => Reason::DtsSupportUnknown,
             Decline::DolbyVision => Reason::DolbyVision,
         }
     }
@@ -223,12 +214,7 @@ pub fn check(input: &PreflightInput) -> Result<(), Decline> {
     if !input.video_codec_tv_decodable {
         return Err(Decline::VideoCodec);
     }
-    if matches!(
-        input.dts_support,
-        DtsSupport::Unknown | DtsSupport::PatchPresent
-    ) {
-        return Err(Decline::DtsSupportUnknown);
-    }
+    // dts_support is deliberately not consulted here (owner decision above).
     if !pipeline_carries_dolby_vision(input, &ext) {
         return Err(Decline::DolbyVision);
     }
@@ -372,18 +358,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_dts_support_declines() {
-        for support in [DtsSupport::Unknown, DtsSupport::PatchPresent] {
-            let mut input = permit();
-            input.dts_support = support;
-            assert_eq!(check(&input), Err(Decline::DtsSupportUnknown), "{support:?}");
-            assert_eq!(input.dts_support.decline_reason(), "dts-support-unknown");
-        }
-        for support in [DtsSupport::PipelineDtsRanked, DtsSupport::Confirmed] {
-            let mut input = permit();
-            input.dts_support = support;
-            assert_eq!(check(&input), Ok(()), "{support:?}");
-        }
+    fn unknown_dts_support_still_offers_the_play() {
+        // Owner decision: the patch state is diagnosed, never required. Unknown
+        // offers the play exactly like Confirmed does.
+        let mut input = permit();
+        input.dts_support = DtsSupport::Unknown;
+        assert_eq!(check(&input), Ok(()));
+    }
+
+    #[test]
+    fn patch_present_offers_the_play() {
+        let mut input = permit();
+        input.dts_support = DtsSupport::PatchPresent;
+        assert_eq!(check(&input), Ok(()), "a merely-present patch still offers (diagnosed, not required)");
+        let mut input = permit();
+        input.dts_support = DtsSupport::PipelineDtsRanked;
+        assert_eq!(check(&input), Ok(()));
     }
 
     #[test]
