@@ -2428,7 +2428,7 @@ pub(crate) fn suspend_bufferfeed_if_attempt(
 /// the reload reset; a real stop runs the same reporting tail as the feed's, with
 /// the reporter stopped and its thread handed to the scrobble worker.
 fn teardown_uri(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, for_reload: bool) {
-    let Some(super::adapter::Session::Uri { session: mut session, mut glue, .. }) = pa.take_session() else {
+    let Some(super::adapter::Session::Uri { mut session, mut glue, .. }) = pa.take_session() else {
         return;
     };
     session.stop(super::uri_route::uri_now_ms());

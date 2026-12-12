@@ -232,6 +232,7 @@ impl PlayerAdapter {
 
     /// Which backend is live — a pure projection of the sum type for the HUD badge,
     /// never a stored flag that could drift from it.
+    #[allow(dead_code)] // the HUD badge (blueprint §1.16) is the follow-up consumer
     #[inline]
     pub(crate) fn which(&self) -> Option<Which> {
         match self.session {
@@ -239,12 +240,6 @@ impl PlayerAdapter {
             Some(Session::Uri { .. }) => Some(Which::Uri),
             None => None,
         }
-    }
-
-    /// The whole slot, borrowed mutably (teardown's exhaustive match).
-    #[inline]
-    pub(crate) fn session_mut(&mut self) -> Option<&mut Session> {
-        self.session.as_mut()
     }
 
     /// Is a session live? Distinct from [`engine`](Self::engine) because it answers without taking

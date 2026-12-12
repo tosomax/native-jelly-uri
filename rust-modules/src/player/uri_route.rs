@@ -46,6 +46,7 @@ pub(crate) type UriPlayback = UriSession<DefaultTransport, SinkExportedWindow>;
 /// Which backend the live session is — a projection of the adapter's sum type for
 /// the HUD badge, never a stored flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // the HUD badge (blueprint §1.16) is the follow-up consumer
 pub(crate) enum Which {
     Feed,
     Uri,

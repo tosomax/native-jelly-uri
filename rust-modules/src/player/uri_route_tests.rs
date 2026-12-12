@@ -53,9 +53,6 @@ impl FakeMedia {
     fn queue(&mut self, request: u64, method: &str, payload: &str) {
         self.inbound.push_back((request, method.into(), payload.into()));
     }
-    fn methods(&self) -> Vec<&str> {
-        self.sent.iter().map(|(_, m, _)| m.as_str()).collect()
-    }
     fn request_of(&self, method: &str) -> u64 {
         self.sent
             .iter()
