@@ -1,0 +1,215 @@
+# URI playback engine (opt-in): design and work split
+
+Status: plan. Nothing here is built yet. Written 2026-12-12, against `main` at `ddc1f6a`.
+
+## Goal
+
+Add a second playback backend that hands an **original file's URL** to the television's own media
+pipeline (`com.webos.media` → `starfish-media-pipeline`), so that on a set where
+[dts_restore_plus](https://github.com/josippapez/dts_restore_plus) supplies DTS/TrueHD to the LG
+player, the **TV's** pipeline emits the bitstream (DTS 5.1, DTS-HD MA, DTS:X, TrueHD/Atmos).
+Opt-in, per install, off by default.
+
+Two things this repository does that the reference implementation (Plyn) does not, and they are the
+reason this work exists:
+
+1. **Files with several audio tracks are played, not refused.** The service's `audioInfo` list can
+   order tracks differently from the container; we map them at runtime and verify the choice,
+   instead of declining the file (Plyn declines: "several audio tracks on the exported window").
+2. **Files with subtitles are played, not refused.** This repository always draws subtitles itself
+   (libass / bitmap overlay above the video plane), which is independent of who decodes the video.
+   With a clock taken from the service, the same renderer works over a URI play (Plyn declines: no
+   URI play with subtitle streams).
+
+## Why not the existing feed path
+
+The buffer-feed path already bitstreams DTS and TrueHD on **webOS 6** only:
+`es_carrier.rs` is hard-gated on `MEASURED_MAJOR = 6` (`rust-modules/src/player/es_carrier.rs:79`),
+the ES swap interposer speaks `liblxa`'s ioctl (`src/es_swap.c`), and a test asserts major 25 is
+never armed (`es_carrier.rs:568`). On webOS 25 the sink is `libgstlgaudiosink` + `aud_hal`, which
+accepts integer PCM only, and the HD carrier needs an `/dev/earc_route` lease from a kernel module.
+A sandboxed app cannot take that path (dts_restore_plus's own documentation says so, and names Native
+Jelly). The TV pipeline is therefore the only route to DTS-HD/X on webOS 25 — the same route Moonfin
+and the official Plex app take.
+
+## Non-goals
+
+- The app **never** installs kernel modules and **never** patches the TV. If a module is present, we
+  may use it exactly as `docs/lossless-audio.md` already describes for HBR.
+- No server-side changes, no Jellyfin plugin, no transcoding decisions beyond "direct play or not".
+- No change to the feed path's audio behaviour on webOS 6; it stays as it is.
+- No attempt to make `Dolby Vision` work where the TV's demuxer cannot read it (see gates).
+
+## Module boundaries
+
+Every module below owns its files. No two workstreams edit the same file.
+
+```
+rust-modules/platform/src/tv/uri/
+    mod.rs        transport, LS2 registration ladder, load/subscribe/unload   [core]
+    protocol.rs   payload/response shapes, event decoding                     [core]
+    window.rs     exported-window create/place/release (SDL_webOS*ExportedWindow) [core]
+    client.rs     async facade: start/pause/seek/select_track/stop + events   [core]
+
+rust-modules/src/player/uri/
+    mod.rs        re-exports, `PlaybackBackend` selection                    [route]
+    session.rs    state machine, timeouts, one-way handoff to feed           [route]
+    preflight.rs  gates: direct play, container, DV, rate, opt-in            [route]
+    tracks.rs     mapping container tracks <-> service audioInfo (PURE)      [audio]
+    clock.rs      service currentTime -> playback clock, seek re-anchor      [core]
+    cues.rs       subtitle cue source for URI plays (Jellyfin + file)        [subs]
+```
+
+`clock.rs` is owned by core because the state machine and the subtitle overlay both read it.
+
+## Types (contract)
+
+These are the shapes the workstreams agree on. Field names are fixed; the exact types may be
+narrowed, not renamed.
+
+```rust
+// platform/src/tv/uri/protocol.rs
+pub struct ServiceTrack {
+    pub index: i64,          // position in the service's own list, what selectTrack takes
+    pub codec: String,       // the service's spelling: "DTS", "AC3", "AC3 PLUS", "AAC", "PCM", ...
+    pub channels: u32,
+    pub lang: String,        // empty when the service does not say
+    pub selected: bool,
+}
+
+pub enum UriEvent {
+    Playing,
+    Paused,
+    CurrentTime { ms: u64 },
+    SeekDone { ms: u64 },
+    TrackSelected { kind: TrackKind, index: i64 },
+    AudioInfo { tracks: Vec<ServiceTrack> },
+    VideoInfo { width: u32, height: u32 },
+    BufferingStart,
+    BufferingEnd,
+    EndOfStream,
+    Error { code: i64, text: String },
+}
+
+// player/uri/tracks.rs  (PURE, no I/O)
+pub struct ContainerTrack { pub ordinal: i64, pub codec: String, pub channels: u32, pub lang: String }
+pub enum TrackMapError { CountMismatch, Ambiguous, NoMatch }
+pub fn map_tracks(container: &[ContainerTrack], service: &[ServiceTrack]) -> Result<Vec<i64>, TrackMapError>;
+//                       ^ result[i] = the service index for container track i
+```
+
+## State machine
+
+```
+Idle -register-> Registered -window-> WindowReady -load-> Loaded
+Loaded -audioInfo-> Mapped -[selectTrack]-> Selected -play-> Playing
+Playing <-pause/resume-> Playing
+Playing -seek-> Seeking -seekDone+currentTime-> Playing
+Playing -endOfStream-> Ended
+any failure/timeout -> HandedOff (feed), never back
+```
+
+Rules inherited from the TV's service, all observed in the reference implementation:
+
+- `windowId` goes in the **load** payload only. `setWindowId` after load is error 104
+  `fail to create AVProxy` — never send it.
+- The URI `load` declares **no codec, no DV, no windowType**.
+- `mediaId` is taken **only** from the load reply that carries it; not from `reply` of subscribe.
+- `subscribe` only after `loadCompleted`; before it on ACB, `notifyForeground` with `connectionId`.
+- `playing` without a `play` we sent is a failure, not a success.
+- While paused the service sends **no** `currentTime`.
+- `seekDone` counts only when uniquely attributable to our seek.
+- Close: Luna `unload` **before** unregister (linger ~300 ms), release the window only after the
+  release is confirmed.
+- Timeouts: registration 10 s, load 15 s, play 10 s, seek 30 s. One retry of `register` as anonymous
+  if the named registration is refused (`-1027`).
+
+## Multi-audio mapping (the hard part)
+
+The service lists tracks by its own order, which can differ from the container: a file with
+`AAC, AAC, Vorbis, Vorbis` was listed as `AAC, Vorbis, AAC, Vorbis` by the service, so a naive
+`index = container ordinal` picked the wrong track and the service answered
+`200 Audio Codec Not Supported`.
+
+Strategy, in order:
+
+1. Normalize both lists to a descriptor `(codec class, channels, lang)`; codec class folds the two
+   spellings (`dca` → DTS, `ec-3` → AC3 PLUS, `truehd` → TRUEHD).
+2. Different lengths → `CountMismatch` → the play goes to feed (no guessing).
+3. Match on the descriptor. Groups of identical descriptors are matched **in declaration order
+   within the group**, which is stable for a given file.
+4. If more than one assignment survives (a genuine tie between different descriptors) → `Ambiguous`
+   → feed.
+5. Never trust the mapping blindly: after `selectTrack`, require `TrackSelected { kind: Audio,
+   index }` matching what we asked. A mismatch is a failure → feed.
+6. Track already selected (`selected: true` on the requested service index and the descriptors
+   agree) → send no `selectTrack`.
+7. Hot switch between two tracks of a different codec class: pause, `selectTrack`, verify, resume.
+   If verification fails, stop and hand off at the current position.
+
+The state machine keeps the *container* ordinal as its identity; the service index is a derived
+value that is always verified. Plex's implementation refuses step 1–4 entirely; that is the
+difference we are buying.
+
+## Subtitles
+
+- Cues come from the app, never from the TV: the selected Jellyfin stream is fetched as text
+  (ASS/SRT/VTT via the server's subtitle endpoint) and goes through the existing libass path;
+  image subtitles (PGS/VOBSUB) go through the existing bitmap path.
+- Embedded cues are extracted by demuxing **only the subtitle stream** with the bundled FFmpeg, from
+  the same file the TV is fetching. This is a second connection; if the server refuses it, the play
+  hands off to feed rather than playing without the subtitle the viewer asked for.
+- Time: `UriClock` (service `currentTime` interpolated with the monotonic clock, frozen on pause,
+  re-anchored after `seekDone` + the first `currentTime`). The renderer keeps its current interface:
+  it asks for the playhead and for seek targets, so only the source of those two facts changes.
+- If the viewer selects a subtitle we cannot obtain, the play goes to feed. Silent subtitle loss is
+  not acceptable.
+
+## Gates (preflight)
+
+URI is offered only when **all** hold: opt-in on; the play is a direct play of the original file
+(no server conversion); container is `.mkv`/`.mp4`/`.m4v`; playback rate is 1×; no audio enhancement
+(loudness normalisation) is on; the video codec is one the TV decodes; a Dolby Vision file is
+offered only where the TV's demuxer carries it (MKV from webOS 10.3, or non-MKV). Audio and subtitle
+counts are **not** gates any more — that is the point of this work.
+
+## Handoff
+
+At most one handoff per play, from URI to feed, at the current position, after the service is
+released. Feed never hands off to URI. A failure of the feed after a handoff ends the play normally
+(it does not loop).
+
+## Settings
+
+One switch, install-wide, default off: `Settings → Video & playback → Play with the TV's own player
+(experimental)`, with the same three-line caution `Direct Play` uses when forced. Diagnostics print
+one line per play with a fixed vocabulary (`uri: load ok`, `uri: map ok tracks=3`,
+`uri: declined (reason)`, `uri: handed off (reason)`), so a tester can paste one line per symptom.
+
+## CI
+
+No local builds. Every workstream pushes a branch and verifies through Actions:
+
+- `quick.yml` (to be added): `host-lint` + `host-unit-default` on `uri/**` branches, 1–3 min.
+- `CI` (existing): full gate, run before merge.
+- `build + verify` (existing): debug `.ipk` at milestones, installed by hand on the TV.
+
+## Acceptance on the owner's set (LG G5, webOS 25)
+
+Each check is a pass/fail with a log line and, where relevant, what the AVR shows.
+
+1. Opt-in off → every play behaves exactly as today (no `uri:` line).
+2. Opt-in on, single-audio MKV, DTS → `uri: load ok` … AVR shows `DTS`.
+3. Opt-in on, MKV with DTS-HD MA/X and 3 audio tracks → correct track after selection, AVR shows
+   `DTS:X` (requires the patch's HD mode and Pass Through).
+4. Same file, subtitle selected → subtitles on screen, in sync after a seek backwards and forwards.
+5. Pulling the network during a URI play → one `uri: handed off` and the feed resumes at the
+   current position; no loop.
+
+## Licensing
+
+GPL-3.0-or-later, like this repository. `rust-modules/platform/src/tv/uri/*` is written from the
+protocol behaviour, not copied: the reference implementation's `uri_protocol` and `register_ladder`
+are close enough to be adapted rather than transcribed, and its `route` logic does not apply here.
+Where a quirk is inherited (error 104, track reordering, `seekDone` attribution), the code comments
+name the observed behaviour and the source.
