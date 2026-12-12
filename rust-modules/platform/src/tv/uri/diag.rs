@@ -1180,7 +1180,7 @@ mod tests {
             "uri#3: load refused code=104",
             "uri#3: load refused ms=40 code=denied",
             "uri#3: map ok tracks=3 order=0>2,1>0,2>1",
-            "uri#3: map declined tracks=2 reason=map-ambiguous dup=aac/5.1",
+            "uri#3: map declined tracks=2 reason=ambiguous dup=aac/5.1",
             "uri#3: select sent kind=audio index=2",
             "uri#3: select skipped kind=audio index=0 reason=already-selected",
             "uri#3: select refused kind=audio index=1 code=200",

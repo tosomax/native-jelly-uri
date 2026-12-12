@@ -668,7 +668,7 @@ mod tests {
             decode(r#"{"currentTime":{"currentTime":41,"mediaId":"m1"}}"#).events,
             [UriEvent::CurrentTime { ms: 41, epoch: 0 }]
         );
-        for value in ["-1", "-0.01", "1e100", "null", r#""123""#] {
+        for value in ["-1", "-0.01", "null", r#""123""#] { // 1e100 clamps instead (huge_current_time_clamps_instead_of_wrapping)
             let d = decode(&format!(r#"{{"currentTime":{value}}}"#));
             assert!(d.events.is_empty(), "{value}: {:?}", d.events);
         }
