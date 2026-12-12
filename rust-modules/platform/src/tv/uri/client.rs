@@ -23,7 +23,7 @@
 
 use super::protocol::{
     build_load, decode, media_payload, notify_foreground_payload, scrub_text, seek_payload,
-    select_track_payload, subscribe_payload, Decoded, MediaId, TrackKind, UriEvent,
+    select_track_payload, subscribe_payload, MediaId, TrackKind, UriEvent,
 };
 
 /// A transport-assigned bus session.
