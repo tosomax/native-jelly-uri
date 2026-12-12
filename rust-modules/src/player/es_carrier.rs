@@ -76,6 +76,12 @@ static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// The webOS major the ES-renderer write (`ioctl` request `0x40285207`, its 40-byte argument and
 /// the 24576-byte DD+ burst) was measured on: an LG C1, webOS 6. Elsewhere the carrier stays off
 /// and `src/es_swap.c` never reads an argument.
+///
+/// This gates **only the HD carrier** above (the `ioctl` hook `src/es_swap.c` arms from
+/// `nj_es_armed`). The lossy PCM core route — IEC 61937 bursts declared `PCM`, packed in
+/// `ff::dts_iec61937` — never enters `nj_es_swap` and is not gated here; on webOS 25 it is the
+/// only DTS-to-receiver route, and it is unverified there (see the `CORE_UNVERIFIED_MAJOR`
+/// predicate in `player::engine`).
 const MEASURED_MAJOR: u32 = 6;
 
 /// May this playback use the carrier at all? Only on the measured firmware, and not after

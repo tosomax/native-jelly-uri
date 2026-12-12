@@ -477,3 +477,43 @@ manual S1–S7 sequence plus the ten daily behaviours, once per milestone.
 
 **D8. Conformance is a suite, not a habit.** The same sequence (start → seek → track change → end of
 stream → stop) is executed against Feed and Uri; a refactor that breaks one engine fails the suite.
+
+## v6 — overlay, the opaque-surface trap, and the route blueprint
+
+**E1. The app's surface is opaque in URI unless something says otherwise.** The render surface is
+transparent only where the video plane is bound; `video_plane_bound` is raised by
+`observe_video_plane`, which reads the *feed* engine (`pump.rs:1726`). In a URI play there is no
+engine, so the bit stays false, the surface stays opaque, and the expected result is **video covered,
+HUD on black, audio and clock perfect** — a silent failure no log line reports. The URI path must
+publish that bit, and the first device probe must include a photo of the screen, not only the log.
+
+**E2. Overlay topology, with the evidence separated.** Top to bottom on webOS 25: the app's GL
+surface (HUD and cues, not opaque where the video shows) → the exported window at 0,0 1920×1080,
+which the pipeline binds through `option.windowId` → black background. There is no z-order API on
+webOS 5+; the default order is what puts the app above. Measured: HUD over moving video on a 4.5 set
+through ACB (not exported), and a window created and `placed rv=1` on 10.3.1 (nobody saw the picture).
+Reported, not measured: UI composited over video on 6.5.2, and a tester reading the HUD clock over a
+URI play on webOS 26 — **on a C6, not the G4**, whose log said `binding=Unbound`: the earlier
+attribution in this document was wrong and is corrected here. Unknown: layer parameters beyond the
+default, `SDL_webOSExportedSetProperty` names (header absent), and whether `DISPLAY` capture includes
+the exported window at all.
+
+**E3. Fallbacks, in cost order**, if E1 and E2 fail on the device: shrink the video's `dst_h` and keep
+the cues in the band below; hand embedded text tracks to the service (`selectTrack` + subtitle
+enable, losing our styling, position and the confirmed "Off" case); a separate subtitle window (type 1
+unverified, the sink accepts only VIDEO); and last, hand off to feed.
+
+**E4. E0 — the probe that costs nothing.** The exported window already exists in the feed path on
+webOS 25, so the overlay order and our own cue rendering can be validated **today**, without the URI
+engine: play a file with a sidecar SRT, open the HUD, seek, and photograph the screen. PASS (HUD and
+cues over a moving picture) means the order holds on this firmware and the URI work can rely on it;
+FAIL with black behind the HUD means the opaque-region bit; FAIL with the HUD invisible over a visible
+picture means the compositor stacks the video above us and the fallbacks become the plan.
+
+**E5. The route blueprint is `docs/route-integration.md`.** Its shape: `enum Session { Feed(Engine),
+Uri { attempt, session } }` in the adapter, `engine()` unchanged (so ~20 call sites compile), a
+`choose_backend` after URL resolution, `teardown` matching exhaustively with `stop()` before every
+return, `reload_at` refused on a URI slot, `PumpArm` in the pump, and the reported position as a
+separate confirmed value beside the display clock. Its commit order has one **point of no return**
+(the sum-type spine): after it, an empty slot no longer means "nothing to close", and only the
+two-engine conformance suite prevents a feed regression.
