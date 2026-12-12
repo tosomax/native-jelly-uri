@@ -674,6 +674,8 @@ impl<T: Ls2Transport> UriClient<T> {
             return;
         }
 
+        let media_matches =
+            decoded.media_id.is_some() && decoded.media_id == self.media_id;
         for event in decoded.events {
             match event {
                 UriEvent::LoadCompleted => {
@@ -686,7 +688,7 @@ impl<T: Ls2Transport> UriClient<T> {
                     out.push(UriEvent::LoadCompleted);
                 }
                 UriEvent::SeekDone { .. } => {
-                    if self.attribute_seek(&message, &decoded) {
+                    if self.attribute_seek(&message, media_matches) {
                         out.push(event);
                     }
                 }
@@ -752,16 +754,14 @@ impl<T: Ls2Transport> UriClient<T> {
     /// A `seekDone` counts only when uniquely attributable: the seek's own reply naming
     /// it, or a subscription event carrying the loaded media's id with exactly one seek
     /// pending. Returns true (and retires the seek) when attributed.
-    fn attribute_seek(&mut self, message: &Inbound, decoded: &Decoded) -> bool {
+    fn attribute_seek(&mut self, message: &Inbound, media_matches: bool) -> bool {
         let Some(pending) = self.pending_seek.as_ref() else {
             return false;
         };
         let attributed = if message.method == "seek" && pending.request == message.request {
             true
         } else {
-            decoded.media_id.is_some()
-                && decoded.media_id == self.media_id
-                && self.pending_seek.is_some()
+            media_matches
         };
         if attributed {
             self.pending_seek = None;
