@@ -51,9 +51,7 @@ pub(crate) mod sim_video; // the simulator's decoded picture, for screenshots (s
 #[cfg(feature = "hostsim")]
 pub(crate) mod sim_audio; // the simulator's sound, through a system ffmpeg (see its doc)
 pub(crate) mod threads;
-// The opt-in URI (TV pipeline) submodule root: `uri::tracks` maps container tracks to the
-// service's, `uri::cues` plans the subtitle source. Session, preflight and clock land here
-// as their lanes merge (docs/uri-engine-plan.md).
+#[allow(dead_code)] // staged URI core (uri/): engine/route integration is the route lane's; see uri/mod.rs
 pub(crate) mod uri;
 pub(crate) mod video_geometry;
 pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, written into the sourceInfo envelope ACB is sent

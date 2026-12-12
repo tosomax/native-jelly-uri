@@ -5,6 +5,7 @@ pub mod sandbox;
 pub mod secure;
 pub mod sink;
 pub mod toast;
+pub mod uri; // URI playback transport over com.webos.media (docs/uri-engine-plan.md)
 pub mod window;
 
 use std::os::raw::c_void;

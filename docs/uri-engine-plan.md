@@ -199,6 +199,13 @@ URI is offered only when **all** hold: opt-in on; the play is a direct play of t
 offered only where the TV's demuxer carries it (MKV from webOS 10.3, or non-MKV). Audio and subtitle
 counts are **not** gates any more — that is the point of this work.
 
+**Owner decision (supersedes the D5 decline below):** the `dts_restore_plus`
+patch is **not** a gate at any tri-state value. "I have root and
+`dts_restore_plus` installed: the opt-in is fine on a TV like mine." `DtsSupport`
+remains a diagnostic fact (T15 basis, settings line); the play is offered on
+opt-in plus the real gates, at `Unknown` and `PatchPresent` alike. The user
+chooses; the patch is diagnosed, not required.
+
 **The target set is a rooted TV with `dts_restore_plus` installed**, and the owner accepts that the
 opt-in is the whole of the safety story. So the patch is a documented prerequisite, not a gate: the
 presence of the patch (`avdec_truehd` / `adecswitch` / `avdec_dca` above zero in `gstcool.conf`, or a
