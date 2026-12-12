@@ -257,7 +257,7 @@ pub(crate) fn timeline_thread(
         if !report_due(due) {
             continue;
         }
-        let t = SHARED.playpos_ns.load(Ordering::Relaxed) / 1_000_000;
+        let t = SHARED.report_pos_ns.load(Ordering::Relaxed) / 1_000_000;
         let d = dur / 1_000_000;
         let state = if super::TX.paused.load(Ordering::Relaxed) {
             TimelineState::Paused

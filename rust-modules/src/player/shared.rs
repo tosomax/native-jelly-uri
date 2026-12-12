@@ -514,6 +514,11 @@ pub(crate) struct Shared {
     native_session: Mutex<NativeSessionState>,
     // library callback thread (K) -> main (M)
     pub playpos_ns: AtomicI64, // g_playpos_ns
+    /// The last CONFIRMED position sample, beside the display clock above: what the
+    /// Jellyfin reporter posts. The feed writes it with every presented-frame
+    /// sample (`sf_on_event_inner` type 0); a URI play writes it from the service's
+    /// accepted `currentTime` samples only — never interpolated (plan v5 D2).
+    pub report_pos_ns: AtomicI64,
     // the presented frame's fed PTS (0-based, raw `num` from the type=0 callback). The feed
     // loop throttles on max_fed_pts - pres_fed so it stays ~MAX_FEED_AHEAD ahead of the
     // decoder (feeding further overfills the 4K HEVC DPB/CPB and stalls the sink).
@@ -956,6 +961,7 @@ impl Shared {
             dg_placed_w: AtomicI32::new(0),
             dg_placed_h: AtomicI32::new(0),
             playpos_ns: AtomicI64::new(0),
+            report_pos_ns: AtomicI64::new(0),
             pres_fed: AtomicI64::new(0),
             frames: AtomicI32::new(0),
             seen_frame: AtomicBool::new(false),
@@ -1621,6 +1627,7 @@ impl Shared {
         self.dg_placed_w.store(0, Ordering::Relaxed);
         self.dg_placed_h.store(0, Ordering::Relaxed);
         self.playpos_ns.store(0, Ordering::Relaxed);
+        self.report_pos_ns.store(0, Ordering::Relaxed);
         self.pres_fed.store(0, Ordering::Relaxed);
         self.frames.store(0, Ordering::Relaxed);
         // a fresh session has shown nothing yet — keep this adjacent to `frames` in all three

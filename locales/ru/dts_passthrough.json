@@ -16,5 +16,7 @@
   "settings.playback.hbr_support.removing": "Удаление…",
   "settings.playback.hbr_support.no_root": "Нужен телевизор с root и Homebrew Channel.",
   "settings.playback.hbr_support.download_failed": "Не удалось скачать модуль. Проверьте подключение и попробуйте снова.",
-  "settings.playback.hbr_support.refused": "Телевизор отказал: {why}"
+  "settings.playback.hbr_support.refused": "Телевизор отказал: {why}",
+  "settings.playback.uri_engine": "Плеер телевизора",
+  "settings.playback.uri_engine.copy": "Отправляет подходящие файлы с прямым воспроизведением в собственный плеер телевизора, который может передавать дорожки DTS и TrueHD/Atmos на ресивер без изменений. Подходят не все файлы, и у телевизора может не оказаться кодека звуковой дорожки; если телевизор не примет файл, приложение продолжит воспроизведение в своём собственном плеере. Значок плеера в окне воспроизведения показывает, какой движок играет. Для lossless-дорожек нужен телевизор с root и патчем dts_restore_plus; без него плеер телевизора просто сделает то, что делал всегда."
 }

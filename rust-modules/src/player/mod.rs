@@ -51,8 +51,14 @@ pub(crate) mod sim_video; // the simulator's decoded picture, for screenshots (s
 #[cfg(feature = "hostsim")]
 pub(crate) mod sim_audio; // the simulator's sound, through a system ffmpeg (see its doc)
 pub(crate) mod threads;
+// The opt-in URI (TV pipeline) submodule root: `uri::tracks` maps container tracks to the
+// service's, `uri::cues` plans the subtitle source; `uri::session`/`preflight`/`clock`
+// are the core lane. Engine/route integration is the route lane (uri_route).
 #[allow(dead_code)] // staged URI core (uri/): engine/route integration is the route lane's; see uri/mod.rs
 pub(crate) mod uri;
+pub(crate) mod uri_route;
+#[cfg(test)]
+mod uri_route_tests;
 pub(crate) mod video_geometry;
 pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, written into the sourceInfo envelope ACB is sent
 
@@ -365,6 +371,18 @@ pub(crate) use engine::{
 pub(crate) use pump::{pump, recover_failed_foreground_original, ForegroundOriginalRecovery};
 pub(crate) use shared::PlaybackState;
 pub(crate) fn pause(pa: &mut adapter::PlayerAdapter) -> bool {
+    // TV-player play: the session's own pause (the clock freezes at once; the
+    // service sends no currentTime while paused to correct it with).
+    if let Some(u) = pa.uri() {
+        return match u.pause(uri_route::uri_now_ms()) {
+            Ok(()) => {
+                TX.commit_paused(true);
+                report_now();
+                true
+            }
+            Err(_) => false,
+        };
+    }
     match SHARED.prepare_hls_user_pause() {
         Some(HlsUserPause::AlreadyHeld) => {
             TX.commit_paused(true);
@@ -397,6 +415,16 @@ pub(crate) fn pause(pa: &mut adapter::PlayerAdapter) -> bool {
     true
 } // playback_pause
 pub(crate) fn resume(pa: &mut adapter::PlayerAdapter) -> bool {
+    if let Some(u) = pa.uri() {
+        return match u.resume(uri_route::uri_now_ms()) {
+            Ok(()) => {
+                TX.commit_paused(false);
+                report_now();
+                true
+            }
+            Err(_) => false,
+        };
+    }
     let queued_stream = pa.engine().is_some_and(|eng| eng.uses_stream_queues());
     match SHARED.prepare_hls_user_resume(queued_stream) {
         Some(HlsUserResume::Deferred) => {
@@ -545,7 +573,12 @@ pub(crate) fn observe_video_plane(
     pl: &mut machine::Player,
     pa: &mut adapter::PlayerAdapter,
 ) -> Option<bool> {
-    let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage));
+    // The URI arm publishes the same bit (plan v6 E1): its window is live once the
+    // session created it, and clearing the slot (stop/handoff) turns it off again —
+    // without this the app surface stayed opaque over a URI picture: HUD on black,
+    // audio and clock perfect, no log line anywhere.
+    let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage))
+        || pa.uri().is_some_and(|u| uri_route::surface_bound(u));
     pl.set_video_plane_bound(bound)
 }
 
@@ -2385,10 +2418,12 @@ fn sf_on_event_inner(ty: c_int, num: i64, s: *const c_char, scope: shared::Event
         SHARED.frames.fetch_add(1, Relaxed);
         SHARED.seen_frame.store(true, Relaxed); // session-scoped: unlike `frames`, a seek won't clear it
         SHARED.pres_fed.store(num, Relaxed); // raw fed pts, for the feed-ahead throttle
-        SHARED.playpos_ns.store(
-            num - SHARED.pts_shift.load(Relaxed) + SHARED.disp_base.load(Relaxed),
-            Relaxed,
-        );
+        let pos_ns = num - SHARED.pts_shift.load(Relaxed) + SHARED.disp_base.load(Relaxed);
+        SHARED.playpos_ns.store(pos_ns, Relaxed);
+        // The same sample is the feed's confirmed position: the reporter reads
+        // `report_pos_ns`, which a URI play writes from its own confirmed samples
+        // and never from its interpolation (plan v5 D2).
+        SHARED.report_pos_ns.store(pos_ns, Relaxed);
     }
     if s.is_null() {
         return;

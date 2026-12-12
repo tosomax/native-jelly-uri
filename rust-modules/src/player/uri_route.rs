@@ -1,0 +1,644 @@
+//! The URI lane's glue between the route/engine world and the URI session state
+//! machine (`player::uri::session`, the core lane's): backend choice, URI start,
+//! the per-frame URI pump, the one handoff back to the feed, and URI audio
+//! switching. Everything the engine/pump/mod dispatch needs to treat a TV-player
+//! play as a second arm of the adapter's session sum type lives here, so the core
+//! files stay untouched (blueprint `26-route-blueprint.md` §1.8).
+//!
+//! The invariants this module upholds (plan v2/v5, red-team rules):
+//!
+//! * **One in-flight control at a time, by id.** The session core owns attribution
+//!   (an ack is not a landing: `seekDone`+first `currentTime`, `audioInfo`
+//!   agreement); this glue never treats a send as a confirmation.
+//! * **One owner for the mediaId and the window.** The slot is a sum type — a
+//!   `UriSession` exists only while no `Engine` does — and the window is destroyed
+//!   only after the service release is confirmed (the session's settle does that;
+//!   [`drive_to_release`] only polls it there).
+//! * **Every wait has one deadline and one exit.** Load/play/seek timeouts live in
+//!   the session and end in the single handoff; this glue consumes that handoff
+//!   exactly once (`ps.uri_spent`) and never starts a second URI load.
+//!
+//! Deviations from the blueprint, each forced by the code as it stands (see the PR
+//! account): the startup audio choice is settled by this glue after `audioInfo`
+//! (the service index cannot exist before the load, so `begin` receives `None` and
+//! the verified `select_audio` path does the settling); a selected embedded
+//! subtitle declines to the feed before play (the session carries no stream list
+//! for `uri::cues::plan` to plan from — a subtitle the viewer asked for is never
+//! silently lost); `PrepareFeed` demux pre-opening is not implemented.
+
+use nj_base::task::MainThread;
+use nj_platform::tv::uri::{
+    DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow, UriMedia,
+};
+use std::sync::atomic::Ordering::Relaxed;
+
+use super::adapter::{PlayerAdapter, Session};
+use super::shared::PlaybackState;
+use super::uri::preflight::{self, DvFacts, PreflightInput};
+use super::uri::session::{SessionState, UriSession, PREPARE_FEED_BACKOFF_MS, RELEASE_ALLOWANCE_MS};
+use super::uri::tracks::{self, ContainerTrack, TrackMapError};
+use super::{SHARED, TX};
+
+/// The production URI session: the worker (or unavailable) LS2 transport over the
+/// sink-backed exported window. No new FFI — see `platform::tv::uri::window`.
+pub(crate) type UriPlayback = UriSession<DefaultTransport, SinkExportedWindow>;
+
+/// Which backend the live session is — a projection of the adapter's sum type for
+/// the HUD badge, never a stored flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // the HUD badge (blueprint §1.16) is the follow-up consumer
+pub(crate) enum Which {
+    Feed,
+    Uri,
+}
+
+/// The `ServiceTrackView` the pure mapping reads (tracks.rs module doc: the six-line
+/// impl belongs to whoever wires the two lanes together — here).
+impl tracks::ServiceTrackView for ServiceTrack {
+    fn index(&self) -> i64 {
+        self.index
+    }
+    fn codec(&self) -> &str {
+        &self.codec
+    }
+    fn channels(&self) -> u32 {
+        self.channels
+    }
+    fn lang(&self) -> &str {
+        &self.lang
+    }
+    fn pid(&self) -> Option<i64> {
+        self.pid
+    }
+}
+
+/// Glue state the URI pump owns beside the session, inside the adapter's `Uri` arm:
+/// what the sum type cannot say and the session core does not track.
+#[derive(Default)]
+pub(crate) struct UriGlue {
+    /// The startup audio choice has been settled (sent, already-selected, or the
+    /// server default stands). Verification after a send is the session's.
+    startup_audio_done: bool,
+    /// A stop was requested BY THE GLUE (startup mapping refused) so the release
+    /// that follows is a handoff, not a user stop. Consumed once.
+    handoff_reason: Option<&'static str>,
+    /// The terminal `HandedOff` state was already surfaced as an outcome: the
+    /// state persists in the session, so without this latch the pump would run
+    /// the handoff (a reload) on every frame until the caller clears the slot.
+    handoff_reported: bool,
+    /// A seek this glue sent has not landed yet (its landing is the session's
+    /// `seekDone` + first sample, observed as state returning to `Playing`).
+    seek_in_flight: bool,
+    /// The progress reporter's stop signal (its handle rides out with the scrobble
+    /// worker on a real stop, exactly as the feed's does).
+    report_stop: Option<std::sync::Arc<super::threads::ReportStop>>,
+    report_th: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Whether a URI play's picture is on the panel plane: its exported window is
+/// live once the session created it (after registration, before the load names
+/// it). This is the bit `player::observe_video_plane` publishes into the machine
+/// alongside the feed's `Stage::Streaming` (plan v6 E1) — a URI play whose window
+/// is not up yet must not make the app surface transparent over black.
+pub(crate) fn surface_bound<T: UriMedia, W: ExportedWindow>(u: &UriSession<T, W>) -> bool {
+    u.window_live()
+}
+
+/// Process-monotonic milliseconds for every URI deadline: one clock for `begin`,
+/// the pump's `poll`, pause/resume/seek sends and teardown drives, so a deadline
+/// measured at send time is the one checked at poll time.
+pub(crate) fn uri_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// The part of a URL before any `?`/`#` — what the container extension is read from.
+fn path_of(url: &str) -> &str {
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    &url[..end]
+}
+
+fn container_of(url: &str) -> String {
+    preflight::container_extension(path_of(url))
+}
+
+/// `scheme://authority` of `url`, for the origin-trust classification. The rest of
+/// the URL (path, and above all its credential query) never reaches a classifier.
+fn origin_of(url: &str) -> String {
+    match url.split("://").nth(1) {
+        Some(rest) => {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let scheme = url.split("://").next().unwrap_or_default();
+            format!("{scheme}://{authority}")
+        }
+        None => String::new(),
+    }
+}
+
+fn os_version() -> (u32, u32) {
+    let info = nj_platform::tv::device::info();
+    let minor = info
+        .release
+        .split('.')
+        .nth(1)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (info.major, minor)
+}
+
+/// The backend the next load should use. A decline is not an outcome — it is the
+/// feed path, logged once in the closed diagnostic vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackendChoice {
+    Feed,
+    Uri,
+}
+
+/// The subtitle gate, extracted for its test: a selected EMBEDDED subtitle has no
+/// cue source this play can plan (the route session carries no stream list for
+/// `uri::cues::plan`), so the play declines to the feed — where the demuxer
+/// delivers the cues — rather than playing URI without them. An external sidecar
+/// is drawn by this app from its own file over the published clock, so it needs
+/// no gate. Silent subtitle loss is never acceptable (plan v2 §7).
+pub(crate) fn subtitle_unobtainable(ps: &crate::route::PlaybackSession) -> bool {
+    crate::route::cur_sub_sid(ps) != 0 && !crate::route::subtitle_is_sidecar(ps)
+}
+
+/// Compose the preflight facts from the route session. `os_major`/`os_minor` are
+/// parameters so the composition is testable without a television (the production
+/// caller passes the boot probe's answer via [`os_version`]).
+///
+/// Two facts are conservative by necessity: the certificate standing of an HTTPS
+/// origin is not carried on the session, so HTTPS is classified untrusted (the TV
+/// fetch cannot be told to trust a self-signed origin — and cannot be told this
+/// one is public, either); and playback rate has no feature in this app, so it is
+/// always 1× here (the gate still runs, against the day that changes).
+pub(crate) fn uri_preflight_input(
+    ps: &crate::route::PlaybackSession,
+    url: &str,
+    os_major: u32,
+    os_minor: u32,
+) -> PreflightInput {
+    let dv = crate::route::stream_dovi(ps);
+    PreflightInput {
+        opt_in: crate::route::uri_frozen_on(ps),
+        direct_play_original: !crate::route::is_transcoding(ps),
+        container: container_of(url),
+        rate_is_one: true,
+        audio_enhancement_on: !crate::route::applied_audio_enhancements(ps).is_none(),
+        video_codec_tv_decodable: match super::engine::LoadVideo::of_stream(&crate::route::stream_vcodec(ps)) {
+            Some(lv) => !super::engine::load_video_refused(lv, &crate::route::attempt_caps(ps)),
+            None => false,
+        },
+        origin_tv_trusted: preflight::classify_origin_trusted(&origin_of(url), false),
+        // Diagnostic only, never a gate (owner decision): this lane gathers no
+        // fresh DTS-support facts at route time, so it honestly reports Unknown.
+        dts_support: preflight::DtsSupport::Unknown,
+        dolby_vision: dv.present.then_some(DvFacts {
+            profile7_convertible: dv.converts_to_p81(),
+        }),
+        os_major,
+        os_minor,
+    }
+}
+
+/// The single choice point: called from `start_bufferfeed_inner` after URL
+/// resolution and before any payload exists, so every load (play, reload,
+/// handoff reload, audio switch) passes it exactly once. A spent handoff, a
+/// preview, or any preflight decline goes to the feed.
+pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoice {
+    if crate::route::preview_request(ps) || crate::route::uri_spent(ps) {
+        return BackendChoice::Feed;
+    }
+    let url = crate::route::url(ps);
+    if url.is_empty() {
+        return BackendChoice::Feed;
+    }
+    let (os_major, os_minor) = os_version();
+    let input = uri_preflight_input(ps, &url, os_major, os_minor);
+    match preflight::check(&input) {
+        Err(decline) => {
+            // Opt-in off is invisible by design: a play with the switch off behaves
+            // exactly as it did before the feature existed — no `uri:` line at all.
+            if !matches!(decline, preflight::Decline::NotOptedIn) {
+                super::log(&decline.log_line());
+            }
+            BackendChoice::Feed
+        }
+        Ok(()) => {
+            if subtitle_unobtainable(ps) {
+                super::log(&format!(
+                    "player: TV-player play declined, selected subtitle unobtainable ({})",
+                    RuntimeReason::SubtitleUnobtainable.wire()
+                ));
+                return BackendChoice::Feed;
+            }
+            BackendChoice::Uri
+        }
+    }
+}
+
+/// Start a URI play in place of the feed load. The caller (`start_bufferfeed_inner`)
+/// has already prepared the route transaction; this claims the attempt exactly as
+/// the feed arm does, consumes a resume armed by `resume_at` as the startup seek,
+/// starts the normal timeline reporter under the same lease, and installs the
+/// session. No native-session/clock guards: there is no Starfish object and no
+/// native epoch — the late-callback fence is the session clock's epoch and the
+/// transport's release, both core-owned.
+pub(crate) fn start_uri_inner(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut PlayerAdapter,
+    route_start: crate::route::RouteStartTransaction,
+) -> Result<crate::route::RouteStartAttempt, crate::route::RouteStartResult> {
+    if pa.is_live() {
+        // The tracked start already refuses a second live session; this is the same
+        // rule at the install point — overwriting would drop a live session.
+        super::log("start_bufferfeed: URI start refused, a session is already live");
+        return Err(crate::route::RouteStartResult::StartFailed);
+    }
+    let url = crate::route::url(ps);
+    if url.is_empty() {
+        return Err(crate::route::RouteStartResult::NoRoute);
+    }
+    let Some(attempt) = crate::route::claim_route_start_attempt(route_start) else {
+        super::log("start_bufferfeed: prepared route lost before URI construction");
+        return Err(crate::route::RouteStartResult::StartFailed);
+    };
+    // A resume armed for the feed (`arm_seek` via `resume_at`) is this play's
+    // startup seek. Consumed exactly once: the arm is cleared so the feed arm of a
+    // later reload never mistakes it for its own.
+    let armed = SHARED.seek_to_ns.load(Relaxed);
+    let resume_ms = if armed >= 0 {
+        SHARED.seek_to_ns.store(-1, Relaxed);
+        Some((armed / 1_000_000) as u64)
+    } else {
+        None
+    };
+    let container = container_of(&url);
+    let video = crate::route::stream_vcodec(ps);
+    let mut session = UriSession::new(DefaultTransport::default(), SinkExportedWindow::new());
+    // `desired_audio` is None: the SERVICE index of the viewer's track does not
+    // exist until `audioInfo` arrives after the load. The pump settles it through
+    // the session's verified select path (`settle_startup_audio`); a mapping that
+    // cannot be forced stops the play into its one handoff.
+    // Track COUNTS are 0 for the same reason (no stream list rides the session) —
+    // they feed only the T2 open diagnostic anchor, never a decision.
+    session.begin(
+        url,
+        &nj_base::paths::app_id(),
+        None,
+        resume_ms,
+        crate::route::runtime_ns(ps),
+        &container,
+        &video,
+        0,
+        0,
+        None,
+        uri_now_ms(),
+    );
+    let mut glue = UriGlue::default();
+    if let Some(lease) = crate::route::begin_timeline_reporting(ps) {
+        let stop = super::threads::ReportStop::new();
+        glue.report_stop = Some(stop.clone());
+        glue.report_th = nj_base::task::spawn("timeline", move || {
+            super::threads::timeline_thread(lease, stop)
+        });
+    }
+    pa.install_session(Session::Uri {
+        attempt,
+        session,
+        glue,
+    });
+    // The load thread publishes this for the feed; a URI start has no load thread,
+    // so publish it here — `drain_route_start_results` in the pump settles the
+    // attempt to Stable exactly as the feed's is settled.
+    crate::route::publish_route_start_result(attempt, crate::route::RouteStartResult::Started);
+    TX.started.store(true, Relaxed);
+    Ok(attempt)
+}
+
+/// What one URI pump frame produced. `HandedOff` carries the handoff itself: the
+/// caller (which owns the adapter again once the borrows end) runs it.
+pub(crate) enum UriPumpOutcome {
+    Live,
+    Ended,
+    HandedOff {
+        position_ms: Option<u64>,
+        reason: &'static str,
+    },
+}
+
+/// The confirmed position the feed resumes from after a handoff: the last sample
+/// the service actually sent, backdated by the prepare backoff so the feed's
+/// keyframe-backed landing does not re-hear seconds twice (~1.5 s, plan v3).
+fn handoff_position<T: UriMedia, W: ExportedWindow>(
+    u: &UriSession<T, W>,
+    effect_position: Option<u64>,
+) -> Option<u64> {
+    u.clock()
+        .confirmed_ms()
+        .map(|c| c.saturating_sub(PREPARE_FEED_BACKOFF_MS))
+        .or(effect_position)
+}
+
+/// One frame of a URI play: poll the session, publish both clock readings, consume
+/// the seek mailbox, settle the startup audio choice, service a native-audio
+/// route claim, and publish the derived state — the same facts the feed pump
+/// publishes, from the URI clock. Feed-only arms (watchdogs, DV landing, claim
+/// holds, ABR) are never reached from here.
+pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
+    ps: &mut crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    mt: &MainThread,
+    now_ms: u64,
+) -> UriPumpOutcome {
+    crate::route::drain_route_start_results(ps);
+    // The session's effects are deliberately not matched on: `PrepareFeed` demux
+    // pre-opening is a follow-up lane, and the terminal outcomes are read off the
+    // session state the settle already published (the diag vocabulary carries the
+    // exact handoff reason; this pump carries only the position).
+    let _ = u.poll(now_ms, mt);
+    // The display clock (interpolated, frozen on pause/buffer/seek) is what the
+    // HUD and the subtitle renderer read; the confirmed sample is what Jellyfin is
+    // reported. Two fields, two writers' contracts (plan v5 D2) — never crossed.
+    if let Some(ns) = u.clock_mut().display_ns(now_ms) {
+        SHARED.playpos_ns.store(ns, Relaxed);
+    }
+    if let Some(ns) = u.clock().confirmed_ns() {
+        SHARED.report_pos_ns.store(ns, Relaxed);
+    }
+    match u.state() {
+        SessionState::Ended => return UriPumpOutcome::Ended,
+        SessionState::HandedOff => {
+            if glue.handoff_reported {
+                return UriPumpOutcome::Ended;
+            }
+            glue.handoff_reported = true;
+            return UriPumpOutcome::HandedOff {
+                position_ms: handoff_position(u, None),
+                reason: "handoff",
+            };
+        }
+        SessionState::Released => {
+            return match glue.handoff_reason.take() {
+                Some(reason) => UriPumpOutcome::HandedOff {
+                    position_ms: handoff_position(u, None),
+                    reason,
+                },
+                None => UriPumpOutcome::Ended,
+            };
+        }
+        _ => {}
+    }
+    service_route_claim(ps, u, now_ms);
+    consume_seek(u, glue, now_ms);
+    settle_startup_audio(ps, u, glue, now_ms);
+    publish_state(u);
+    UriPumpOutcome::Live
+}
+
+fn publish_state<T: UriMedia, W: ExportedWindow>(u: &UriSession<T, W>) {
+    let s = match u.state() {
+        SessionState::Playing | SessionState::Ended | SessionState::HandedOff => {
+            PlaybackState::Playing
+        }
+        SessionState::Seeking => PlaybackState::Seeking,
+        SessionState::Released => PlaybackState::Idle,
+        _ => {
+            if super::seen_frame() {
+                PlaybackState::Buffering
+            } else {
+                PlaybackState::Connecting
+            }
+        }
+    };
+    super::pump::set_state(s);
+}
+
+/// Consume the shared seek mailbox (`request_seek`'s contract) once: while a
+/// startup or a pause holds the play, the mailbox stays armed and is consumed when
+/// the play can take it; a refusal abandons the spinner instead of stranding it
+/// (the documented feed bug this mirrors). The landing is the session's — this
+/// glue only observes it to report now.
+fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: &mut UriGlue, now_ms: u64) {
+    if glue.seek_in_flight
+        && u.state() == SessionState::Playing
+        && !u.clock().awaiting_anchor()
+    {
+        glue.seek_in_flight = false;
+        super::report_now();
+    }
+    let target_ns = TX.seek_to_ns.load(Relaxed);
+    if target_ns < 0 || glue.seek_in_flight {
+        return;
+    }
+    if u.state() != SessionState::Playing || u.is_paused() {
+        return;
+    }
+    match u.seek((target_ns / 1_000_000) as u64, now_ms) {
+        Ok(()) => {
+            TX.seek_to_ns.store(-1, Relaxed);
+            glue.seek_in_flight = true;
+        }
+        Err(_) => {
+            TX.seek_to_ns.store(-1, Relaxed);
+            super::abandon_seek();
+        }
+    }
+}
+
+/// The startup audio choice, settled once `audioInfo` (and `sourceInfo`'s track
+/// list) has arrived: map the carried container ordinal to a service index and
+/// let the session's verified select path apply it. A mapping that cannot be
+/// forced (duplicates, count mismatch) stops the play into its one handoff — the
+/// viewer hears the wrong track or the feed, never a guess.
+fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    if glue.startup_audio_done {
+        return;
+    }
+    if !matches!(
+        u.state(),
+        SessionState::Loaded | SessionState::Mapped | SessionState::Selected | SessionState::Playing
+    ) {
+        return;
+    }
+    if u.tracks().is_empty() || u.source_tracks().is_empty() {
+        // The facts the mapping reads have not arrived yet; the session's own
+        // deadlines own that wait (an audioInfo that never comes fails there).
+        return;
+    }
+    // A user switch staged before this settles wins over the carried pick: its
+    // ordinal is already in the shared mailbox the feed stages through.
+    let staged = i64::from(SHARED.desired_audio_idx.load(Relaxed));
+    let ordinal = if staged >= 0 { staged } else { crate::route::cur_audio_ordinal(ps) };
+    if ordinal < 0 {
+        // Server default: whatever the service selected stands.
+        glue.startup_audio_done = true;
+        return;
+    }
+    match switch_audio_uri(ps, u, ordinal, now_ms) {
+        Ok(()) => {
+            // Sent (verification is the session's — a mismatch fails there into
+            // the handoff), already selected, or same-descriptor kept: settled.
+            glue.startup_audio_done = true;
+        }
+        Err(e) => {
+            super::log(&format!(
+                "player: TV-player audio track mapping declined ({})",
+                e.as_log_reason().wire()
+            ));
+            if glue.handoff_reason.is_none() {
+                glue.handoff_reason = Some("track-map");
+                u.stop(now_ms);
+            }
+        }
+    }
+}
+
+/// A claimed user route action during a URI play. Only the native-audio switch is
+/// this play's to honour (it maps + selects in place, no reload); every other
+/// route change is the feed's machinery and is rejected, leaving the URI play
+/// undisturbed and the action settled rather than stranded.
+fn service_route_claim<T: UriMedia, W: ExportedWindow>(
+    ps: &mut crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    now_ms: u64,
+) {
+    if u.state() != SessionState::Playing {
+        return;
+    }
+    let Some(action) = crate::route::claim_route_action() else {
+        return;
+    };
+    match &action.intent {
+        crate::route::RouteIntent::User(crate::route::UserRouteIntent::NativeAudioReload) => {
+            crate::route::honour_displaced_pick(ps, action.displaced_pick, "NativeAudioReload");
+            let ordinal = i64::from(SHARED.desired_audio_idx.load(Relaxed));
+            match switch_audio_uri(ps, u, ordinal, now_ms) {
+                Ok(()) => super::log("player: TV-player audio switch sent"),
+                // Ambiguous/NoMatch: keep the current track, no reload (the cost
+                // of a handoff per switch would dwarf the benefit).
+                Err(e) => super::log(&format!(
+                    "player: TV-player audio track mapping declined ({})",
+                    e.as_log_reason().wire()
+                )),
+            }
+            crate::route::finish_route_action(
+                ps,
+                &action,
+                crate::route::RouteApplyResult::Prepared,
+            );
+        }
+        _ => {
+            if crate::route::finish_route_action(
+                ps,
+                &action,
+                crate::route::RouteApplyResult::Rejected,
+            ) {
+                super::log("player: route change declined during TV-player play");
+            }
+        }
+    }
+}
+
+/// Map a container audio ordinal to its service index and select it, verified by
+/// the session (`audioInfo` agreement / attributed `trackSelected`). The mapping
+/// input is the service's own `sourceInfo` track list — the container-side facts
+/// the load itself reported — against its `audioInfo` list. `Err` is a mapping
+/// refusal (`Ambiguous` for duplicate descriptors, never a guessed order).
+pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
+    _ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    container_ordinal: i64,
+    now_ms: u64,
+) -> Result<(), TrackMapError> {
+    let service = u.tracks().to_vec();
+    let source = u.source_tracks().to_vec();
+    if service.is_empty() || source.is_empty() {
+        return Err(TrackMapError::NoMatch);
+    }
+    let container: Vec<ContainerTrack> = source
+        .iter()
+        .enumerate()
+        .map(|(pos, t)| ContainerTrack {
+            ordinal: pos as i64,
+            pid: t.pid,
+            codec: t.codec.clone(),
+            channels: t.channels,
+            lang: t.lang.clone(),
+        })
+        .collect();
+    let map = tracks::map_tracks(&container, &service)?;
+    let Some(&target) = map.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) else {
+        return Err(TrackMapError::NoMatch);
+    };
+    if service.iter().any(|t| t.index == target && t.selected) {
+        return Ok(());
+    }
+    // A same-descriptor switch is refused by the session (nothing can verify
+    // which of two identical tracks it took): keeping the current track is the
+    // settled outcome, so a refusal still reads Ok to the caller.
+    let _ = u.select_audio(target, now_ms);
+    Ok(())
+}
+
+/// The one handoff of a play (plan: at most once, URI → feed, at the current
+/// position, after the service is released; never back). The slot is emptied by a
+/// reload teardown first — that is the one reload a URI slot permits — and the
+/// spent mark is set BEFORE the reload, so the choice inside it cannot offer URI
+/// again: the feed starts, and a feed failure after this ends the play normally.
+pub(crate) fn run_handoff(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut PlayerAdapter,
+    position_ms: Option<u64>,
+    reason: &'static str,
+) {
+    crate::route::mark_uri_spent(ps);
+    let pos_ns = position_ms.map_or(0, |ms| (ms.min(i64::MAX as u64 / 1_000_000) * 1_000_000) as i64);
+    super::log(&format!(
+        "player: TV-player play handed off to the feed at {}s ({reason})",
+        pos_ns / 1_000_000_000
+    ));
+    // Reload teardown on the (already released) URI slot: stop is a no-op there,
+    // the window is already destroyed by the session's settle, and the slot comes
+    // back empty with the reload reset applied.
+    super::engine::suspend_bufferfeed(ps, pa);
+    let _ = super::engine::reload_at(ps, pa, pos_ns);
+}
+
+/// Poll a stopping session to its release on the calling (main) thread: unload →
+/// fence → destroy, driven by `poll`. Bounded by the session's own release
+/// allowance — past it the window is left alone (quarantined), never destroyed
+/// into a live bus session. Already-terminal sessions (a handoff's `HandedOff`)
+/// return at once.
+pub(crate) fn drive_to_release<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, mt: &MainThread) {
+    let start = uri_now_ms();
+    loop {
+        if matches!(
+            u.state(),
+            SessionState::Released | SessionState::HandedOff | SessionState::Ended | SessionState::Idle
+        ) {
+            return;
+        }
+        let _ = u.poll(uri_now_ms(), mt);
+        if uri_now_ms().saturating_sub(start) > RELEASE_ALLOWANCE_MS {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Stop a live URI session's reporter and take its thread handle for the scrobble
+/// worker (the feed teardown's ownership shape). Called by engine teardown.
+pub(crate) fn take_reporter(glue: &mut UriGlue) -> Option<std::thread::JoinHandle<()>> {
+    if let Some(stop) = glue.report_stop.take() {
+        stop.stop();
+    }
+    glue.report_th.take()
+}
