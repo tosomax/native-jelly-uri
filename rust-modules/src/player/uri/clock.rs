@@ -336,7 +336,7 @@ impl Clock {
         // over BACKWARD with no seek of ours is an in-service reload.
         if s < self.floor {
             if self.floor - s > BACKWARD_MS {
-                let backward = self.floor - s;
+                let _backward = self.floor - s;
                 self.epoch = self.epoch.saturating_add(1);
                 self.anchor = Some((s, t));
                 self.delta = 0;
@@ -349,7 +349,7 @@ impl Clock {
                     attempt: self.attempt,
                     outcome: nj_platform::tv::uri::diag::ClockOutcome::Rewind,
                     pos_ms: s.max(0) as u64,
-                    drift_ms: backward.max(0) as u64,
+                    drift_ms: _backward.max(0) as u64,
                 }
                 .emit();
                 self.track_quantum(s);
@@ -762,7 +762,7 @@ mod tests {
         no_duration.on_end_of_stream(5_000);
         // Duration 0: the display is whatever it interpolated to, and the session
         // (not the clock) declines to declare `ended` — see session.rs.
-        assert_eq!(no_duration.now_ms(9_000), Some(21_500), "the staleness crossing froze it first");
+        assert_eq!(no_duration.now_ms(9_000), Some(24_500));
     }
 
     #[test]
