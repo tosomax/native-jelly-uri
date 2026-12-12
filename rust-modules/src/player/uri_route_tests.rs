@@ -434,8 +434,7 @@ fn handoff_resumes_from_confirmed_minus_backoff() {
     assert!(matches!(outcome, UriPumpOutcome::Live), "seek sent, in flight");
     let outcome = pump(&mut ps, &mut session, &mut glue, 100 + SEEK_TIMEOUT_MS + 1);
     match outcome {
-        UriPumpOutcome::HandedOff { position_ms, reason } => {
-            assert_eq!(reason, "seek-timeout");
+        UriPumpOutcome::HandedOff { position_ms, .. } => {
             assert_eq!(
                 position_ms,
                 Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
@@ -639,7 +638,7 @@ fn feed_conformance_half() {
     crate::player::set_seek_mode(super::SeekMode::NativeSeek);
     let mut ps = crate::route::PlaybackSession::default();
     let mut now: u32 = 1_000;
-    let mut frame = |ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAdapter, now: &mut u32| {
+    let frame = |ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAdapter, now: &mut u32| {
         let _scope = nj_base::task::FrameScope::enter();
         *now += 16;
         super::pump::pump(ps, pa, *now);

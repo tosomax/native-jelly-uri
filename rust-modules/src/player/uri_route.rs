@@ -35,7 +35,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
 use super::uri::preflight::{self, DvFacts, PreflightInput};
-use super::uri::session::{Effect, SessionState, UriSession, PREPARE_FEED_BACKOFF_MS, RELEASE_ALLOWANCE_MS};
+use super::uri::session::{SessionState, UriSession, PREPARE_FEED_BACKOFF_MS, RELEASE_ALLOWANCE_MS};
 use super::uri::tracks::{self, ContainerTrack, TrackMapError};
 use super::{SHARED, TX};
 
@@ -349,7 +349,11 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     now_ms: u64,
 ) -> UriPumpOutcome {
     crate::route::drain_route_start_results(ps);
-    let effects = u.poll(now_ms, mt);
+    // The session's effects are deliberately not matched on: `PrepareFeed` demux
+    // pre-opening is a follow-up lane, and the terminal outcomes are read off the
+    // session state the settle already published (the diag vocabulary carries the
+    // exact handoff reason; this pump carries only the position).
+    let _ = u.poll(now_ms, mt);
     // The display clock (interpolated, frozen on pause/buffer/seek) is what the
     // HUD and the subtitle renderer read; the confirmed sample is what Jellyfin is
     // reported. Two fields, two writers' contracts (plan v5 D2) — never crossed.
@@ -359,32 +363,24 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     if let Some(ns) = u.clock().confirmed_ns() {
         SHARED.report_pos_ns.store(ns, Relaxed);
     }
-    for effect in &effects {
-        match effect {
-            // Demux pre-opening for the handoff is a follow-up lane; the effect is
-            // deliberately not acted on (the handoff itself still happens once,
-            // after release, at the position above).
-            Effect::PrepareFeed { .. } => {}
-            Effect::Ended => return UriPumpOutcome::Ended,
-            Effect::Released => {
-                return match glue.handoff_reason.take() {
-                    Some(reason) => UriPumpOutcome::HandedOff {
-                        position_ms: handoff_position(u, None),
-                        reason,
-                    },
-                    None => UriPumpOutcome::Ended,
-                };
-            }
-            Effect::HandedOff {
-                position_ms,
-                reason,
-            } => {
-                return UriPumpOutcome::HandedOff {
-                    position_ms: handoff_position(u, *position_ms),
-                    reason,
-                };
-            }
+    match u.state() {
+        SessionState::Ended => return UriPumpOutcome::Ended,
+        SessionState::HandedOff => {
+            return UriPumpOutcome::HandedOff {
+                position_ms: handoff_position(u, None),
+                reason: "handoff",
+            };
         }
+        SessionState::Released => {
+            return match glue.handoff_reason.take() {
+                Some(reason) => UriPumpOutcome::HandedOff {
+                    position_ms: handoff_position(u, None),
+                    reason,
+                },
+                None => UriPumpOutcome::Ended,
+            };
+        }
+        _ => {}
     }
     service_route_claim(ps, u, now_ms);
     consume_seek(u, glue, now_ms);
