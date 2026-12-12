@@ -241,14 +241,18 @@ fn uri_play_publishes_the_shared_clock() {
     let mut glue = UriGlue::default();
     // Duration comes from the route runtime at begin — never from currentTime.
     assert_eq!(SHARED.duration_ns.load(Relaxed), 90_000_000_000);
+    assert!(!SHARED.seen_frame.load(Relaxed), "no plane bound yet");
     pump(&mut ps, &mut session, &mut glue, 10);
+    // The merged core publishes picture evidence on a successful window place
+    // (the binding proof), not on VideoInfo — VideoInfo is size evidence only
+    // and its own core test pins that a refused place there presents nothing.
+    assert!(SHARED.seen_frame.load(Relaxed), "window placed: the plane is bound");
     let load = session.client_mut().transport().request_of("load");
     session
         .client_mut()
         .transport()
         .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
     pump(&mut ps, &mut session, &mut glue, 11);
-    assert!(!SHARED.seen_frame.load(Relaxed), "no picture evidence yet");
     let play = session.client_mut().transport().request_of("play");
     session
         .client_mut()
@@ -265,7 +269,7 @@ fn uri_play_publishes_the_shared_clock() {
         .transport()
         .queue(sub, "subscribe", r#"{"videoInfo":{"width":1920,"height":1080}}"#);
     pump(&mut ps, &mut session, &mut glue, 21);
-    assert!(SHARED.seen_frame.load(Relaxed), "first VideoInfo is the picture evidence");
+    assert!(SHARED.seen_frame.load(Relaxed), "plane-bound evidence stands; VideoInfo added only size");
     session
         .client_mut()
         .transport()
@@ -462,21 +466,26 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     pump(&mut ps, &mut session, &mut glue, 30);
     assert_eq!(session.source_tracks().len(), 2, "premise: sourceInfo landed");
     assert_eq!(session.tracks().len(), 2, "premise: audioInfo landed");
+    // The merged core records the SERVICE-selected track (audioInfo.track = 0)
+    // as selected_audio when no desired track was given at begin: Some(0) here
+    // is that current track, not a landed switch. The switch below must be the
+    // only thing that moves it to 1, and only on agreement.
+    assert_eq!(session.selected_audio(), Some(0), "premise: service-selected track recorded");
     // Container ordinal 0 is the DTS track (source order); the service lists it
-    // second (index 1). The mapper must find 1, and nothing is "selected" until
-    // the service agrees.
+    // second (index 1). The mapper must find 1, and the recorded selection must
+    // not move until the service agrees.
     let before = session.client_mut().transport().sent.len();
     switch_audio_uri(&ps, &mut session, 0, 100).expect("map is forced");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")), "{sent:?}");
-    assert_eq!(session.selected_audio(), None, "sent is not landed");
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed: still the previously selected track");
     let select = session.client_mut().transport().request_of("selectTrack");
     session
         .client_mut()
         .transport()
         .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 101);
-    assert_eq!(session.selected_audio(), None, "the ack alone does not land it");
+    assert_eq!(session.selected_audio(), Some(0), "the ack alone does not land it either");
     let sub = session.client_mut().transport().request_of("subscribe");
     session
         .client_mut()
@@ -586,8 +595,11 @@ fn uri_conformance_half() {
     assert!(!SHARED.seeking.load(Relaxed));
 
     // Track: container 0 (DTS) is service 1 here; verified before it counts.
+    // (selected_audio already holds the service-selected track 0 from audioInfo
+    // — see audio_switch_waits_for_audioinfo_agreement — and must stay there
+    // until the select agrees.)
     switch_audio_uri(&ps, &mut session, 0, 200).expect("map is forced");
-    assert_eq!(session.selected_audio(), None);
+    assert_eq!(session.selected_audio(), Some(0), "sent, not yet landed");
     let select = session.client_mut().transport().request_of("selectTrack");
     session
         .client_mut()
