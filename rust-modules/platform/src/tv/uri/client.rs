@@ -209,6 +209,14 @@ pub struct UriClient<T: UriMedia> {
     last_audio: Vec<super::protocol::ServiceTrack>,
     last_source_tracks: Vec<super::protocol::ServiceTrack>,
     attempt: u64,
+    /// The position-sample epoch: incremented when a seek is sent and when its
+    /// attributed `seekDone` lands, so every `CurrentTime` event carries the epoch
+    /// it was received in (the session publishes with the event's epoch, never
+    /// its own current one — that is what makes stale rejection real).
+    epoch: u64,
+    /// A `pause` was sent and not yet resumed: the next `play` send turns the
+    /// epoch (mirrored by the session clock at the same send).
+    paused_pending: bool,
     queued_error: Option<UriEvent>,
 }
 
@@ -235,6 +243,8 @@ impl<T: UriMedia> UriClient<T> {
             last_audio: Vec::new(),
             last_source_tracks: Vec::new(),
             attempt: 0,
+            epoch: 0,
+            paused_pending: false,
             queued_error: None,
         }
     }
@@ -306,6 +316,8 @@ impl<T: UriMedia> UriClient<T> {
         self.pending_tracks.clear();
         self.last_audio.clear();
         self.last_source_tracks.clear();
+        self.epoch = 0;
+        self.paused_pending = false;
         self.queued_error = None;
         self.url = Some(url);
         self.app_id = app_id;
@@ -432,6 +444,11 @@ impl<T: UriMedia> UriClient<T> {
     pub fn play(&mut self, now_ms: u64) -> Result<RequestId, ClientError> {
         let payload = self.media_payload_now()?;
         let request = self.call_media("play", payload, now_ms)?;
+        if self.paused_pending {
+            // Play-after-pause send boundary (numeric design epoch rule).
+            self.epoch = self.epoch.saturating_add(1);
+            self.paused_pending = false;
+        }
         self.play_request = Some(request);
         Ok(request)
     }
@@ -440,6 +457,7 @@ impl<T: UriMedia> UriClient<T> {
     pub fn pause(&mut self, now_ms: u64) -> Result<RequestId, ClientError> {
         let payload = self.media_payload_now()?;
         let request = self.call_media("pause", payload, now_ms)?;
+        self.paused_pending = true;
         self.pause_request = Some(request);
         Ok(request)
     }
@@ -454,6 +472,7 @@ impl<T: UriMedia> UriClient<T> {
             return Err(ClientError::NotReady);
         };
         let request = self.call_media("seek", seek_payload(&media, position_ms), now_ms)?;
+        self.epoch = self.epoch.saturating_add(1); // seek-send boundary
         self.pending_seek = Some(PendingSeek {
             request,
             acked: false,
@@ -712,8 +731,15 @@ impl<T: UriMedia> UriClient<T> {
                 }
                 UriEvent::SeekDone { .. } => {
                     if self.attribute_seek(&message, media_matches) {
+                        self.epoch = self.epoch.saturating_add(1); // seekDone boundary
                         out.push(event);
                     }
+                }
+                UriEvent::CurrentTime { ms, .. } => {
+                    out.push(UriEvent::CurrentTime {
+                        ms,
+                        epoch: self.epoch,
+                    });
                 }
                 UriEvent::TrackSelected { kind, index } => {
                     if let Some(done) = self.attribute_track(kind, index) {
@@ -1569,7 +1595,11 @@ mod tests {
         let events = client.poll(16);
         assert_eq!(
             events,
-            [UriEvent::SeekDone { ms: 4990 }, UriEvent::CurrentTime { ms: 4990 }]
+            [
+                UriEvent::SeekDone { ms: 4990 },
+                UriEvent::CurrentTime { ms: 4990, epoch: 2 }
+            ],
+            "the sample in the seekDone message already carries the new epoch"
         );
         assert!(client.seek(6000, 17).is_ok(), "the seek retired: {:?}", seek);
     }

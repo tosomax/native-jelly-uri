@@ -129,7 +129,9 @@ pub struct ServiceTrack {
 pub enum UriEvent {
     Playing,
     Paused,
-    CurrentTime { ms: u64 },
+    /// `epoch` is assigned by the client at receipt (the seek-send and attributed
+    /// `seekDone` boundaries); the decoder leaves it 0.
+    CurrentTime { ms: u64, epoch: u64 },
     SeekDone { ms: u64 },
     TrackSelected { kind: TrackKind, index: i64 },
     AudioInfo { tracks: Vec<ServiceTrack> },
@@ -209,6 +211,10 @@ pub fn scrub_text(text: &str) -> String {
             .is_some_and(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()));
         let tainted = word.contains(['/', '@', '\\'])
             || lower.contains("token")
+            || lower.contains("apikey")
+            || lower.contains("api_key")
+            || lower.contains("password")
+            || lower.contains("secret")
             || lower.contains("plex.direct")
             || host_port
             || (bare.contains('.') && !service);
@@ -260,13 +266,22 @@ impl Decoded {
 /// A `currentTime` value in either shape a firmware may send: a bare number, or the nested
 /// object (`{"currentTime":123,"mediaId":"…"}`). Invalid, negative or overflowing values
 /// never become a position.
+/// Service positions above this are clamped, never wrapped: `*_ns` multiplies by
+/// 10^6 into an i64, and a wrapped negative playpos is the failure this prevents.
+pub const MAX_CURRENT_TIME_MS: u64 = (i64::MAX / 1_000_000) as u64;
+
 fn current_time_of(value: &Value) -> Option<u64> {
     let number = |v: &Value| -> Option<u64> {
-        if let Some(n) = v.as_i64() {
-            return u64::try_from(n).ok();
-        }
-        let f = v.as_f64()?;
-        (f.is_finite() && f >= 0.0 && f < 18_446_744_073_709_551_616.0).then(|| f.trunc() as u64)
+        let ms = if let Some(n) = v.as_i64() {
+            u64::try_from(n).ok()?
+        } else {
+            let f = v.as_f64()?;
+            if !f.is_finite() || f < 0.0 {
+                return None;
+            }
+            f.trunc() as u64
+        };
+        Some(ms.min(MAX_CURRENT_TIME_MS))
     };
     number(value).or_else(|| {
         value
@@ -476,7 +491,7 @@ pub fn decode(payload: &str) -> Decoded {
         });
     }
     if let Some(ms) = current_time {
-        out.events.push(UriEvent::CurrentTime { ms });
+        out.events.push(UriEvent::CurrentTime { ms, epoch: 0 });
     }
     if flag("playing") {
         out.events.push(UriEvent::Playing);
@@ -647,11 +662,11 @@ mod tests {
     fn current_time_shapes_and_rejections() {
         assert_eq!(
             decode(r#"{"currentTime":40.9}"#).events,
-            [UriEvent::CurrentTime { ms: 40 }]
+            [UriEvent::CurrentTime { ms: 40, epoch: 0 }]
         );
         assert_eq!(
             decode(r#"{"currentTime":{"currentTime":41,"mediaId":"m1"}}"#).events,
-            [UriEvent::CurrentTime { ms: 41 }]
+            [UriEvent::CurrentTime { ms: 41, epoch: 0 }]
         );
         for value in ["-1", "-0.01", "1e100", "null", r#""123""#] {
             let d = decode(&format!(r#"{{"currentTime":{value}}}"#));
@@ -675,11 +690,32 @@ mod tests {
     }
 
     #[test]
+    fn huge_current_time_clamps_instead_of_wrapping() {
+        let d = decode(r#"{"currentTime":1e100}"#);
+        assert_eq!(
+            d.events,
+            [UriEvent::CurrentTime {
+                ms: MAX_CURRENT_TIME_MS,
+                epoch: 0
+            }]
+        );
+        assert!(MAX_CURRENT_TIME_MS.checked_mul(1_000_000).is_some());
+    }
+
+    #[test]
+    fn scrub_text_redacts_apikey_and_password() {
+        for text in ["ApiKey=SEGRETO", "api_key=SEGRETO", "password=hunter2", "client_secret=xyz"] {
+            let out = scrub_text(text);
+            assert!(!out.contains("SEGRETO") && !out.contains("hunter2") && !out.contains("xyz"), "{text} -> {out}");
+        }
+    }
+
+    #[test]
     fn seek_done_precedes_its_current_time() {
         let d = decode(r#"{"seekDone":{"mediaId":"m1"},"currentTime":7000}"#);
         assert_eq!(
             d.events,
-            [UriEvent::SeekDone { ms: 7000 }, UriEvent::CurrentTime { ms: 7000 }]
+            [UriEvent::SeekDone { ms: 7000 }, UriEvent::CurrentTime { ms: 7000, epoch: 0 }]
         );
         let bare = decode(r#"{"seekDone":true}"#);
         assert_eq!(bare.events, [UriEvent::SeekDone { ms: 0 }]);

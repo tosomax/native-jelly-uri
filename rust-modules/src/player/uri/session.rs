@@ -80,17 +80,20 @@ pub const LOAD_TIMEOUT_MS: u64 = 15_000;
 /// for the audio-info/selection step to settle before play.
 pub const PLAY_TIMEOUT_MS: u64 = 10_000;
 /// A sent seek must land (`seekDone` + first `currentTime`) within this.
-pub const SEEK_TIMEOUT_MS: u64 = 30_000;
+/// Control deadline for a seek (numeric design: 15 s; the session-external budget).
+pub const SEEK_TIMEOUT_MS: u64 = 15_000;
 /// After a failure the service release is awaited at most this long before the handoff
 /// is emitted anyway — a quarantined bus session must not strand the play (the reference
 /// implementation's release allowance).
-pub const RELEASE_ALLOWANCE_MS: u64 = 10_000;
+/// Total handoff budget (numeric design HANDOFF_TOTAL).
+pub const RELEASE_ALLOWANCE_MS: u64 = 8_000;
 /// A pause with no `paused` event is assumed once the clock has been frozen this
 /// long (red team §1); it never hands off.
 pub const PAUSE_ASSUME_MS: u64 = 3_000;
 /// The prepared handoff seeks the feed demux this far before the last confirmed sample
 /// (plan v3: ~1–2 s), so the feed's Load lands on a keyframe-backed position.
-pub const PREPARE_FEED_BACKOFF_MS: u64 = 1_500;
+/// PRE_ROLL: the prepared feed seeks this far before the last confirmed sample.
+pub const PREPARE_FEED_BACKOFF_MS: u64 = 1_000;
 
 /// Whether a bus release ever failed to confirm and this process's URI option is
 /// quarantined for the rest of its life (red team §3): once sealed, every later
@@ -214,6 +217,8 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     startup_seek_done: bool,
     play_sent_ms: Option<u64>,
     seek: Option<SeekNow>,
+    /// Coalesced seek target while one is in flight (latest wins, numeric §7).
+    queued_seek: Option<u64>,
     pending_select: Option<PendingSelect>,
     terminal: Option<Terminal>,
     terminal_since_ms: u64,
@@ -251,6 +256,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             startup_seek_done: false,
             play_sent_ms: None,
             seek: None,
+            queued_seek: None,
             pending_select: None,
             terminal: None,
             terminal_since_ms: 0,
@@ -360,9 +366,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 .duration_ns
                 .store(duration_ns, Relaxed);
         }
+        self.clock
+            .set_duration_ms((duration_ns / 1_000_000).max(0));
         self.startup_seek_done = resume_ms.is_none();
         self.play_sent_ms = None;
         self.seek = None;
+        self.queued_seek = None;
         self.pending_select = None;
         self.terminal = None;
         self.handoff_position_ms = None;
@@ -555,11 +564,13 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 index,
             } => self.on_track_selected(index, now_ms),
             UriEvent::TrackSelected { .. } => {}
-            UriEvent::CurrentTime { ms } => {
-                // Epoch-gated publish (D2): a sample from a stale epoch (late
-                // callback after a seek/release) is rejected here, never republished.
-                let epoch = self.clock.epoch();
-                self.clock.publish_confirmed(epoch, ms, now_ms);
+            UriEvent::CurrentTime { ms, epoch } => {
+                // Epoch-gated publish (D2): the event's epoch, never ours — a
+                // rejected (stale/discarded) sample confirms no resume and writes
+                // no playpos.
+                if !self.clock.publish_confirmed(epoch, ms, now_ms) {
+                    return;
+                }
                 if let Some(confirmed) = self.clock.confirmed_ms() {
                     crate::player::SHARED
                         .playpos_ns
@@ -578,11 +589,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     }
                     .emit();
                 }
-                self.on_current_time_after_seek();
+                self.on_current_time_after_seek(now_ms);
             }
             UriEvent::SeekDone { .. } => {
                 if self.seek.is_some() {
-                    self.clock.on_seek_done();
+                    self.clock.on_seek_done(now_ms);
                     if let Some(seek) = self.seek.as_mut() {
                         seek.seek_done = true;
                     }
@@ -610,6 +621,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             UriEvent::BufferingStart => self.clock.on_buffering_start(now_ms),
             UriEvent::BufferingEnd => self.clock.on_buffering_end(now_ms),
             UriEvent::EndOfStream => {
+                self.clock.on_end_of_stream(now_ms);
                 if self.duration_ns > 0 {
                     crate::player::SHARED.ended.store(true, Relaxed);
                 }
@@ -639,7 +651,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
     }
 
-    fn on_current_time_after_seek(&mut self) {
+    fn on_current_time_after_seek(&mut self, now_ms: u64) {
         let landed = self
             .seek
             .as_ref()
@@ -648,6 +660,33 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             return;
         }
         let seek = self.seek.take().expect("seek present");
+        if let Some(queued) = self.queued_seek.take().filter(|q| *q != seek.target_ms) {
+            UriDiag::Control {
+                attempt: self.attempt,
+                verb: "seek",
+                done: true,
+                target_ms: seek.target_ms,
+                got_ms: self.clock.confirmed_ms(),
+                discarded: Some(self.clock.discarded()),
+                after_ms: None,
+            }
+            .emit();
+            match self.client.seek(queued, now_ms) {
+                Ok(_) => {
+                    self.clock.begin_seek(queued, now_ms);
+                    crate::player::SHARED.seeking.store(true, Relaxed);
+                    self.seek = Some(SeekNow {
+                        target_ms: queued,
+                        sent_ms: now_ms,
+                        resume_play: seek.resume_play,
+                        seek_done: false,
+                    });
+                    self.state = SessionState::Seeking;
+                }
+                Err(_) => self.fail("seek-refused", now_ms),
+            }
+            return;
+        }
         UriDiag::Control {
             attempt: self.attempt,
             verb: "seek",
@@ -881,7 +920,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             };
             match self.client.seek(target, now_ms) {
                 Ok(_) => {
-                    self.clock.begin_seek(target);
+                    self.clock.begin_seek(target, now_ms);
                     crate::player::SHARED.seeking.store(true, Relaxed);
                     self.seek = Some(SeekNow {
                         target_ms: target,
@@ -899,6 +938,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     }
 
     fn send_play(&mut self, now_ms: u64) {
+        if self.paused {
+            self.clock.bump_epoch();
+        }
         match self.client.play(now_ms) {
             Ok(_) => self.play_sent_ms = Some(now_ms),
             Err(_) => self.fail("play-refused", now_ms),
@@ -1062,6 +1104,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.terminal.is_some() {
             return;
         }
+        self.clock.on_handoff(now_ms);
         self.handoff_position_ms = self.clock.now_ms(now_ms);
         // Prepared handoff (v3), gated by the linear token (v5 D1): consumed here,
         // exactly once; without it there is nothing to prepare.
@@ -1196,11 +1239,17 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// `currentTime` after it; until then the clock reports the target and the epoch
     /// discards old-epoch samples.
     pub fn seek(&mut self, target_ms: u64, now_ms: u64) -> Result<(), ClientError> {
-        if self.state != SessionState::Playing || self.paused || self.seek.is_some() {
+        if self.state != SessionState::Seeking && (self.state != SessionState::Playing || self.paused) {
             return Err(ClientError::Busy);
         }
+        if self.seek.is_some() {
+            // Coalesce (numeric §7): one seek in flight at the client, latest
+            // target wins; it is sent when the flight lands.
+            self.queued_seek = Some(target_ms);
+            return Ok(());
+        }
         self.client.seek(target_ms, now_ms)?;
-        self.clock.begin_seek(target_ms);
+        self.clock.begin_seek(target_ms, now_ms);
         crate::player::SHARED.seeking.store(true, Relaxed);
         self.seek = Some(SeekNow {
             target_ms,
@@ -1668,12 +1717,12 @@ mod tests {
         session.seek(60_000, 100).unwrap();
         let effects = tick(&mut session, 100 + SEEK_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: Some(60_000), .. })),
-            "{effects:?}"
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { position_ms: Some(5_078), .. })),
+            "the display froze at the send-time value, never the target: {effects:?}"
         );
         assert!(
-            effects.iter().any(|e| matches!(e, Effect::PrepareFeed { position_ms: Some(3_500) })),
-            "prepare targets confirmed (5000) minus the 1.5s backoff: {effects:?}"
+            effects.iter().any(|e| matches!(e, Effect::PrepareFeed { position_ms: Some(4_000) })),
+            "prepare targets confirmed (5000) minus PRE_ROLL (1000): {effects:?}"
         );
     }
 
@@ -2214,5 +2263,114 @@ mod tests {
         );
         let methods = session.client_mut().transport().methods();
         assert!(methods.contains(&"unload"), "unload precedes the handoff effect: {methods:?}");
+    }
+    #[test]
+    fn stale_current_time_after_seek_done_is_discarded() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // seekDone lands with no sample in the same message.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"}}"#);
+        tick(&mut session, 110);
+        assert_eq!(session.state(), SessionState::Seeking);
+        // A pre-seek sample delivered late (old position): far from the target,
+        // so it cannot masquerade as the new epoch's first sample.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":5100,"mediaId":"m1"}"#);
+        tick(&mut session, 120);
+        assert_eq!(session.state(), SessionState::Seeking, "still awaiting a landing sample");
+        assert_eq!(session.clock().confirmed_ms(), Some(5000), "confirmed never moved");
+        assert!(session.clock().discarded() >= 1, "the stale sample was counted");
+        // The real first sample lands the seek.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":59900,"mediaId":"m1"}"#);
+        tick(&mut session, 130);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert_eq!(session.clock().confirmed_ms(), Some(59_900));
+    }
+
+    #[test]
+    fn a_discarded_sample_never_confirms_a_resume() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.pause(100).unwrap();
+        session.resume(200).unwrap();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // A sample arrives before `playing`: the clock is still frozen from the
+        // pause, so it is discarded — and must not confirm the resume.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":99999,"mediaId":"m1"}"#);
+        tick(&mut session, 210);
+        assert!(session.is_paused(), "a discarded sample confirms nothing");
+        assert_eq!(session.clock().confirmed_ms(), Some(5000));
+        // Playing, then a fresh sample: now the resume confirms.
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 220);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 230);
+        assert!(session.is_paused(), "playing alone still confirms nothing");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":5300,"mediaId":"m1"}"#);
+        tick(&mut session, 240);
+        assert!(!session.is_paused());
+        assert_eq!(session.clock().confirmed_ms(), Some(5300));
+    }
+
+    #[test]
+    fn multiple_seeks_coalesce_to_the_latest_target() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        session.seek(90_000, 110).unwrap();
+        let seeks = session
+            .client_mut()
+            .transport()
+            .methods()
+            .iter()
+            .filter(|m| **m == "seek")
+            .count();
+        assert_eq!(seeks, 1, "one seek in flight at the client; the second is queued");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":59900}"#);
+        tick(&mut session, 120);
+        // Landed at 60s, then the coalesced 90s seek went out immediately.
+        let seeks = session
+            .client_mut()
+            .transport()
+            .methods()
+            .iter()
+            .filter(|m| **m == "seek")
+            .count();
+        assert_eq!(seeks, 2);
+        assert_eq!(session.state(), SessionState::Seeking);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":89800}"#);
+        tick(&mut session, 130);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert_eq!(session.clock().confirmed_ms(), Some(89_800));
     }
 }
