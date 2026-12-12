@@ -306,6 +306,42 @@ markers, and readable means readable from the app's jail, not from root.**
 Until M1 says `yes` for the app in question, the snapshot leg of D5's truth
 table can at best be `Unknown`.
 
+**M1 in-process — the app logs what it can open itself.** `devcaps::probe`
+runs inside the app process, and once per boot it lists
+`/var/lib/webosbrew/dts25/` (entry *names* only — no file is opened or read)
+and logs one line. **The exact string to search in the app log is
+`markers: dir=`**:
+
+```
+markers: dir=present|absent|unreadable files=<sorted names> errno=<n>
+```
+
+| In-process reading | Meaning |
+|---|---|
+| `dir=present files=<names> errno=0` | the app process itself opened and listed the directory at boot; `files=` is the sorted, comma-joined entry names (empty for an empty directory) |
+| `dir=absent files= errno=2` | `ENOENT`: from the app's point of view there is no such directory at boot (no mount exposed it, or no patch is installed) |
+| `dir=unreadable files= errno=<n>` | the opening failed with errno `<n>` (e.g. `13`, `EACCES`): the directory may be plainly visible to root — global root *and* jail path above — yet not openable from inside the app. This is precisely the gap the root-side measures cannot close |
+
+This line is a measurement, not a decision: nothing in the app depends on
+it (no trust, admission or route answer reads it), and it does not replace
+the script's M1 above — the script checks, from root, whether a bind/mount
+exposes the same names at each jail path; this line checks, from inside the
+running app, whether the open itself succeeds, permissions, user and mount
+namespace included, at the moment `probe` runs. Read together: a root-side
+`markers=visible` with an in-process `dir=unreadable errno=13` means *seen
+by root, not readable by the app* — the snapshot fact is unavailable where
+it would be spent, so D5 stays `Unknown`. An in-process `dir=present` with
+the expected names is the app-side half of M1 `yes` (still not sufficient
+alone; D5 needs every leg).
+
+The same root/app gap applies to the patch detection itself:
+`devcaps::probe` reads `/etc/gst/gstcool.conf` in-process, and an unreadable
+conf (again e.g. errno 13) is logged as
+`devcaps: /etc/gst/gstcool.conf unreadable errno=<n> — dts_restore detection unknown`
+and degrades the trust answer to `Unknown` — never to "not patched" (which
+only a *read* conf without `adecswitch>0`, or `ENOENT`, may mean) and never
+to "patch present", however readable the file is to root over SSH.
+
 **M2 — does the sound-output service answer?** Only when `luna-send` exists
 (`command -v luna-send`), time-bounded like every other service read, the
 script calls `luna-send -n 1 -f luna://com.webos.service.audio/getSoundOutput
