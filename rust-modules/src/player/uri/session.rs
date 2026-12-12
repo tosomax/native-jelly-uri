@@ -236,6 +236,9 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     expectation: Option<ExpectationBasis>,
     expectation_sent: bool,
     pending_pause: Option<u64>,
+    /// A `playing` landed but its T10 line waits for the first `currentTime`
+    /// (the decisive S2 field `pos`): sent_ms of the play it answers.
+    play_ok_pending: Option<u64>,
     pending_resume: Option<PendingResume>,
     window_place_retried: bool,
     last_progress_ms: u64,
@@ -275,6 +278,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             expectation: None,
             expectation_sent: false,
             pending_pause: None,
+            play_ok_pending: None,
             pending_resume: None,
             window_place_retried: false,
             last_progress_ms: 0,
@@ -398,14 +402,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.expectation_sent = false;
         self.pending_pause = None;
         self.pending_resume = None;
+        self.play_ok_pending = None;
         self.window_place_retried = false;
         if uri_quarantined() {
             // Quarantined for the process (red team §3): never offer URI again.
-            // No attempt starts, no bus call is made; the caller runs feed.
-            UriDiag::Declined {
-                reason: nj_platform::tv::uri::diag::Reason::WindowUnconfirmed,
-            }
-            .emit();
+            // No attempt starts and no line is emitted (T1 is for gates, and this
+            // is not one); the caller checks `uri_quarantined()` and runs feed.
             self.handoff_token = None;
             self.state = SessionState::HandedOff;
             return;
@@ -426,6 +428,16 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.state = SessionState::Registering;
         self.client
             .begin_register(url, app_id.to_owned(), self.attempt, now_ms);
+    }
+
+    /// The descriptor `sourceInfo` states for service track `index`, if it has
+    /// one (the T8 `got` side: an independent source, never the want side).
+    fn got_descriptor_of(&self, index: i64) -> Option<(&'static str, u32)> {
+        self.source_tracks
+            .iter()
+            .find(|t| t.index == index)
+            .map(|t| (codec_class_token(&t.codec), t.channels))
+            .or_else(|| self.descriptor_of(index))
     }
 
     /// The descriptor of service track `index` as closed tokens, for T7/T8 lines.
@@ -577,6 +589,23 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 if self.state == SessionState::Loaded {
                     self.state = SessionState::Mapped;
                 }
+                if self.desired_audio.is_none() && self.selected_audio.is_none() {
+                    if let Some(current) = self.tracks.iter().find(|track| track.selected) {
+                        let index = current.index;
+                        let descriptor = self.descriptor_of(index);
+                        self.selected_audio = Some(index);
+                        UriDiag::Audio {
+                            attempt: self.attempt,
+                            outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
+                            index,
+                            want: descriptor,
+                            got: descriptor,
+                            via: "audioinfo",
+                        }
+                        .emit();
+                        self.emit_expectation();
+                    }
+                }
                 self.settle_desired_audio(now_ms);
             }
             UriEvent::VideoInfo { width, height } => {
@@ -602,6 +631,15 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         .playpos_ns
                         .store((confirmed as i64).saturating_mul(1_000_000), Relaxed);
                 }
+                if let Some(sent) = self.play_ok_pending.take() {
+                    UriDiag::Play {
+                        attempt: self.attempt,
+                        outcome: nj_platform::tv::uri::diag::PlayOutcome::Ok,
+                        ms: now_ms.saturating_sub(sent),
+                        pos_ms: self.clock.confirmed_ms(),
+                    }
+                    .emit();
+                }
                 if let Some(pending) = self.pending_resume.take() {
                     self.paused = false;
                     UriDiag::Control {
@@ -610,6 +648,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         done: true,
                         target_ms: pending.target_ms,
                         got_ms: self.clock.confirmed_ms(),
+                        ms: None,
                         discarded: None,
                         after_ms: None,
                     }
@@ -635,6 +674,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         done: true,
                         target_ms: pos,
                         got_ms: Some(pos),
+                        ms: None,
                         discarded: None,
                         after_ms: None,
                     }
@@ -658,7 +698,19 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 self.begin_terminal(Terminal::Ended, now_ms);
             }
             UriEvent::Error { code, .. } => {
-                let stage = if self.pending_select.is_some() {
+                let pending_select = self.pending_select.take();
+                if let Some(pending) = &pending_select {
+                    UriDiag::Select {
+                        attempt: self.attempt,
+                        outcome: nj_platform::tv::uri::diag::SelectOutcome::Refused,
+                        kind: "audio",
+                        index: pending.index,
+                        code: Some(code),
+                        reason: None,
+                    }
+                    .emit();
+                }
+                let stage = if pending_select.is_some() {
                     Stage::Select
                 } else if self.seek.is_some() {
                     Stage::Seek
@@ -697,6 +749,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 done: true,
                 target_ms: seek.target_ms,
                 got_ms: self.clock.confirmed_ms(),
+                ms: Some(now_ms.saturating_sub(seek.sent_ms)),
                 discarded: Some(self.clock.discarded()),
                 after_ms: None,
             }
@@ -723,6 +776,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             done: true,
             target_ms: seek.target_ms,
             got_ms: self.clock.confirmed_ms(),
+            ms: Some(now_ms.saturating_sub(seek.sent_ms)),
             discarded: Some(self.clock.discarded()),
             after_ms: None,
         }
@@ -790,13 +844,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
 
     fn on_playing(&mut self, now_ms: u64) {
         if let Some(sent) = self.play_sent_ms.take() {
-            UriDiag::Play {
-                attempt: self.attempt,
-                outcome: nj_platform::tv::uri::diag::PlayOutcome::Ok,
-                ms: now_ms.saturating_sub(sent),
-                pos_ms: self.clock.confirmed_ms(),
-            }
-            .emit();
+            // T10's decisive field is the first currentTime (`pos`): emit on it,
+            // not here, where confirmed is almost always still None.
+            self.play_ok_pending = Some(sent);
             self.state = SessionState::Playing;
             // A resume confirms only on the first currentTime after it (red team
             // §1): until then the session still reads paused, whatever `playing`
@@ -825,13 +875,14 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         let Some(pending) = self.pending_select.take() else {
             return;
         };
-        if pending.index != index {
+        let (want, got) = (self.descriptor_of(pending.index), self.got_descriptor_of(index));
+        if pending.index != index || (want.is_some() && got.is_some() && want != got) {
             UriDiag::Audio {
                 attempt: self.attempt,
                 outcome: nj_platform::tv::uri::diag::AudioOutcome::Mismatch,
                 index,
-                want: self.descriptor_of(pending.index),
-                got: self.descriptor_of(index),
+                want,
+                got,
                 via: "trackselected",
             }
             .emit();
@@ -842,8 +893,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             attempt: self.attempt,
             outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
             index,
-            want: self.descriptor_of(index),
-            got: self.descriptor_of(index),
+            want,
+            got,
             via: "trackselected",
         }
         .emit();
@@ -1016,6 +1067,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     done: false,
                     target_ms: pending.target_ms,
                     got_ms: self.clock.confirmed_ms(),
+                    ms: Some(now_ms.saturating_sub(pending.sent_ms)),
                     discarded: None,
                     after_ms: Some(now_ms.saturating_sub(pending.sent_ms)),
                 }
@@ -1098,6 +1150,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                             done: false,
                             target_ms: seek.target_ms,
                             got_ms: None,
+                            ms: Some(now_ms.saturating_sub(seek.sent_ms)),
                             discarded: Some(self.clock.discarded()),
                             after_ms: Some(now_ms.saturating_sub(seek.sent_ms)),
                         }
@@ -1166,6 +1219,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
         self.terminal = Some(terminal);
         self.terminal_since_ms = now_ms;
+        self.play_ok_pending = None;
         crate::player::SHARED.seeking.store(false, Relaxed);
         self.client.stop(now_ms);
     }
@@ -1209,7 +1263,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     attempt: self.attempt,
                     reason: nj_platform::tv::uri::diag::handoff_reason(reason),
                     pos_ms: self.handoff_position_ms.unwrap_or(0),
-                    waited_ms,
+                    waited_ms: now_ms.saturating_sub(self.begin_ms),
                     window: if released { "released" } else { "quarantined" },
                 }
                 .emit();
@@ -2771,5 +2825,152 @@ mod tests {
         assert_eq!(session.state(), SessionState::Playing);
         drop(session);
         assert_eq!(fake.unload_count(), 1, "Drop must unload the system pipeline exactly once");
+    }
+    #[test]
+    fn select_refusal_carries_code_200_in_t7() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(2), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":2,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        assert!(session.pending_select.is_some(), "the select is in flight");
+        // The service refuses the select with code 200: the pending select is
+        // retired through the T7-refused path (code carried), then T12 + handoff.
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session.client_mut().transport().queue(
+            select,
+            "selectTrack",
+            r#"{"error":{"errorCode":200,"errorText":"Audio Codec Not Supported"},"mediaId":"m1"}"#,
+        );
+        let effects = tick(&mut session, 101);
+        assert!(session.pending_select.is_none(), "the refused select was retired, not left pending");
+        assert_eq!(session.selected_audio(), None);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "service-error")),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn audio_mismatch_when_sourceinfo_disagrees() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(2), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // sourceInfo says index 2 is AC3; audioInfo (the want side) says DTS.
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"index":2,"codec":"AC3","channels":6,"pid":300}]},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 100);
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":2,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 101);
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+        let effects = tick(&mut session, 103);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "track-select-mismatch")),
+            "index agreement with a lying descriptor is a mismatch: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn destroy_without_create() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = UriSession::new(
+            Fake::default(),
+            FakeWindow {
+                create_fails: true,
+                ..FakeWindow::new()
+            },
+        );
+        session.begin(
+            "http://h/v.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            None,
+            0,
+        );
+        tick(&mut session, 10);
+        assert!(!session.window.released, "destroy is never called for a window never created");
+        assert_eq!(session.window.creates, 1);
+    }
+
+    #[test]
+    fn second_load_is_never_sent_after_loaded() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":59900}"#);
+        tick(&mut session, 110);
+        session.pause(200).unwrap();
+        session.resume(300).unwrap();
+        let loads = session
+            .client_mut()
+            .transport()
+            .methods()
+            .iter()
+            .filter(|m| **m == "load")
+            .count();
+        assert_eq!(loads, 1, "seeks and resumes never reload the URI");
+    }
+
+    #[test]
+    fn first_current_time_updates_play_pos() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(session.play_ok_pending.is_some(), "T10 waits for its pos sample");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":1234,"mediaId":"m1"}"#);
+        tick(&mut session, 22);
+        assert!(session.play_ok_pending.is_none(), "the first sample carried the T10 pos");
     }
 }

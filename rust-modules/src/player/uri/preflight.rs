@@ -52,7 +52,7 @@ pub struct PreflightInput {
 impl DtsSupport {
     /// The closed decline token for the declining states.
     pub fn decline_reason(&self) -> &'static str {
-        nj_platform::tv::uri::diag::Reason::DtsSupportUnknown.wire()
+        nj_platform::tv::uri::diag::GateReason::DtsSupportUnknown.wire()
     }
 }
 
@@ -104,8 +104,8 @@ impl Decline {
     /// The closed-table reason (plan diagnostics): the gate vocabulary has no
     /// video-codec token, so an undecodable codec declines as `not-direct-play` —
     /// for this television that is what it is.
-    pub fn closed_reason(&self) -> nj_platform::tv::uri::diag::Reason {
-        use nj_platform::tv::uri::diag::Reason;
+    pub fn closed_reason(&self) -> nj_platform::tv::uri::diag::GateReason {
+        use nj_platform::tv::uri::diag::GateReason as Reason;
         match self {
             Decline::NotOptedIn => Reason::NotOptedIn,
             Decline::NotDirectPlay => Reason::NotDirectPlay,

@@ -714,6 +714,9 @@ impl<T: UriMedia> UriClient<T> {
         for event in decoded.events {
             match event {
                 UriEvent::LoadCompleted => {
+                    // Accepted only while a load of ours is in flight; a stale or
+                    // foreign loadCompleted (e.g. from an old subscription) is
+                    // dropped whole — it must never fabricate a Loaded state.
                     if self.phase == ClientPhase::Loading {
                         UriDiag::Load {
                             attempt: self.attempt,
@@ -723,11 +726,9 @@ impl<T: UriMedia> UriClient<T> {
                         }
                         .emit();
                         self.set_phase(ClientPhase::Loaded, now_ms);
-                    }
-                    if self.phase == ClientPhase::Loaded {
                         self.maybe_subscribe(now_ms);
+                        out.push(UriEvent::LoadCompleted);
                     }
-                    out.push(UriEvent::LoadCompleted);
                 }
                 UriEvent::SeekDone { .. } => {
                     if self.attribute_seek(&message, media_matches) {
@@ -1658,5 +1659,49 @@ mod tests {
         assert!(unload_at < close_at, "{log:?}");
         assert!(client.released(21));
         assert_eq!(client.phase(), ClientPhase::Released);
+    }
+    #[test]
+    fn media_id_not_overwritten_by_foreign_subscribe() {
+        let mut client = loaded();
+        assert_eq!(client.media_id().map(|m| m.as_str()), Some("m1"));
+        let sub = client.transport().sent.last().unwrap().1;
+        client.transport().queue(sub, "subscribe", r#"{"mediaId":"other","playing":true}"#);
+        let events = client.poll(50);
+        assert!(events.is_empty());
+        assert_eq!(
+            client.media_id().map(|m| m.as_str()),
+            Some("m1"),
+            "a foreign subscribe reply can never overwrite the load's mediaId"
+        );
+    }
+
+    #[test]
+    fn load_completed_before_load_is_ignored() {
+        let mut client = registered_named();
+        // A loadCompleted arriving with no load in flight (stale subscription):
+        // dropped whole, phase unchanged.
+        client
+            .transport()
+            .queue(RequestId(7), "subscribe", r#"{"loadCompleted":{"mediaId":"m1"}}"#);
+        let events = client.poll(5);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(client.phase(), ClientPhase::Registered);
+    }
+
+    #[test]
+    fn no_window_id_outside_the_load_payload() {
+        let mut client = loaded();
+        client.play(10).unwrap();
+        client.pause(11).unwrap();
+        client.seek(1000, 12).unwrap();
+        client.select_track(TrackKind::Audio, 1, 13).unwrap();
+        client.stop(14);
+        for (_, _, method, payload) in &client.transport().sent {
+            if method == "load" {
+                assert!(payload.contains("windowId"), "load carries it: {payload}");
+            } else {
+                assert!(!payload.contains("windowId"), "{method} must never carry windowId: {payload}");
+            }
+        }
     }
 }

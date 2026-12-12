@@ -41,10 +41,9 @@ pub fn next_attempt() -> u64 {
     NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// The closed reason table (T1 gate reasons and T13 runtime reasons share it).
+/// The closed T1 gate-reason table. `Declined` accepts only this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
-    // Gates.
+pub enum GateReason {
     NotOptedIn,
     NotDirectPlay,
     Container,
@@ -57,7 +56,32 @@ pub enum Reason {
     PipelineDropsDts,
     DtsSupportUnknown,
     VideoCodec,
-    // Runtime.
+}
+
+impl GateReason {
+    pub fn wire(self) -> &'static str {
+        match self {
+            GateReason::NotOptedIn => "not-opted-in",
+            GateReason::NotDirectPlay => "not-direct-play",
+            GateReason::Container => "container",
+            GateReason::Rate => "rate",
+            GateReason::Enhancement => "enhancement",
+            GateReason::DolbyVision => "dolby-vision",
+            GateReason::FirmwareUnproven => "firmware-unproven",
+            GateReason::BindingUnavailable => "binding-unavailable",
+            GateReason::OriginUntrusted => "origin-untrusted",
+            GateReason::PipelineDropsDts => "pipeline-drops-dts",
+            GateReason::DtsSupportUnknown => "dts-support-unknown",
+            GateReason::VideoCodec => "video-codec",
+        }
+    }
+}
+
+/// The closed T13 runtime-reason table. `HandedOff` accepts only this type;
+/// the two tables are disjoint by construction (a gate line can never carry a
+/// runtime reason and vice versa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeReason {
     RegisterRefused,
     WindowUnconfirmed,
     LoadRefused,
@@ -76,54 +100,65 @@ pub enum Reason {
     ClockLost,
 }
 
-impl Reason {
+impl RuntimeReason {
     pub fn wire(self) -> &'static str {
         match self {
-            Reason::NotOptedIn => "not-opted-in",
-            Reason::NotDirectPlay => "not-direct-play",
-            Reason::Container => "container",
-            Reason::Rate => "rate",
-            Reason::Enhancement => "enhancement",
-            Reason::DolbyVision => "dolby-vision",
-            Reason::FirmwareUnproven => "firmware-unproven",
-            Reason::BindingUnavailable => "binding-unavailable",
-            Reason::OriginUntrusted => "origin-untrusted",
-            Reason::PipelineDropsDts => "pipeline-drops-dts",
-            Reason::DtsSupportUnknown => "dts-support-unknown",
-            Reason::VideoCodec => "video-codec",
-            Reason::RegisterRefused => "register-refused",
-            Reason::WindowUnconfirmed => "window-unconfirmed",
-            Reason::LoadRefused => "load-refused",
-            Reason::MapAmbiguous => "map-ambiguous",
-            Reason::MapCountMismatch => "map-count-mismatch",
-            Reason::MapNoMatch => "map-no-match",
-            Reason::SelectRefused => "select-refused",
-            Reason::AudioMismatch => "audio-mismatch",
-            Reason::SubtitleUnobtainable => "subtitle-unobtainable",
-            Reason::PlayTimeout => "play-timeout",
-            Reason::LoadTimeout => "load-timeout",
-            Reason::SeekTimeout => "seek-timeout",
-            Reason::ServiceError => "service-error",
-            Reason::Network => "network",
-            Reason::AuthExpired => "auth-expired",
-            Reason::ClockLost => "clock-lost",
+            RuntimeReason::RegisterRefused => "register-refused",
+            RuntimeReason::WindowUnconfirmed => "window-unconfirmed",
+            RuntimeReason::LoadRefused => "load-refused",
+            RuntimeReason::MapAmbiguous => "map-ambiguous",
+            RuntimeReason::MapCountMismatch => "map-count-mismatch",
+            RuntimeReason::MapNoMatch => "map-no-match",
+            RuntimeReason::SelectRefused => "select-refused",
+            RuntimeReason::AudioMismatch => "audio-mismatch",
+            RuntimeReason::SubtitleUnobtainable => "subtitle-unobtainable",
+            RuntimeReason::PlayTimeout => "play-timeout",
+            RuntimeReason::LoadTimeout => "load-timeout",
+            RuntimeReason::SeekTimeout => "seek-timeout",
+            RuntimeReason::ServiceError => "service-error",
+            RuntimeReason::Network => "network",
+            RuntimeReason::AuthExpired => "auth-expired",
+            RuntimeReason::ClockLost => "clock-lost",
         }
     }
 }
 
-/// Map a session-internal failure reason (our own static strings) onto the closed table.
-pub fn handoff_reason(reason: &str) -> Reason {
+/// T6's bare decline reasons (`reason=ambiguous|count-mismatch|no-match`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapDecline {
+    Ambiguous,
+    CountMismatch,
+    NoMatch,
+}
+
+impl MapDecline {
+    pub fn wire(self) -> &'static str {
+        match self {
+            MapDecline::Ambiguous => "ambiguous",
+            MapDecline::CountMismatch => "count-mismatch",
+            MapDecline::NoMatch => "no-match",
+        }
+    }
+}
+
+/// Map a session-internal failure reason (our own static strings) onto the
+/// closed runtime table.
+pub fn handoff_reason(reason: &str) -> RuntimeReason {
     match reason {
-        "load-timeout" => Reason::LoadTimeout,
-        "seek-timeout" => Reason::SeekTimeout,
-        "play-timeout" => Reason::PlayTimeout,
-        "register-timeout" | "service-failed" => Reason::RegisterRefused,
-        "track-select-refused" | "track-select-timeout" => Reason::SelectRefused,
-        "track-select-mismatch" => Reason::AudioMismatch,
-        "load-refused" => Reason::LoadRefused,
-        "window-unconfirmed" => Reason::WindowUnconfirmed,
-        "clock-lost" => Reason::ClockLost,
-        _ => Reason::ServiceError,
+        "load-timeout" => RuntimeReason::LoadTimeout,
+        "seek-timeout" => RuntimeReason::SeekTimeout,
+        "play-timeout" => RuntimeReason::PlayTimeout,
+        "register-timeout" => RuntimeReason::RegisterRefused,
+        "service-failed" => RuntimeReason::ServiceError,
+        "track-select-refused" | "track-select-timeout" => RuntimeReason::SelectRefused,
+        "track-select-mismatch" => RuntimeReason::AudioMismatch,
+        "load-refused" => RuntimeReason::LoadRefused,
+        "window-unconfirmed" => RuntimeReason::WindowUnconfirmed,
+        "map-ambiguous" => RuntimeReason::MapAmbiguous,
+        "map-count-mismatch" => RuntimeReason::MapCountMismatch,
+        "map-no-match" => RuntimeReason::MapNoMatch,
+        "clock-lost" => RuntimeReason::ClockLost,
+        _ => RuntimeReason::ServiceError,
     }
 }
 
@@ -252,7 +287,7 @@ pub struct ExpectationBasis {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UriDiag {
     /// T1 — no attempt started.
-    Declined { reason: Reason },
+    Declined { reason: GateReason },
     /// T2 — the attempt anchor.
     Open {
         attempt: u64,
@@ -293,7 +328,7 @@ pub enum UriDiag {
         ok: bool,
         tracks: u32,
         order: Option<Vec<i64>>,
-        reason: Option<Reason>,
+        reason: Option<MapDecline>,
         dup: Option<(&'static str, u32)>,
     },
     /// T7 — one select's fate. `code` is the service's numeric code when it refused.
@@ -340,6 +375,7 @@ pub enum UriDiag {
         done: bool,
         target_ms: u64,
         got_ms: Option<u64>,
+        ms: Option<u64>,
         discarded: Option<u64>,
         after_ms: Option<u64>,
     },
@@ -353,7 +389,7 @@ pub enum UriDiag {
     /// window's fate (`released` / `quarantined` / `pending`).
     HandedOff {
         attempt: u64,
-        reason: Reason,
+        reason: RuntimeReason,
         pos_ms: u64,
         waited_ms: u64,
         window: &'static str,
@@ -380,6 +416,8 @@ pub enum UriDiag {
     },
     /// D17 (debug builds only) — periodic progress.
     Progress { attempt: u64, pos_ms: u64 },
+    /// M1 — the attempt exceeded the 20-line pill cap; emitted once by `emit`.
+    Truncated { attempt: u64, lines: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +538,14 @@ pub fn order_token(mapping: &[i64]) -> String {
         .map(|(container, service)| format!("{container}>{service}"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Pill admission verdict for one line (see [`UriDiag::emit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    Line,
+    Truncated,
+    Suppress,
 }
 
 impl UriDiag {
@@ -658,6 +704,7 @@ impl UriDiag {
                 done,
                 target_ms,
                 got_ms,
+                ms,
                 discarded,
                 after_ms,
             } => {
@@ -665,6 +712,9 @@ impl UriDiag {
                     let got = got_ms.map_or_else(|| "none".to_owned(), |g| g.to_string());
                     let mut line =
                         format!("uri#{attempt}: control {verb} done target={target_ms} got={got}");
+                    if let Some(ms) = ms {
+                        line.push_str(&format!(" ms={ms}"));
+                    }
                     if let Some(discarded) = discarded {
                         line.push_str(&format!(" discarded={discarded}"));
                     }
@@ -674,6 +724,9 @@ impl UriDiag {
                     let mut line = format!(
                         "uri#{attempt}: control {verb} unconfirmed target={target_ms} got={got}"
                     );
+                    if let Some(ms) = ms {
+                        line.push_str(&format!(" ms={ms}"));
+                    }
                     if let Some(discarded) = discarded {
                         line.push_str(&format!(" discarded={discarded}"));
                     }
@@ -705,9 +758,10 @@ impl UriDiag {
                 ms,
             } => format!("uri#{attempt}: released {} ms={ms}", outcome.wire()),
             UriDiag::Expectation { attempt, audio, basis } => format!(
-                "uri#{attempt}: expectation audio={audio} basis=patch={},edid={},out={}",
+                // edid is n until a measured EDID signal exists (diagnostics §5.2):
+                // the serializer refuses to print y from an unmeasured claim.
+                "uri#{attempt}: expectation audio={audio} basis=patch={},edid=n,out={}",
                 if basis.patch { "y" } else { "n" },
-                if basis.edid_dts { "y" } else { "n" },
                 basis.out.wire()
             ),
             UriDiag::Clock {
@@ -722,12 +776,104 @@ impl UriDiag {
             UriDiag::Progress { attempt, pos_ms } => {
                 format!("uri#{attempt}: progress pos={pos_ms}")
             }
+            UriDiag::Truncated { attempt, lines } => {
+                format!("uri#{attempt}: diag truncated lines={lines}")
+            }
         }
     }
 
     /// Write the one line to the event log. This is the only `uri:` writer.
+    /// Pill bookkeeping (diagnostics §3): at most 20 non-terminal lines per
+    /// attempt, then one `diag truncated` line and suppression; terminals
+    /// (T12/T13/T14/T1) always print; an identical T12 repeats is folded.
     pub fn emit(&self) {
-        nj_base::eventlog::log(&self.serialize());
+        match self.admit() {
+            Admit::Line => nj_base::eventlog::log(&self.serialize()),
+            Admit::Truncated => {
+                nj_base::eventlog::log(
+                    &UriDiag::Truncated {
+                        attempt: self.attempt_of().unwrap_or(0),
+                        lines: 20,
+                    }
+                    .serialize(),
+                );
+            }
+            Admit::Suppress => {}
+        }
+    }
+
+    fn attempt_of(&self) -> Option<u64> {
+        match self {
+            UriDiag::Declined { .. } => None,
+            UriDiag::Open { attempt, .. }
+            | UriDiag::Register { attempt, .. }
+            | UriDiag::Window { attempt, .. }
+            | UriDiag::Load { attempt, .. }
+            | UriDiag::Map { attempt, .. }
+            | UriDiag::Select { attempt, .. }
+            | UriDiag::Audio { attempt, .. }
+            | UriDiag::Subtitle { attempt, .. }
+            | UriDiag::Play { attempt, .. }
+            | UriDiag::Control { attempt, .. }
+            | UriDiag::ServiceError { attempt, .. }
+            | UriDiag::HandedOff { attempt, .. }
+            | UriDiag::Released { attempt, .. }
+            | UriDiag::Expectation { attempt, .. }
+            | UriDiag::Clock { attempt, .. }
+            | UriDiag::Progress { attempt, .. }
+            | UriDiag::Truncated { attempt, .. } => Some(*attempt),
+        }
+    }
+
+    fn admit(&self) -> Admit {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static COUNTS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+        static SERVICE_COUNTS: Mutex<Option<HashMap<(u64, i64, &'static str), u32>>> =
+            Mutex::new(None);
+        static TRUNCATED_SENT: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        let terminal = matches!(
+            self,
+            UriDiag::Declined { .. }
+                | UriDiag::ServiceError { .. }
+                | UriDiag::HandedOff { .. }
+                | UriDiag::Released { .. }
+        );
+        if let UriDiag::ServiceError {
+            attempt,
+            code,
+            stage,
+        } = self
+        {
+            let mut counts = SERVICE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+            let counts = counts.get_or_insert_with(HashMap::new);
+            let seen = counts.entry((*attempt, *code, stage.wire())).or_insert(0);
+            *seen = seen.saturating_add(1);
+            if *seen > 1 {
+                return Admit::Suppress;
+            }
+            return Admit::Line;
+        }
+        if terminal {
+            return Admit::Line;
+        }
+        let Some(attempt) = self.attempt_of() else {
+            return Admit::Line;
+        };
+        let mut counts = COUNTS.lock().unwrap_or_else(|p| p.into_inner());
+        let counts = counts.get_or_insert_with(HashMap::new);
+        let seen = counts.entry(attempt).or_insert(0);
+        *seen = seen.saturating_add(1);
+        if *seen <= 20 {
+            return Admit::Line;
+        }
+        let mut sent = TRUNCATED_SENT.lock().unwrap_or_else(|p| p.into_inner());
+        let sent = sent.get_or_insert_with(std::collections::HashSet::new);
+        if sent.insert(attempt) {
+            Admit::Truncated
+        } else {
+            Admit::Suppress
+        }
     }
 }
 
@@ -759,7 +905,7 @@ mod tests {
     fn every_line() -> Vec<UriDiag> {
         vec![
             UriDiag::Declined {
-                reason: Reason::MapAmbiguous,
+                reason: GateReason::DtsSupportUnknown,
             },
             UriDiag::Open {
                 attempt: 3,
@@ -842,7 +988,7 @@ mod tests {
                 ok: false,
                 tracks: 2,
                 order: None,
-                reason: Some(Reason::MapAmbiguous),
+                reason: Some(MapDecline::Ambiguous),
                 dup: Some(("aac", 6)),
             },
             UriDiag::Select {
@@ -941,6 +1087,7 @@ mod tests {
                 done: true,
                 target_ms: 71_200,
                 got_ms: Some(71_300),
+                ms: None,
                 discarded: Some(2),
                 after_ms: None,
             },
@@ -950,6 +1097,7 @@ mod tests {
                 done: false,
                 target_ms: 71_200,
                 got_ms: None,
+                ms: None,
                 discarded: Some(2),
                 after_ms: Some(15_000),
             },
@@ -959,6 +1107,7 @@ mod tests {
                 done: true,
                 target_ms: 44_000,
                 got_ms: Some(44_000),
+                ms: None,
                 discarded: None,
                 after_ms: None,
             },
@@ -969,7 +1118,7 @@ mod tests {
             },
             UriDiag::HandedOff {
                 attempt: 3,
-                reason: Reason::LoadTimeout,
+                reason: RuntimeReason::LoadTimeout,
                 pos_ms: 51_000,
                 waited_ms: 15_400,
                 window: "released",
@@ -1019,7 +1168,7 @@ mod tests {
     fn every_template_and_outcome_serializes_to_its_stable_form() {
         let lines: Vec<String> = every_line().iter().map(UriDiag::serialize).collect();
         let expected = [
-            "uri: declined (map-ambiguous)",
+            "uri: declined (dts-support-unknown)",
             "uri#3: open container=mkv video=hevc audio=3 text=1 resume=51000",
             "uri#4: open container=mp4 video=h264 audio=0 text=0",
             "uri#3: register ok rung=named",
@@ -1051,7 +1200,7 @@ mod tests {
             "uri#3: handed off (load-timeout) pos=51000 waited=15400 window=released",
             "uri#3: released ok ms=312",
             "uri#3: released quarantined ms=10000",
-            "uri#3: expectation audio=dts-hd basis=patch=y,edid=y,out=earc",
+            "uri#3: expectation audio=dts-hd basis=patch=y,edid=n,out=earc",
             "uri#3: expectation audio=none basis=patch=n,edid=n,out=unknown",
             "uri#3: clock frozen pos=51000 drift=2100",
             "uri#3: progress pos=61000",
@@ -1127,8 +1276,230 @@ mod tests {
 
     #[test]
     fn handoff_reasons_map_onto_the_closed_table() {
-        assert_eq!(handoff_reason("load-timeout"), Reason::LoadTimeout);
-        assert_eq!(handoff_reason("track-select-mismatch"), Reason::AudioMismatch);
-        assert_eq!(handoff_reason("anything-else"), Reason::ServiceError);
+        assert_eq!(handoff_reason("load-timeout"), RuntimeReason::LoadTimeout);
+        assert_eq!(handoff_reason("track-select-mismatch"), RuntimeReason::AudioMismatch);
+        assert_eq!(handoff_reason("anything-else"), RuntimeReason::ServiceError);
+        assert_eq!(
+            handoff_reason("service-failed"),
+            RuntimeReason::ServiceError,
+            "a post-registration service failure is not a registration refusal"
+        );
+    }
+    /// Grammar shapes, mirrored from `ci/uri-log-grammar.txt` (the executable
+    /// source of truth): verb after the attempt prefix, then fields in order.
+    fn shape_matches(id: &str, line: &str) -> bool {
+        fn keys_in_order(line: &str, keys: &[&str]) -> bool {
+            let mut from = 0usize;
+            for key in keys {
+                match line[from..].find(key) {
+                    Some(at) => from += at + key.len(),
+                    None => return false,
+                }
+            }
+            true
+        }
+        fn body<'a>(line: &'a str) -> Option<&'a str> {
+            let rest = line.strip_prefix("uri#")?;
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            rest[digits..].strip_prefix(": ")
+        }
+        if id == "T1" {
+            return line.starts_with("uri: declined (")
+                && [
+                    "not-opted-in",
+                    "not-direct-play",
+                    "container",
+                    "rate",
+                    "enhancement",
+                    "dolby-vision",
+                    "firmware-unproven",
+                    "binding-unavailable",
+                    "origin-untrusted",
+                    "pipeline-drops-dts",
+                    "dts-support-unknown",
+                    "video-codec",
+                ]
+                .iter()
+                .any(|reason| line.ends_with(&format!("{reason})")));
+        }
+        let Some(body) = body(line) else {
+            return false;
+        };
+        let (verb, keys): (&str, &[&str]) = match id {
+            "T2" => ("open", &["container=", "video=", "audio=", "text="]),
+            "T3" => ("register", &["rung="]),
+            "T4" => ("window", &["step=", "src=", "rv="]),
+            "T5" => ("load", &[]),
+            "T6" => ("map", &["tracks="]),
+            "T7" => ("select", &["kind=", "index="]),
+            "T8" => ("audio", &["index=", "want=", "got=", "via="]),
+            "T9" => ("subtitle", &["src=", "fmt=", "code=", "ms="]),
+            "T10" => ("play", &["ms=", "pos="]),
+            "T11" => ("control", &["target=", "got="]),
+            "T12" => ("service-error", &["code=", "stage="]),
+            "T13" => ("handed off (", &["pos=", "waited=", "window="]),
+            "T14" => ("released", &["ms="]),
+            "T15" => ("expectation", &["audio=", "basis="]),
+            "D16" => ("clock", &["pos=", "drift="]),
+            "D17" => ("progress", &["pos="]),
+            "M1" => ("diag truncated", &["lines="]),
+            _ => return false,
+        };
+        body.starts_with(verb) && keys_in_order(body, keys)
+    }
+
+    #[test]
+    fn uri_diag_serialization_matches_grammar() {
+        let grammar = include_str!("../../../../../ci/uri-log-grammar.txt");
+        for id in [
+            "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12", "T13",
+            "T14", "T15", "D16", "D17", "M1", "M2",
+        ] {
+            assert!(
+                grammar.lines().any(|l| l.starts_with(id) && l.as_bytes().get(id.len()) == Some(&b'\t')),
+                "grammar entry {id} missing"
+            );
+        }
+        let ids = [
+            "T1", "T2", "T2", "T3", "T3", "T3", "T4", "T4", "T5", "T5", "T5", "T6", "T6", "T7",
+            "T7", "T7", "T7", "T8", "T8", "T8", "T9", "T9", "T10", "T10", "T10", "T11", "T11",
+            "T11", "T12", "T13", "T14", "T14", "T15", "T15", "D16", "D17",
+        ];
+        let corpus = every_line();
+        assert_eq!(corpus.len(), ids.len());
+        for (diag, want_id) in corpus.iter().zip(ids) {
+            let line = diag.serialize();
+            assert!(shape_matches(want_id, &line), "{want_id}: {line}");
+            for other in ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12", "T13", "T14", "T15", "D16", "D17"] {
+                if other != want_id {
+                    assert!(!shape_matches(other, &line), "{line} also matches {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_uri_field_can_carry_a_runtime_string() {
+        let source = include_str!("diag.rs");
+        let start = source
+            .find("pub enum UriDiag {")
+            .expect("UriDiag enum present");
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").expect("enum closes");
+        for line in rest[..end].lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !trimmed.contains("String"),
+                "UriDiag may not carry a runtime String field: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn uri_diag_hostile_service_error() {
+        // The hostile payload really flows through the decoder into the serializer:
+        // only the numeric code survives; the text (URL + token + header) cannot.
+        let hostile = r#"{"error":{"errorCode":200,"errorText":"http://10.0.0.5:8096/Videos/x/stream.mkv?ApiKey=SEGRETO Authorization: Bearer abc"}}"#;
+        let decoded = super::super::protocol::decode(hostile);
+        let line = UriDiag::ServiceError {
+            attempt: 9,
+            code: decoded.error_code.unwrap_or(-1),
+            stage: Stage::Select,
+        }
+        .serialize();
+        assert_eq!(line, "uri#9: service-error code=200 stage=select");
+        assert!(shape_matches("T12", &line));
+        let lower = line.to_ascii_lowercase();
+        for forbidden in ["segreto", "://", "apikey", "authorization", "bearer"] {
+            assert!(!lower.contains(forbidden), "{forbidden} in {line}");
+        }
+    }
+
+    #[test]
+    fn uri_pill_truncation_keeps_terminals() {
+        let mut lines = 0;
+        let mut truncated = 0;
+        let mut suppressed = 0;
+        for _ in 0..25 {
+            match UriDiag::Progress {
+                attempt: 910,
+                pos_ms: 1,
+            }
+            .admit()
+            {
+                Admit::Line => lines += 1,
+                Admit::Truncated => truncated += 1,
+                Admit::Suppress => suppressed += 1,
+            }
+        }
+        assert_eq!((lines, truncated, suppressed), (20, 1, 4));
+        // Terminals still print after the cap.
+        assert_eq!(
+            UriDiag::HandedOff {
+                attempt: 910,
+                reason: RuntimeReason::Network,
+                pos_ms: 0,
+                waited_ms: 1,
+                window: "released",
+            }
+            .admit(),
+            Admit::Line
+        );
+    }
+
+    #[test]
+    fn uri_pill_dedup() {
+        let err = UriDiag::ServiceError {
+            attempt: 911,
+            code: 104,
+            stage: Stage::Load,
+        };
+        assert_eq!(err.admit(), Admit::Line);
+        assert_eq!(err.admit(), Admit::Suppress, "identical repeats fold away");
+        assert_eq!(err.admit(), Admit::Suppress);
+    }
+
+    #[test]
+    fn edid_n_until_measured() {
+        let line = UriDiag::Expectation {
+            attempt: 5,
+            audio: "dts",
+            basis: ExpectationBasis {
+                patch: true,
+                edid_dts: true,
+                out: SoundOut::Earc,
+            },
+        }
+        .serialize();
+        assert!(line.contains("edid=n"), "unmeasured EDID claims never print y: {line}");
+        assert!(!line.contains("edid=y"));
+    }
+
+    #[test]
+    fn t1_accepts_only_gate_reasons_and_t13_only_runtime() {
+        // Type-level: Declined takes GateReason, HandedOff takes RuntimeReason —
+        // this test pins the wire forms of one token from each disjoint table.
+        let gate = UriDiag::Declined {
+            reason: GateReason::VideoCodec,
+        }
+        .serialize();
+        assert_eq!(gate, "uri: declined (video-codec)");
+        assert!(shape_matches("T1", &gate));
+        let runtime = UriDiag::HandedOff {
+            attempt: 2,
+            reason: RuntimeReason::LoadTimeout,
+            pos_ms: 0,
+            waited_ms: 15_000,
+            window: "released",
+        }
+        .serialize();
+        assert!(shape_matches("T13", &runtime));
+        assert!(!shape_matches("T1", &runtime));
     }
 }
