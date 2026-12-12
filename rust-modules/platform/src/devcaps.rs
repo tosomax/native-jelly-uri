@@ -923,6 +923,64 @@ fn log_dts_restore_trust(detection: DtsRestoreDetection, trust: DtsRestoreTrust)
 const DTS_DECODE_MARKER: &str = "/var/lib/webosbrew/dts25/decode-dts";
 const DTS_RX_PLAYS_HD_MARKER: &str = "/var/lib/webosbrew/dts25/rx-plays-dtshd";
 
+/// The patch watcher's marker directory (see [`DTS_DECODE_MARKER`]), listed once per boot by
+/// [`log_markers_boot_line`] — names only, no file content is ever read for it.
+const DTS_MARKERS_DIR: &str = "/var/lib/webosbrew/dts25";
+
+/// The boot marker-directory line, as a pure function of the in-process directory read:
+/// `markers: dir=present|absent|unreadable files=<sorted names> errno=<n>`.
+///
+/// * `present` (errno 0): this process opened and listed the directory; `files=` is the
+///   comma-joined, sorted entry names (empty for an empty directory).
+/// * `absent` (errno 2, `ENOENT`): no such directory from this process's point of view.
+/// * `unreadable` (any other errno, e.g. 13 `EACCES`): the opening failed — exactly the M1
+///   datum: the directory may be plainly visible to root (`tools/dts-verify.sh` lists it over
+///   SSH) yet unopenable from the app's jail/user, and from here that is `unreadable`, not
+///   `absent`.
+///
+/// The injected `Result<Vec<String>, i32>` is the seam (`Ok(names)` / `Err(errno)`): this
+/// module has no `Files` trait to fake, so the line is built from the read's outcome alone
+/// and the real filesystem only appears in [`read_dts25_dir_names`].
+fn markers_dir_line(result: Result<Vec<String>, i32>) -> String {
+    match result {
+        Ok(mut names) => {
+            names.sort();
+            format!("markers: dir=present files={} errno=0", names.join(","))
+        }
+        // ENOENT is the one errno that may mean "the directory is not there".
+        Err(2) => "markers: dir=absent files= errno=2".to_owned(),
+        Err(errno) => format!("markers: dir=unreadable files= errno={errno}"),
+    }
+}
+
+/// List [`DTS_MARKERS_DIR`]'s entry names as this process sees them, or the errno the
+/// opening failed with (`0` when the OS reported none). Names only — nothing is followed,
+/// opened or read.
+fn read_dts25_dir_names() -> Result<Vec<String>, i32> {
+    let errno = |e: &std::io::Error| e.raw_os_error().unwrap_or(0);
+    let entries = std::fs::read_dir(DTS_MARKERS_DIR).map_err(|e| errno(&e))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| errno(&e))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+/// Log [`markers_dir_line`] for the real directory, **once per boot** (called from
+/// [`probe`], which itself runs once; the latch keeps a repeat call from repeating the
+/// line). A measurement, not a decision: nothing reads this line — no admission, trust or
+/// route answer depends on it. It exists so a captured app log answers M1 *in-process*
+/// ("could the app open its own marker directory at boot, and with what errno?"), the fact
+/// a root-side listing cannot supply (docs/verify-passthrough.md §M1).
+fn log_markers_boot_line() {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    nj_base::eventlog::log(&markers_dir_line(read_dts25_dir_names()));
+}
+
 fn marker_present(result: std::io::Result<std::fs::Metadata>) -> Option<bool> {
     match result {
         Ok(_) => Some(true),
@@ -1317,6 +1375,9 @@ pub fn probe() {
             "devcaps: {GSTCOOL_CONF} unreadable errno={errno} — dts_restore detection unknown (neither patched nor unpatched), audio ranks unknown"
         ));
     }
+    // M1 in-process, once per boot: what this process can see of the patch's marker
+    // directory (names + errno). Diagnostic only — see `log_markers_boot_line`.
+    log_markers_boot_line();
     apply_audio_restrictions_with(&mut caps, &crate::tv::device::info().codename, conf.text(), false);
     if apply_dv_first_picture(&mut caps, &crate::tv::device::info().codename) {
         nj_base::eventlog::log("devcaps: dv-first-picture=idr (this firmware's Dolby Vision splitter takes only an IDR first)");
@@ -2147,6 +2208,45 @@ mod tests {
         assert_eq!(dts_route_word(Some(true), None), "decode", "a present decode marker decides alone");
         assert_eq!(dts_route_word(Some(false), None), "unknown", "unreadable override: no verdict");
         assert_eq!(dts_route_word(None, Some(false)), "unknown", "unreadable decode: no verdict");
+    }
+
+    /// The once-per-boot M1 line, built from an injected directory read (no `Files` seam in
+    /// this module, so the outcome is the injection): a present directory lists its names
+    /// sorted with errno 0, `ENOENT` (2) is `absent`, and any other errno is `unreadable`
+    /// with that errno — the in-process fact a root-side listing cannot give (a directory
+    /// root lists fine can still fail to open here). Diagnostic only: this line decides
+    /// nothing.
+    #[test]
+    fn markers_dir_line_reports_present_absent_and_unreadable_with_errno() {
+        assert_eq!(
+            markers_dir_line(Ok(vec![
+                "rx-plays-dtshd".to_owned(),
+                "decode-dts".to_owned(),
+                "passthrough".to_owned(),
+            ])),
+            "markers: dir=present files=decode-dts,passthrough,rx-plays-dtshd errno=0",
+            "names sorted, errno 0 on a successful list"
+        );
+        assert_eq!(
+            markers_dir_line(Ok(vec![])),
+            "markers: dir=present files= errno=0",
+            "an empty directory is present with no names"
+        );
+        assert_eq!(
+            markers_dir_line(Err(2)),
+            "markers: dir=absent files= errno=2",
+            "ENOENT is the one errno that may mean absent"
+        );
+        assert_eq!(
+            markers_dir_line(Err(13)),
+            "markers: dir=unreadable files= errno=13",
+            "EACCES: there (maybe), but not openable from this process — never 'absent'"
+        );
+        assert_eq!(
+            markers_dir_line(Err(20)),
+            "markers: dir=unreadable files= errno=20",
+            "ENOTDIR and every other failure stay unreadable with their errno"
+        );
     }
 
     #[test]
