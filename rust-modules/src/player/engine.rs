@@ -1790,6 +1790,13 @@ fn start_bufferfeed_inner(
                         if nj_platform::devcaps::dts_restore_trusted_now() { "yes" } else { "no" }
                     ));
                 }
+                // The patch's own per-receiver markers at this play start (see
+                // `devcaps::dts_markers`): reported, never acted on — with a receiver that
+                // declares no DTS-HD (e.g. a HW-Q70T) `decode=yes` means the patch decodes
+                // DTS on the TV unless `rx-plays-dtshd` is also yes. Read every DTS start,
+                // not latched with the route line above: the watcher can flip them between
+                // plays when the receiver or its switch changes.
+                log(&nj_platform::devcaps::dts_markers_line());
             }
             SHARED.dg_load_a.store(diagnostic, Ordering::Relaxed);
             audio_declared = ac;

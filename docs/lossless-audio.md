@@ -28,12 +28,21 @@ TV's ordinary audio path is used.
 On webOS 25 the full DTS-HD/TrueHD carrier is not used (it stays webOS 6 only): with **DTS to
 receiver** on, the sound output on a receiver and *Digital Sound Output* on Pass Through (or
 Auto), only the DTS 5.1 core is sent, as IEC 61937 bursts in stereo PCM — **experimental and
-unverified** on webOS 25, and it should show as **DTS** (not DTS-HD MA) at the receiver. On a
-rooted webOS 25 set with dts_restore_plus detected, **DTS to receiver** alone (no developer
-trigger) now keeps the DTS track admitted; the core route above is still the unverified part.
-Detection reads only the patch's configuration line, not whether its decoder actually loaded:
-**if the patch is not working, the DTS track can play silently** — turn **DTS to receiver** off
-and the server converts the track instead. (The `nocore25` switch mentioned in the developer
+unverified** on webOS 25. Do not judge it by the receiver's display: many receivers show nothing
+at all for a DTS core or DTS-HD MA (some label only DTS:X and Dolby Atmos), so an unchanged
+display is the expected outcome even when the bitstream is correct. The check is in the app's
+log marker lines (`audio: …`) and on the TV side, as described in
+[playback-settings.md](playback-settings.md) — never in a display label. On a rooted webOS 25
+set with dts_restore_plus detected, **DTS to receiver** alone (no developer trigger) now keeps
+the DTS track admitted; the core route above is still the unverified part. Detection reads only
+the patch's configuration line, not whether its decoder actually loaded: **if the patch is not
+working, the DTS track can play silently** — turn **DTS to receiver** off and the server converts
+the track instead. With a soundbar that does not declare DTS-HD in its eARC format list (such
+as a Samsung HW-Q70T, which plays DTS:X anyway), what the patch does with DTS depends on the
+DTS Enabler app's *My receiver plays DTS-HD anyway* switch: off, the patch decodes DTS on the
+TV; on, DTS goes to the soundbar. Native Jelly never reads the soundbar's declared format list
+to make this decision — it only reports the patch's markers in its log (`audio: dts markers …`)
+so you can see which side the patch is on. (The `nocore25` switch mentioned in the developer
 docs exists only in development builds; it is not a setting you can use — the setting above is
 the way to stop this route.)
 

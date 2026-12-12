@@ -758,6 +758,59 @@ fn log_dts_restore_trust(trusted: bool) {
     ));
 }
 
+/// dts_restore_plus's per-receiver markers, as its watcher writes them under
+/// `/var/lib/webosbrew/dts25/` (`restore/init_dts25.sh` in dts_restore_plus): `decode-dts`
+/// is written when the receiver's declared format list has no DTS-HD — the patch then decodes
+/// DTS on the TV — unless `rx-plays-dtshd` exists (the patch app's "My receiver plays DTS-HD
+/// anyway" switch, e.g. for a Samsung HW-Q70T, which plays DTS-HD/DTS:X without declaring
+/// DTS-HD), which removes it again. `None` is *unreadable* (permission/sandbox), kept distinct
+/// from `Some(false)` (absent): whether a jailed app may traverse that root-owned directory is
+/// itself unverified on a set, so the diagnostic line says `unknown` rather than guessing.
+///
+/// These markers are **reported, never acted on**: no admission, declaration or burst decision
+/// in this crate or the engine reads the receiver's declared formats or these files. The core
+/// route is declared `PCM`, so it does not enter the patch decoder's DTS caps either; the
+/// markers matter to read alongside a DTS-declared fallback or LG's own player.
+const DTS_DECODE_MARKER: &str = "/var/lib/webosbrew/dts25/decode-dts";
+const DTS_RX_PLAYS_HD_MARKER: &str = "/var/lib/webosbrew/dts25/rx-plays-dtshd";
+
+fn marker_present(result: std::io::Result<std::fs::Metadata>) -> Option<bool> {
+    match result {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// `(decode-dts, rx-plays-dtshd)` as the patch left them at call time; see the marker constants.
+pub fn dts_markers() -> (Option<bool>, Option<bool>) {
+    (
+        marker_present(std::fs::metadata(DTS_DECODE_MARKER)),
+        marker_present(std::fs::metadata(DTS_RX_PLAYS_HD_MARKER)),
+    )
+}
+
+fn markers_line(decode: Option<bool>, rx_plays_dtshd: Option<bool>) -> String {
+    fn word(v: Option<bool>) -> &'static str {
+        match v {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        }
+    }
+    format!(
+        "audio: dts markers decode={} rx-plays-dtshd={}",
+        word(decode),
+        word(rx_plays_dtshd)
+    )
+}
+
+/// The one diagnostic line for the patch's markers at a DTS play start.
+pub fn dts_markers_line() -> String {
+    let (decode, rx) = dts_markers();
+    markers_line(decode, rx)
+}
+
 /// [`apply_audio_restrictions`], and with `trust_dts_restore` a DTS that LG ranks out is kept when
 /// [`dts_restore_active`] says dts_restore_plus supplies a decoder. The caller computes that
 /// argument with [`dts_restore_trusted`]; `probe` passes `false` because the boot snapshot is
@@ -1762,12 +1815,48 @@ mod tests {
         assert!(!kept(true, false, true, false), "patch + setting off: DTS gone");
         assert!(kept(false, true, true, false), "no patch + receiver: unchanged behaviour keeps it");
         assert!(!kept(false, true, false, false), "no patch, no receiver: DTS gone, no burst route");
-        assert!(!kept(true, true, true, true), "the trigger disarms trust even on a receiver");
+        assert!(
+            kept(true, true, true, true),
+            "the trigger disarms only the trust admission; a receiver reading still admits, as before"
+        );
+        assert!(!kept(true, true, false, true), "trigger on + no receiver: the trust admission is gone");
         // TrueHD keeps its receiver-only rule inside the same seam.
         let (out, _) = attempt_passthrough(base.clone(), true, true, true, false, false);
         assert!(out.audio_has("dts") && !out.truehd_passthrough, "trusted DTS admitted, TrueHD not");
         let (out, _) = attempt_passthrough(base.clone(), false, false, true, true, false);
         assert!(out.truehd_passthrough && !out.audio_has("dts"), "receiver sets TrueHD alone");
+    }
+
+    /// The patch markers, read as the watcher leaves them: absent is `no`, present is `yes`,
+    /// and an unreadable marker (the jailed app may not traverse the root-owned directory —
+    /// unverified on a set) is `unknown`, never guessed into either. Diagnostic only: nothing
+    /// decides on these values (see `dts_markers`).
+    #[test]
+    fn patch_markers_distinguish_absent_present_and_unreadable() {
+        use std::io::ErrorKind;
+        assert_eq!(marker_present(std::fs::metadata(std::env::temp_dir())), Some(true));
+        assert_eq!(
+            marker_present(Err(std::io::Error::from(ErrorKind::NotFound))),
+            Some(false),
+            "absent is a definite no"
+        );
+        assert_eq!(
+            marker_present(Err(std::io::Error::from(ErrorKind::PermissionDenied))),
+            None,
+            "unreadable stays unknown"
+        );
+        assert_eq!(
+            markers_line(Some(true), Some(false)),
+            "audio: dts markers decode=yes rx-plays-dtshd=no"
+        );
+        assert_eq!(
+            markers_line(Some(false), Some(true)),
+            "audio: dts markers decode=no rx-plays-dtshd=yes"
+        );
+        assert_eq!(
+            markers_line(None, None),
+            "audio: dts markers decode=unknown rx-plays-dtshd=unknown"
+        );
     }
 
     #[test]

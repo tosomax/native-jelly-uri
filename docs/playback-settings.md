@@ -70,15 +70,32 @@ diagnosable in one line: the first DTS play of a run logs
 `effective_caps` logs the same trust marker when its answer changes. The old `dtsrestore` trigger
 (`/tmp/nativejelly-dtsrestore`, a debug build) is now the inverse override: arming it disarms the
 trust on a set where the patch misbehaves in this app's feed. Whether dts_restore_plus's decoder
-also serves this app's buffer-stream feed
-(and not only LG's own player) has not been seen on a set, so on webOS 25 the core below remains
-experimental and unverified — the receiver should show **DTS**. A set whose own DTS decoder LG
-ranks in, such as the C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected either way.
+also serves this app's buffer-stream feed (and not only LG's own player) has not been seen on a
+set, so on webOS 25 the core below remains experimental and unverified. **Acceptance is never the
+receiver's display**: many receivers label only DTS:X / Dolby Atmos and show nothing at all for a
+DTS core or DTS-HD MA, so an unchanged display is expected even when the bitstream is correct.
+Read the outcome instead from (a) the app's log lines (`audio: dts_restore … route=…`,
+`audio: dts markers …`, `audio: core iec61937 on webos 25 (unverified)`), (b) the patch markers
+themselves, and (c) the TV-side kernel route (`cat /proc/lgtv-driver/audio/sndout` during
+playback: `[ARC] OutputCodec=Pass-Through` is the bypass; a codec name such as `PCM` means LG's
+mixer/encoder feeds ARC instead, which would re-encode the carrier). Native Jelly makes **no**
+decision from the receiver's declared format list (EDID/SAD): admission reads only the setting
+and the sound-output destination, and the engine only the fresh output — a soundbar that
+declares no DTS-HD (e.g. a Samsung HW-Q70T, which plays DTS:X regardless) is neither converted
+nor switched off by us. The one place that list decides anything is the patch's own watcher:
+without its *My receiver plays DTS-HD anyway* switch (`rx-plays-dtshd`) it writes `decode-dts`
+and the patch decodes DTS on the TV; with the switch it leaves DTS to the receiver. Every DTS
+play start logs those markers (`audio: dts markers decode=yes|no|unknown
+rx-plays-dtshd=yes|no|unknown`; `unknown` when the jailed app cannot read them) — reported,
+never acted on. A set whose own DTS decoder LG ranks in, such as the C3 on webOS 11.2
+(`dts_audiodec=290`), is unaffected either way.
 
 **The PCM core.** The app packs each 48 kHz DTS core frame into an IEC 61937 burst (as FFmpeg's
 `spdif` muxer does) and declares the stream `PCM` with `pcmInfo` S16LE stereo 48 (kHz). LG allocates
-a PCM decoder instead, and a receiver set to passthrough sees DTS. Only the 5.1 core is sent, so the
-receiver shows DTS, not DTS-HD MA. A core that does not fit the burst period (1536 kb/s at 512
+a PCM decoder instead, and a receiver set to passthrough receives the untouched core — whether
+its display labels that `DTS` depends on the receiver (many show nothing for a core or DTS-HD
+MA; see the acceptance note above), never on whether the bursts arrived. Only the 5.1 core is
+sent, never the DTS-HD MA extension. A core that does not fit the burst period (1536 kb/s at 512
 samples per frame needs 2044 of 2040 bytes) is refused before any audio is fed, so the open recovery
 converts it on the server. On webOS 25 this core is the only DTS route (the DD+ carrier stays gated
 on webOS 6 in `es_carrier::firmware_measured`) and it is unverified there: the armed log line reads
