@@ -41,7 +41,7 @@ on:
         type: string
         default: ''
       telemetry:
-        description: 'Which telemetry credential pair to compile in — production or development.'
+        description: 'Which telemetry credential pair to compile in — production, development, or none (compiled out; no pair is handed to the build).'
         type: string
         required: true
       artifact:
@@ -77,9 +77,22 @@ on:
           release both pass this true; a non-publishing caller can still opt out.
         type: boolean
         default: false
+      sentry-upload:
+        description: >
+          Upload pkg/nativejelly.debug to Sentry (which needs SENTRY_AUTH_TOKEN). Defaults true —
+          the fail-closed choice release and nightly rely on: both pass this implicitly and still
+          fail without the secret. Only a caller that publishes nothing and has no Sentry project
+          (a debug .ipk for sideloading) may set false, together with telemetry: none.
+        type: boolean
+        default: true
     secrets:
+      # Not required at the workflow_call boundary any more, so that a
+      # `sentry-upload: false` caller needs no secret at all. This does NOT weaken
+      # the publishing callers: release.yml and nightly.yml pass the secret
+      # explicitly and leave `sentry-upload` at its default (true), so the upload
+      # step below still runs for them and still exits 1 on an empty token.
       SENTRY_AUTH_TOKEN:
-        required: true
+        required: false
     outputs:
       ipk:
         description: Path to the built .ipk inside the runner's workspace (pkg/*.ipk).
@@ -106,8 +119,8 @@ jobs:
             *) echo "::error::flavor must be stable, debug, or nightly, got '$FLAVOR'"; exit 1 ;;
           esac
           case "$TELEMETRY" in
-            production|development) ;;
-            *) echo "::error::telemetry must be production or development, got '$TELEMETRY'"; exit 1 ;;
+            production|development|none) ;;
+            *) echo "::error::telemetry must be production, development, or none, got '$TELEMETRY'"; exit 1 ;;
           esac
           # The manifest filename and the Homebrew Channel listing are both keyed to the STABLE
           # app id — a manifest generated for a flavoured id would name a package the Channel does
@@ -257,12 +270,28 @@ jobs:
             echo "telemetry fingerprints (sha256, first 16):"
             printf '  sentry  %s\n' "$(printf %s "$NJ_SENTRY_DSN"  | sha256sum | cut -c1-16)"
             printf '  posthog %s\n' "$(printf %s "$NJ_POSTHOG_KEY" | sha256sum | cut -c1-16)"
-          else
+          elif [ "$TELEMETRY" = development ]; then
             [ -n "$NJ_SENTRY_DSN_DEV" ] || { echo '::error::NJ_SENTRY_DSN_DEV is required for a development-telemetry build.'; exit 1; }
             [ -n "$NJ_POSTHOG_KEY_DEV" ] || { echo '::error::NJ_POSTHOG_KEY_DEV is required for a development-telemetry build.'; exit 1; }
             [ -z "$NJ_SENTRY_DSN$NJ_POSTHOG_KEY" ] || { echo '::error::production telemetry is present in a development-telemetry build.'; exit 1; }
             grep -q 'tel:' pkg/.build-config
             python3 -c 'import os; b=open("pkg/nativejelly","rb").read(); assert os.environ["NJ_SENTRY_DSN_DEV"].encode() in b; assert os.environ["NJ_POSTHOG_KEY_DEV"].encode() in b'
+          else
+            # telemetry: none — a build that CANNOT send. The crate compiles this
+            # configuration already (telemetry/sender.rs: no pair supplied means
+            # ENVIRONMENT=development and no endpoint to route to; `make check`
+            # runs exactly this configuration on the host), so what is asserted
+            # here is only that none of the four credentials reached the build.
+            # Fail-closed would be meaningless for the one caller this exists for
+            # (a debug .ipk from a fork with no Sentry/PostHog project at all):
+            # there is nothing to fail closed ABOUT — the binary sends nowhere
+            # by construction. Publishing callers never select `none` (release
+            # passes production, nightly development), and the validator above
+            # restricts the value to the closed set.
+            [ -z "$NJ_SENTRY_DSN$NJ_POSTHOG_KEY$NJ_SENTRY_DSN_DEV$NJ_POSTHOG_KEY_DEV" ] \
+              || { echo '::error::telemetry credentials are present in a telemetry:none build.'; exit 1; }
+            grep -q 'tel:' pkg/.build-config
+            echo "telemetry: none — no credential pair compiled in, the binary cannot send"
           fi
           # ...and carry the stamp to the caller's downstream jobs under a NON-HIDDEN name:
           # upload-artifact silently drops dotfiles, so `pkg/.build-config` would never arrive and
@@ -281,6 +310,11 @@ jobs:
             || { echo "::error::packaged the wrong flavour — pkg/ holds $(ls pkg/*.ipk 2>&1)"; exit 1; }
 
       - name: Upload debug files to Sentry
+        # Skipped only when a non-publishing caller passed `sentry-upload: false`
+        # (see the input). Release and nightly leave the default (true) in place,
+        # so for every build that publishes, an absent SENTRY_AUTH_TOKEN is still
+        # the hard failure this step's own check below makes it.
+        if: inputs.sentry-upload
         # **In the same job as the build, deliberately.** `pkg/nativejelly.debug` is 75 MB and exists
         # only here; carrying it between jobs as an artifact would cost an upload and a download to
         # move a file whose only consumer is this step. It also keeps the pairing local: the binary
