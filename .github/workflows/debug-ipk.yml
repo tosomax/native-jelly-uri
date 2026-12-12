@@ -1,0 +1,65 @@
+name: Debug IPK (no Sentry)
+
+# A debug-flavour .ipk built on Actions with NO Sentry/PostHog credentials at all —
+# for forking/sideloading work where there is no Sentry project to upload debug
+# files to. This is the one caller of build-package.yml that publishes nothing: it
+# uploads only the run artifact, creates no release, touches no registry.
+#
+#   gh workflow run debug-ipk.yml --repo tosomax/native-jelly-uri --ref <branch>
+#
+# Why each line below is what it is (build-package.yml is the authority):
+#   flavor: debug            the developer app id (com.sostk.nativejelly.debug),
+#                            which installs BESIDE a stable install, never over it.
+#   telemetry: none          no credential pair is compiled in (the binary cannot
+#                            send). production/development both fail closed in
+#                            build-package.yml when their pair is unset, and this
+#                            fork sets no NJ_SENTRY_*/NJ_POSTHOG_* variables.
+#   sentry-upload: false     the "Upload debug files to Sentry" step is skipped,
+#                            so SENTRY_AUTH_TOKEN is not needed. Default true keeps
+#                            release/nightly fail-closed without this file existing.
+#   source-asset: false      skips the LGPL source bundle AND its private-values
+#                            scan — the step whose env carries
+#                            GPL_SCAN_SENTRY_AUTH_TOKEN (here merely the same
+#                            SENTRY_AUTH_TOKEN under a scan-prefixed name).
+#                            Nothing is published, so no LGPL source asset is owed;
+#                            a publishing caller must leave this true.
+#   homebrew-manifest: false only ever valid for flavor: stable (build-package.yml
+#                            refuses the combination), and a debug ipk is not listed.
+#   fwcompat: true           kept: the per-binary firmware check needs no secrets
+#                            and is the evidence that this ipk starts on webOS 4.4.2+.
+#   caches: true             a debug artifact is not a release cut, so the Rust and
+#                            FFmpeg caches may be used for turnaround. (Release
+#                            deliberately builds uncached for reproducibility.)
+#
+# Nothing here needs a repository secret or variable. The GITHUB_TOKEN the run
+# already carries is sufficient (permissions: contents: read below).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-ipk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build debug ipk (no sentry)
+    # A reusable-workflow call carries no timeout-minutes of its own (GitHub
+    # rejects the key here); the limit lives on build-package.yml's build job
+    # (35 min), as it does for release.yml and nightly.yml.
+    uses: ./.github/workflows/build-package.yml
+    with:
+      ref: ${{ github.sha }}
+      flavor: debug
+      telemetry: none
+      artifact: debug-ipk
+      sentry-upload: false
+      source-asset: false
+      homebrew-manifest: false
+      fwcompat: true
+      caches: true
+    # Deliberately NO `secrets:` block: build-package.yml's SENTRY_AUTH_TOKEN is
+    # optional (required: false) precisely so this caller can omit it.
