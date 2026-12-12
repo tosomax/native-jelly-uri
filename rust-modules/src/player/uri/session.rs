@@ -140,6 +140,9 @@ pub enum SessionState {
     Loaded,
     Mapped,
     Selected,
+    /// A `play` was sent and `playing` has not landed: the 10 s deadline lives
+    /// here (review 1.3 — checking only in `Playing` made it unreachable).
+    PlaySent,
     Playing,
     Seeking,
     Ended,
@@ -473,6 +476,13 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.client.phase() == ClientPhase::Registered && self.state == SessionState::Registering {
             self.window_id = self.window.create(mt);
             self.window_live = self.window_id.is_some();
+            if !self.window_live {
+                // No window, no load: a load without windowId can reach `Playing`
+                // picture-less (the mute-silence class). Decline here; the T4
+                // `unconfirmed step=create` line follows in the else branch below
+                // and the send_load arm is terminal-guarded.
+                self.fail("window-unconfirmed", now_ms);
+            }
             if self.window_live {
                 self.place_window(mt, None, now_ms);
             } else {
@@ -942,7 +952,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.clock.bump_epoch();
         }
         match self.client.play(now_ms) {
-            Ok(_) => self.play_sent_ms = Some(now_ms),
+            Ok(_) => {
+                self.play_sent_ms = Some(now_ms);
+                self.state = SessionState::PlaySent;
+            }
             Err(_) => self.fail("play-refused", now_ms),
         }
     }
@@ -1068,7 +1081,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     }
                 }
             }
-            SessionState::Playing => {
+            SessionState::PlaySent => {
                 if let Some(sent) = self.play_sent_ms {
                     if due(PLAY_TIMEOUT_MS, sent) {
                         UriDiag::Play {
@@ -1081,6 +1094,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         self.fail("play-timeout", now_ms);
                     }
                 }
+            }
+            SessionState::Playing => {
                 if let Some(pending) = &self.pending_select {
                     if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
                         UriDiag::Select {
@@ -1454,6 +1469,7 @@ mod tests {
                 creates: 0,
                 placed: Vec::new(),
                 place_rv: 1,
+                create_fails: false,
             }
         }
     }
@@ -1461,6 +1477,9 @@ mod tests {
     impl ExportedWindow for FakeWindow {
         fn create(&mut self, _mt: &MainThread) -> Option<String> {
             self.creates += 1;
+            if self.create_fails {
+                return None;
+            }
             self.id = Some("win-1".into());
             self.id.clone()
         }
@@ -2372,5 +2391,56 @@ mod tests {
         tick(&mut session, 130);
         assert_eq!(session.state(), SessionState::Playing);
         assert_eq!(session.clock().confirmed_ms(), Some(89_800));
+    }
+    #[test]
+    fn play_never_answered_hands_off() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert_eq!(session.state(), SessionState::PlaySent, "play sent, awaiting playing");
+        let effects = tick(&mut session, 11 + PLAY_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "play-timeout")),
+            "{effects:?}"
+        );
+        let loads = session.client_mut().transport().methods().iter().filter(|m| **m == "load").count();
+        assert_eq!(loads, 1, "no second load after the play deadline");
+    }
+
+    #[test]
+    fn window_create_failure_declines_before_load() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = UriSession::new(
+            Fake::default(),
+            FakeWindow {
+                create_fails: true,
+                ..FakeWindow::new()
+            },
+        );
+        session.begin(
+            "http://h/v.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            None,
+            0,
+        );
+        let effects = tick(&mut session, 10);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
+            "{effects:?}"
+        );
+        assert!(
+            !session.client_mut().transport().methods().contains(&"load"),
+            "never load without a window"
+        );
+        assert!(!session.window_live());
     }
 }
