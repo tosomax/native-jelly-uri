@@ -55,6 +55,8 @@ pub enum Reason {
     BindingUnavailable,
     OriginUntrusted,
     PipelineDropsDts,
+    DtsSupportUnknown,
+    VideoCodec,
     // Runtime.
     RegisterRefused,
     WindowUnconfirmed,
@@ -87,6 +89,8 @@ impl Reason {
             Reason::BindingUnavailable => "binding-unavailable",
             Reason::OriginUntrusted => "origin-untrusted",
             Reason::PipelineDropsDts => "pipeline-drops-dts",
+            Reason::DtsSupportUnknown => "dts-support-unknown",
+            Reason::VideoCodec => "video-codec",
             Reason::RegisterRefused => "register-refused",
             Reason::WindowUnconfirmed => "window-unconfirmed",
             Reason::LoadRefused => "load-refused",

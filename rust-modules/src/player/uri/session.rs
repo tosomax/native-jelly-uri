@@ -1590,7 +1590,7 @@ mod tests {
         session
     }
 
-    fn loaded_session<T: UriMedia>(session: &mut UriSession<T, FakeWindow>, now: u64) {
+    fn loaded_session(session: &mut TestSession, now: u64) {
         let effects = tick(session, now);
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(session.state(), SessionState::WindowReady, "window made, load sent");

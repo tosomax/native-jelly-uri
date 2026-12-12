@@ -20,7 +20,7 @@ pub use clock::{Clock, UriClock, RELOAD_BACKWARD_MS, SNAP_BAND_MS, SLEW_BAND_MS,
 #[allow(unused_imports)]
 pub use preflight::{
     check as preflight_check, classify_origin_trusted, container_extension, uri_binding_major,
-    Decline, DvFacts, PreflightInput,
+    Decline, DtsSupport, DvFacts, PreflightInput,
 };
 #[allow(unused_imports)]
 pub use session::{
