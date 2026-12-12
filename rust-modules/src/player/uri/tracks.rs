@@ -47,15 +47,22 @@
 //!   the *shape* of the answer; it never picks a service track.)
 //! * **Descriptor.** `(codec class, channels, lang)`, with `lang` trimmed and lower-cased.
 //!   Codec classes fold the two spellings (see [`codec_class`]).
-//! * **PID first (v3).** The service's `sourceInfo.audioTrackInfo` carries a PID per track
-//!   and the container side can carry the same PID. When *both* sides carry PIDs, a PID is
-//!   an exact key and wins over everything: tracks with a PID are paired by PID alone, and
-//!   descriptors only cover the tracks without one (so two otherwise-identical AAC tracks
-//!   with empty languages become `Ok` when their PIDs differ). Incoherent PID data — a PID
-//!   repeated on either side, a container PID the service never lists, an unclaimed
-//!   service PID left facing a PID-less remainder of the wrong size — is
-//!   [`TrackMapError::NoMatch`], never a guess. When only one side carries PIDs, PIDs are
-//!   ignored entirely and the descriptor rules below decide the whole list.
+//! * **PID first — only when the sets coincide (v3, as corrected in review).** The
+//!   service's `sourceInfo.audioTrackInfo` carries a PID per track. The container side
+//!   cannot carry one yet: the pinned Jellyfin schema has no PID field, so
+//!   [`ContainerTrack::pid`] is **inert until a local container probe (the flag-gated
+//!   local demux) supplies it**; the field and this phase stay so the probe drops in
+//!   without an API change. When the two sides' PID sets coincide *exactly* (same
+//!   multiset of stated PIDs, non-empty), a PID is an exact key: tracks pair by PID
+//!   alone, descriptors cover only the PID-less remainder (so two otherwise-identical
+//!   AAC tracks with empty languages become `Ok` when their PIDs differ), and every
+//!   accepted pair is still validated — a contradictory codec class, or channels the
+//!   service declares that disagree with the container's stated channels, is
+//!   [`TrackMapError::NoMatch`]. A PID repeated on either side while the sets coincide
+//!   cannot be paired injectively: also `NoMatch`. In every other case — one-sided
+//!   PIDs, differing namespaces, missing PIDs — PIDs are ignored and the descriptor
+//!   rules below decide the whole list: nothing is declined merely because the two
+//!   PID namespaces differ.
 //! * **Different lengths** -> [`TrackMapError::CountMismatch`] (both lists empty is
 //!   `Ok(vec![])`).
 //! * **Duplicate descriptors** -> [`TrackMapError::Ambiguous`], always. If any normalized
@@ -77,9 +84,10 @@
 //!   influence the answer — there is nothing to tie-break.
 //! * **Verifying the choice (v3).** After `selectTrack`, the session calls
 //!   [`verify_choice`] with the `audioInfo` list the service just sent: the entry at the
-//!   chosen index must agree on codec class, channels and language (and on PID, where
-//!   both sides state one). An index that is absent, duplicated, or holding a different
-//!   track is [`TrackMapError::NoMatch`] — the mapping's word is never taken alone.
+//!   chosen index must agree **exactly** on codec class, channels and language — no
+//!   wildcards, so a 2ch/6ch swap is caught — and on PID, where both sides state one. An
+//!   index that is absent, duplicated, or holding a different track is
+//!   [`TrackMapError::NoMatch`] — the mapping's word is never taken alone.
 //! * **DTS core vs HD.** `dca`, `DTS`, `DTS-HD`, `DTS:X` are ONE class (`Dts`): the service
 //!   spelling does not reliably distinguish core from HD, so a container holding both with
 //!   the same channels and language gives them identical descriptors — and under the
@@ -97,7 +105,8 @@
 //! module-level `allow(dead_code)` below covers the staged interval before
 //! `player::uri::session` consumes `map_tracks` — drop it then.
 
-#![allow(dead_code)] // staged pure module: session lands in another lane; tests exercise it now
+#![allow(dead_code)] // staged: player::uri::session (route lane) consumes map_tracks at
+// integration; until then only the tests call it
 
 /// One audio track as the container (the file / the server's stream record) describes it.
 ///
@@ -107,8 +116,9 @@
 pub struct ContainerTrack {
     /// Position in container order (what the plan calls the container ordinal).
     pub ordinal: i64,
-    /// The container-side track PID (`sourceInfo.audioTrackInfo`), where stated. An exact
-    /// key against the service's PID (v3); `None` leaves the track to descriptor matching.
+    /// The container-side track PID (`sourceInfo.audioTrackInfo`), where stated: an exact
+    /// key against the service's PID (v3). Inert until a local container probe supplies
+    /// it (the pinned Jellyfin schema has none); `None` leaves the track to descriptors.
     pub pid: Option<i64>,
     /// The container's spelling: `"dca"`, `"ec-3"`, `"truehd"`, `"aac"`, ...
     pub codec: String,
@@ -352,10 +362,11 @@ pub fn map_tracks<S: ServiceTrackView>(
     Ok(assignment.iter().map(|&j| service[j].index()).collect())
 }
 
-/// Pair every row with a column: by exact PID where both sides speak PID, by descriptor
-/// for the rest (module doc, "PID first"). Rows are in ordinal order, columns in service
-/// declaration order; the returned positions are relative to those lists. The two lists
-/// have equal length (the caller checked).
+/// Pair every row with a column: by exact PID when the two sides' PID sets coincide
+/// exactly, by descriptor for the rest — and by descriptor for the whole list whenever
+/// the sets do not coincide (module doc, "PID first"). Rows are in ordinal order,
+/// columns in service declaration order; the returned positions are relative to those
+/// lists. The two lists have equal length (the caller checked).
 fn assign(
     container_desc: &[Descriptor],
     service_desc: &[Descriptor],
@@ -363,15 +374,20 @@ fn assign(
     service_pids: &[Option<i64>],
 ) -> Result<Vec<usize>, TrackMapError> {
     let n = container_desc.len();
-    let both_speak_pid = container_pids.iter().any(Option::is_some)
-        && service_pids.iter().any(Option::is_some);
-    if !both_speak_pid {
-        // PIDs on at most one side: ignored entirely, descriptors decide the whole list.
+
+    // The PID phase runs only when the stated-PID multisets coincide exactly (and at
+    // least one PID is stated). Anything else — one-sided PIDs, differing namespaces —
+    // falls back to descriptors over the whole list: never `NoMatch` for that alone.
+    let mut container_set: Vec<i64> = container_pids.iter().filter_map(|p| *p).collect();
+    let mut service_set: Vec<i64> = service_pids.iter().filter_map(|p| *p).collect();
+    container_set.sort_unstable();
+    service_set.sort_unstable();
+    if container_set.is_empty() || container_set != service_set {
         return descriptor_assignment(container_desc, service_desc);
     }
 
-    // Incoherent PID data is `NoMatch`, never a guess: a PID repeated on either side, or
-    // a container PID the service does not list.
+    // The sets coincide: every container PID has exactly one service counterpart —
+    // unless a PID repeats on a side, which cannot be paired injectively by PID alone.
     if has_duplicate_pid(container_pids) || has_duplicate_pid(service_pids) {
         return Err(TrackMapError::NoMatch);
     }
@@ -381,18 +397,26 @@ fn assign(
             let col = (0..n)
                 .find(|&j| service_pids[j] == Some(*pid))
                 .ok_or(TrackMapError::NoMatch)?;
+            // An accepted PID pair is still validated: the codec class must agree, and
+            // so must the channels where the service declares them (`0` = undeclared)
+            // and the container states them. Language is not checked here — the PID is
+            // the identity; `verify_choice` checks the descriptor exactly afterwards.
+            if container_desc[row].codec != service_desc[col].codec {
+                return Err(TrackMapError::NoMatch);
+            }
+            let want_ch = container_desc[row].channels;
+            let got_ch = service_desc[col].channels;
+            if got_ch != 0 && want_ch != 0 && want_ch != got_ch {
+                return Err(TrackMapError::NoMatch);
+            }
             assignment[row] = col;
         }
     }
 
-    // The PID-less remainder on both sides goes through the descriptor rules. A service
-    // track with an unclaimed PID is not a descriptor candidate (it has an identity the
-    // container never asked for), so a size mismatch here is incoherent input: `NoMatch`.
+    // The PID-less remainder on both sides goes through the descriptor rules. (Sizes
+    // necessarily match: the PID counts coincide, as just checked.)
     let rest_rows: Vec<usize> = (0..n).filter(|&i| container_pids[i].is_none()).collect();
     let rest_cols: Vec<usize> = (0..n).filter(|&j| service_pids[j].is_none()).collect();
-    if rest_rows.len() != rest_cols.len() {
-        return Err(TrackMapError::NoMatch);
-    }
     let container_rest: Vec<Descriptor> =
         rest_rows.iter().map(|&i| container_desc[i].clone()).collect();
     let service_rest: Vec<Descriptor> =
@@ -470,10 +494,12 @@ fn descriptor_assignment(
 
 /// Verify a `selectTrack` choice against the `audioInfo` the service reports (v3): the
 /// entry whose [`ServiceTrackView::index`] is `chosen_service` must agree with `expect`
-/// on codec class, channels and language — and on PID, where both sides state one.
-/// Matching PID with a different codec (the container side misdescribes the track) is a
-/// refusal, as is an absent or duplicated index. Every refusal is
-/// [`TrackMapError::NoMatch`]: this index does not hold the expected track.
+/// on codec class, channels and language — **exactly**, with none of the mapping's
+/// wildcards (an unstated channel count or language on either side is a disagreement,
+/// not a pass; this is the check that exposes a 2ch/6ch swap) — and on PID, where both
+/// sides state one. Matching PID with a different codec (the container side
+/// misdescribes the track) is a refusal, as is an absent or duplicated index. Every
+/// refusal is [`TrackMapError::NoMatch`]: this index does not hold the expected track.
 pub fn verify_choice<S: ServiceTrackView>(
     service: &[S],
     chosen_service: i64,
@@ -506,7 +532,9 @@ pub fn verify_choice<S: ServiceTrackView>(
         channels: track.channels(),
         lang: normalize_lang(track.lang()),
     };
-    if want.compatible(&got) {
+    // Exact agreement, no wildcards: `0` channels and empty language must match
+    // literally, or the index is holding a different track than the one asked for.
+    if want.codec == got.codec && want.channels == got.channels && want.lang == got.lang {
         Ok(())
     } else {
         Err(TrackMapError::NoMatch)
@@ -1079,10 +1107,10 @@ mod tests {
         assert_eq!(map_tracks(&container, &service), Ok(vec![1, 0]));
     }
 
-    /// A PID stated twice on the service side is incoherent input, not a tie to break:
-    /// `NoMatch`.
+    /// A PID stated twice on the service side: the sets do not coincide, so PIDs are
+    /// ignored and descriptors decide the whole list (distinct languages -> forced).
     #[test]
-    fn duplicate_service_pid_is_no_match() {
+    fn duplicate_service_pid_falls_back_to_descriptors() {
         let container = [
             ct_pid(0, "aac", 2, "ita", 256),
             ct_pid(1, "aac", 2, "eng", 257),
@@ -1091,13 +1119,13 @@ mod tests {
             svc_pid(0, "AAC", 2, "ita", 256),
             svc_pid(1, "AAC", 2, "eng", 256),
         ];
-        assert_eq!(map_tracks(&container, &service), Err(TrackMapError::NoMatch));
+        assert_eq!(map_tracks(&container, &service), Ok(vec![0, 1]));
     }
 
-    /// Both sides speak PID, but a container PID is absent from the service list: the
-    /// PID tracks do not fall back to descriptors, so `NoMatch`.
+    /// A container PID the service never lists: the sets differ, so no `NoMatch` for
+    /// that alone — descriptors decide the whole list.
     #[test]
-    fn unmatched_container_pid_is_no_match() {
+    fn mismatched_pid_sets_fall_back_to_descriptors() {
         let container = [
             ct_pid(0, "aac", 2, "ita", 256),
             ct_pid(1, "aac", 2, "eng", 257),
@@ -1106,7 +1134,7 @@ mod tests {
             svc_pid(0, "AAC", 2, "ita", 256),
             svc_pid(1, "AAC", 2, "eng", 999),
         ];
-        assert_eq!(map_tracks(&container, &service), Err(TrackMapError::NoMatch));
+        assert_eq!(map_tracks(&container, &service), Ok(vec![0, 1]));
     }
 
     /// Mixed lists: the PID track is paired by PID, the PID-less remainder by
@@ -1148,5 +1176,81 @@ mod tests {
             verify_choice(&service, 42, &expect),
             Err(TrackMapError::NoMatch)
         );
+    }
+
+    /// verify_choice is exact: a 2ch/6ch swap (the case it exists for) and an unstated
+    /// language are both refusals, not wildcard passes.
+    #[test]
+    fn verify_choice_rejects_channel_and_lang_swap() {
+        let expect = ct(0, "aac", 2, "eng");
+        let swapped = [svc(0, "AAC", 6, "eng")];
+        assert_eq!(
+            verify_choice(&swapped, 0, &expect),
+            Err(TrackMapError::NoMatch)
+        );
+        let unstated = [svc(0, "AAC", 2, "")];
+        assert_eq!(
+            verify_choice(&unstated, 0, &expect),
+            Err(TrackMapError::NoMatch)
+        );
+    }
+
+    /// Sets coincide, so the PID pair is accepted for pairing — then validated: equal
+    /// PID, contradictory codec -> `NoMatch`.
+    #[test]
+    fn pid_pair_with_contradictory_codec_is_no_match() {
+        let container = [ct_pid(0, "aac", 2, "eng", 5)];
+        let service = [svc_pid(0, "MP3", 2, "eng", 5)];
+        assert_eq!(map_tracks(&container, &service), Err(TrackMapError::NoMatch));
+    }
+
+    /// Sets coincide; channels the service declares (non-zero) disagree with the
+    /// container's stated channels -> `NoMatch`. Undeclared service channels (`0`)
+    /// cannot contradict, so the same pair passes.
+    #[test]
+    fn pid_pair_with_discordant_channels_is_no_match() {
+        let container = [ct_pid(0, "aac", 6, "eng", 5)];
+        let service = [svc_pid(0, "AAC", 2, "eng", 5)];
+        assert_eq!(map_tracks(&container, &service), Err(TrackMapError::NoMatch));
+        let undeclared = [svc_pid(0, "AAC", 0, "eng", 5)];
+        assert_eq!(map_tracks(&container, &undeclared), Ok(vec![0]));
+    }
+
+    /// Negative service indices and PIDs are plain values: matched exactly like
+    /// positive ones, returned as-is.
+    #[test]
+    fn negative_index_and_pid_are_plain_values() {
+        let container = [ct_pid(0, "aac", 2, "eng", -7)];
+        let service = [svc_pid(-3, "AAC", 2, "eng", -7)];
+        assert_eq!(map_tracks(&container, &service), Ok(vec![-3]));
+    }
+
+    /// Anti-mutant (greedy first-fit): row 0's wildcards match service track 0 first,
+    /// but only yielding it to the constrained row 1 completes the assignment. A
+    /// first-fit walk returns `NoMatch` here; the augmenting-path match finds `Ok`.
+    #[test]
+    fn wildcard_first_row_must_yield_constrained_row() {
+        let container = [ct(0, "aac", 0, ""), ct(1, "aac", 6, "eng")];
+        let service = [svc(0, "AAC", 6, "eng"), svc(1, "AAC", 2, "fra")];
+        assert_eq!(map_tracks(&container, &service), Ok(vec![1, 0]));
+    }
+
+    /// Anti-mutant (non-recursive augment): rows 0-2 need the augmenting chain
+    /// R2->{S0} steals R1's column, R1 moves to S2, R0 keeps S1. Without recursive
+    /// reassignment Kuhn stalls at row 2 and returns `NoMatch`; the unique perfect
+    /// assignment is `[1, 2, 0]`.
+    #[test]
+    fn augmenting_path_reassigns_two_rows() {
+        let container = [
+            ct(0, "aac", 2, ""),
+            ct(1, "aac", 0, "eng"),
+            ct(2, "aac", 2, "eng"),
+        ];
+        let service = [
+            svc(0, "AAC", 2, "eng"),
+            svc(1, "AAC", 2, "fra"),
+            svc(2, "AAC", 6, "eng"),
+        ];
+        assert_eq!(map_tracks(&container, &service), Ok(vec![1, 2, 0]));
     }
 }
