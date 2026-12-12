@@ -87,16 +87,20 @@
 //! re-anchors cue times after a seek ("due" is start-inclusive, end-exclusive,
 //! overlaps included).
 //!
-//! **Clock contract (plan v2 §7).** Nothing here assumes a continuous clock.
-//! `UriClock` (another lane) *samples* the service `currentTime`: it
-//! interpolates between samples only up to a ceiling, freezes on pause,
-//! buffering and seek, and re-anchors on `seekDone` plus the first
-//! `currentTime` after it; when the anchor moves, the already-rendered frame
-//! is invalidated and the next poll draws at the new instant. [`cues_at`]
-//! takes one such sampled instant and answers for that instant alone — a
-//! jump between two polls (a seek landing) is just two independent answers,
-//! never an interpolation across the jump. That is why there is no clock
-//! type in this module: the sampled `u64` is the whole interface.
+//! **Clock contract (plan v2 §7, v3 §2).** Nothing here assumes a continuous
+//! clock. `UriClock` (another lane) *samples* the service `currentTime` and
+//! interpolates between samples only up to its staleness ceiling (~2 s in
+//! v3, after which it freezes and logs — never free-runs), freezes on pause,
+//! buffering and seek, and re-anchors through epochs: on seek every sample
+//! received before the attributed `seekDone` is discarded and the floor
+//! resets there; when the anchor/epoch moves, the already-rendered frame is
+//! invalidated and the next poll draws at the new instant. (Reporting to
+//! Jellyfin uses the last *confirmed* sample, never the interpolated one —
+//! that distinction is the clock lane's; the renderer polls playhead samples.)
+//! [`cues_at`] takes one such sampled instant and answers for that instant
+//! alone — a jump between two polls (a seek landing) is just two independent
+//! answers, never an interpolation across the jump. That is why there is no
+//! clock type in this module: the sampled `u64` is the whole interface.
 //!
 //! Integration note: `player/uri/mod.rs` (this lane) declares this module; the
 //! module-level `allow(dead_code)` covers the staged interval before the URI
