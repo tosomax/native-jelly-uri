@@ -163,9 +163,9 @@ mod tests {
             self.id = Some("win-fake".into());
             self.id.clone()
         }
-        fn place(&mut self, _mt: &MainThread, _coded: Option<(u32, u32)>) -> i32 {
+        fn place(&mut self, _mt: &MainThread, coded: Option<(u32, u32)>) -> i32 {
             self.placed.push(placement(coded));
-            true
+            1
         }
         fn release(&mut self, _mt: &MainThread) {
             self.id = None;

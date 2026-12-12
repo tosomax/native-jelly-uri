@@ -205,7 +205,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             window,
             window_id: None,
             window_live: false,
-            clock: UriClock::new(),
+            clock: Clock::new(),
             state: SessionState::Idle,
             paused: false,
             begin_ms: 0,
