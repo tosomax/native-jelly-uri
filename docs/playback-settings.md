@@ -56,19 +56,63 @@ Without HBR, or with *Dolby TrueHD to receiver* off, TrueHD keeps the on-TV AC-3
 **dts_restore_plus on newer TVs (issue #50, unverified).** On the webOS 25/26 sets it targets,
 [dts_restore_plus](https://github.com/josippapez/dts_restore_plus) adds its own DTS decoder to LG's
 GStreamer pipeline and binds its own `/etc/gst/gstcool.conf`, which names its decoder switch
-`adecswitch`. `devcaps::dts_restore_active` detects that line and the boot log says so. LG's own DTS
-decoders stay ranked 0 there, so without more the app still converts DTS on the server. Whether
-dts_restore_plus's decoder also serves this app's buffer-stream feed (and not only LG's own player)
-has not been seen on a set, so the app keeps DTS for it only under the `dtsrestore` developer trigger
-(`/tmp/nativejelly-dtsrestore`, a debug build). A set whose own DTS decoder LG ranks in, such as the
-C3 on webOS 11.2 (`dts_audiodec=290`), is unaffected.
+`adecswitch`. `devcaps::dts_restore_active` detects that line (rank > 0). LG's own DTS decoders stay
+ranked 0 there, so the boot caps withdraw DTS as before — but per play attempt, when the patch is
+detected **and** *DTS to receiver* is on, the DTS row is kept (`devcaps::dts_restore_trusted` in
+`effective_caps`). **No developer trigger is needed for that.** The check is deliberately
+**fail-open**: the only evidence is the `adecswitch > 0` line itself, which cannot prove the
+decoder plugin loaded — a partial patch (decoder absent, plugin not loaded, stale conf) keeps the
+row, the server does not convert, and the track can play **silently**, with no Load refusal for
+the open recovery to act on. That risk is the accepted opt-in of the setting (its copy warns the
+track can go silent; turn it off for the server conversion), and there is no extra gate. It stays
+diagnosable in one line: the first DTS play of a run logs
+`audio: dts_restore detected=yes trusting=yes evidence=gstcool adecswitch>0 route=<chosen>`, and
+`effective_caps` logs the same trust marker when its answer changes. The old `dtsrestore` trigger
+(`/tmp/nativejelly-dtsrestore`, a debug build) is now the inverse override: arming it disarms the
+trust on a set where the patch misbehaves in this app's feed. Whether dts_restore_plus's decoder
+also serves this app's buffer-stream feed (and not only LG's own player) has not been seen on a
+set, so on webOS 25 the core below remains experimental and unverified. **Acceptance is never the
+receiver's display**: many receivers label only DTS:X / Dolby Atmos and show nothing at all for a
+DTS core or DTS-HD MA, so an unchanged display is expected even when the bitstream is correct.
+Read the outcome instead from (a) the app's log lines (`audio: dts_restore … route=…`,
+`audio: dts markers …`, `audio: core iec61937 on webos 25 (unverified)`), (b) the patch markers
+themselves, and (c) the TV-side kernel route (`cat /proc/lgtv-driver/audio/sndout` during
+playback: `[ARC] OutputCodec=Pass-Through` is the bypass; a codec name such as `PCM` means LG's
+mixer/encoder feeds ARC instead, which would re-encode the carrier). Native Jelly makes **no**
+decision from the receiver's declared format list (EDID/SAD): admission reads only the setting
+and the sound-output destination, and the engine only the fresh output — a soundbar that
+declares no DTS-HD (e.g. a Samsung HW-Q70T, which plays DTS:X regardless) is neither converted
+nor switched off by us. The one place that list decides anything is the patch's own watcher:
+without its *My receiver plays DTS-HD anyway* switch (`rx-plays-dtshd`) it writes `decode-dts`
+and the patch decodes DTS on the TV; with the switch it leaves DTS to the receiver. Every DTS
+play start logs those markers with the same route verdict as `tools/dts-verify.sh`
+(`audio: dts markers decode=yes|no|unknown rx-plays-dtshd=yes|no|unknown
+dts_route=bitstream|decode|default|unknown`; `unknown` when the jailed app cannot read them) —
+reported, never acted on. The owner's recorded configuration (docs/verify-passthrough.md:
+DTS Enabler, *Sound to your receiver = DTS-HD and TrueHD*, *My receiver plays DTS-HD anyway*
+**on**, *Send decoded sound as 5.1 PCM* **off**, HW-Q70T on eARC) therefore expects
+`dts_route=bitstream`: on that set a `decode-dts` marker is an **anomaly to report** (switch or
+watcher state), not an expected state — and our `PCM`-declared core cannot be decoded by the
+patch either way, since `adecswitch`'s sink caps carry no `audio/x-raw` (see the
+`with_iec_pcm_info` comment in `player/engine.rs`). A set whose own DTS decoder LG ranks in, such
+as the C3 on webOS 11.2
+(`dts_audiodec=290`), is unaffected either way.
 
 **The PCM core.** The app packs each 48 kHz DTS core frame into an IEC 61937 burst (as FFmpeg's
 `spdif` muxer does) and declares the stream `PCM` with `pcmInfo` S16LE stereo 48 (kHz). LG allocates
-a PCM decoder instead, and a receiver set to passthrough sees DTS. Only the 5.1 core is sent, so the
-receiver shows DTS, not DTS-HD MA. A core that does not fit the burst period (1536 kb/s at 512
+a PCM decoder instead, and a receiver set to passthrough receives the untouched core — whether
+its display labels that `DTS` depends on the receiver (many show nothing for a core or DTS-HD
+MA; see the acceptance note above), never on whether the bursts arrived. Only the 5.1 core is
+sent, never the DTS-HD MA extension. A core that does not fit the burst period (1536 kb/s at 512
 samples per frame needs 2044 of 2040 bytes) is refused before any audio is fed, so the open recovery
-converts it on the server.
+converts it on the server. On webOS 25 this core is the only DTS route (the DD+ carrier stays gated
+on webOS 6 in `es_carrier::firmware_measured`) and it is unverified there: the armed log line reads
+`audio: core iec61937 on webos 25 (unverified)`, and the `/tmp/nativejelly-nocore25` developer
+trigger disarms it on that major alone, leaving the declaration as plain `DTS` for the open
+recovery to convert if LG refuses it. That trigger exists **only in development builds** — without
+`devtriggers`, `devtrig::flag` is `false` at compile time, so it is not a user escape hatch and
+release builds cannot be disarmed with it; for a user, turning *DTS to receiver* off is the way
+to stop this route.
 
 **The DD+ carrier** (`player/es_carrier.rs`). LG's own audio library (liblxa, with libkadaptor and
 libpf) runs inside this process, and for a Dolby Digital Plus title it packs each E-AC-3 frame into

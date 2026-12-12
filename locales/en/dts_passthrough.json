@@ -4,7 +4,7 @@
     "description": "Playback preference title: send DTS audio unchanged to an external receiver."
   },
   "settings.playback.dts_passthrough.copy": {
-    "value": "Send DTS soundtracks unchanged to an AV receiver or soundbar, which decodes them. On HDMI eARC/ARC, DTS-HD MA travels inside the TV's Dolby Digital Plus pass-through; DTS:X and high-bitrate DTS-HD MA also need HBR support, which the Atmos, TrueHD and DTS:X setting below can add on a rooted TV. Otherwise, and on optical, DTS plays as its 5.1 core. Leave it off if your receiver does not decode DTS. Used only while the TV's sound goes to that output; set Digital Sound Output to Pass Through.",
+    "value": "Send DTS soundtracks unchanged to an AV receiver or soundbar, which decodes them. On HDMI eARC/ARC, DTS-HD MA travels inside the TV's Dolby Digital Plus pass-through; DTS:X and high-bitrate DTS-HD MA also need HBR support, which the Atmos, TrueHD and DTS:X setting below can add on a rooted TV. Otherwise, and on optical, DTS plays as its 5.1 core. Leave it off if your receiver does not decode DTS. Used only while the TV's sound goes to that output; set Digital Sound Output to Pass Through. On a rooted TV with the dts_restore_plus patch detected, DTS stays admitted with this on and no extra switch; that detection reads only the patch's configuration line, so if the patch is not actually working the DTS track can play silently — turn this setting off if DTS goes silent.",
     "description": "Playback preference explanation."
   },
   "settings.playback.truehd_passthrough": {

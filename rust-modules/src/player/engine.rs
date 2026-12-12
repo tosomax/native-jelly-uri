@@ -1151,11 +1151,46 @@ fn receiver_ready(wanted: bool, what: &str) -> bool {
     ready
 }
 
+/// The webOS major on which the DTS **core** route (IEC 61937 bursts declared `PCM`, packed by
+/// `ff::dts_iec61937`) is unverified on a television: webOS 25. There the HD carrier above is
+/// never armed — `es_carrier::available` stays gated on the measured webOS 6 — so the core is
+/// the only DTS-to-receiver route, and the one dts_restore_plus's webOS 25 notes describe
+/// (LG passes that PCM to ARC/eARC/optical unchanged under Digital Sound Output Pass Through
+/// or Auto). Nothing about the webOS 25 pipeline's acceptance of a `PCM` declaration has been
+/// measured here; the log line at the decision names the route so a device run can settle it.
+const CORE_UNVERIFIED_MAJOR: u32 = 25;
+
+/// Pure: is `major` the firmware whose DTS core route is unverified?
+fn core_unverified(major: u32) -> bool {
+    major == CORE_UNVERIFIED_MAJOR
+}
+
+/// Pure: may the DTS core be armed on `major` when the `nocore25` developer trigger is armed?
+/// Every major but the unverified one keeps today's behaviour (the trigger is a webOS 25
+/// kill switch only); on webOS 25 the trigger disarms the core, and the declaration falls
+/// back to plain `DTS` — which the open recovery then converts on the server if LG refuses
+/// it, exactly as it treats a refused native DTS today.
+fn core_allowed(major: u32, core25_disabled: bool) -> bool {
+    !core_unverified(major) || !core25_disabled
+}
+
 /// The `PCM` declaration DTS passthrough uses: LG's 2-channel 48 kHz S16 input, the one PCM shape
 /// libpf's tables name (`LUT_ChannelModeType` stops at stereo, `LUT_SampleRateType` at 48 kHz) and
 /// the IEC 61937 carrier of a DTS core. Declared as `DTS`, the C1 (webOS 6) refuses the Load with
 /// `601 Resource Allocation Error`. `sampleRate` is in kilohertz, the unit libpf matches it in.
 /// Spliced at the `provider` anchor like [`with_opus_info`]; any other declaration is unchanged.
+///
+/// Why the patched LG graph cannot swallow this stream (the premise for the core coexisting
+/// with dts_restore_plus in HD mode): the patch's `adecswitch` bin lists only compressed-codec
+/// sink caps (`audio/x-ac3|eac3|true-hd|mlp|dts|private1-dts|x-unknown,A_DTS` — no
+/// `audio/x-raw`; `gstadecswitch.c` sink template in dts_restore_plus) and its factory lookup
+/// returns `NULL` for anything else, so a `PCM`-declared, `audio/x-raw` feed can never enter
+/// `adecswitch`/`dtsdec` — `decode-dts` governs DTS-declared streams in LG's own pipelines, not
+/// this declaration. The watcher only observes the sound output (it writes
+/// `/run/dts25/sound-output`; `init_dts25.sh` contains no output-setting call), so the remaining
+/// shared state is the kernel route itself — which is why acceptance reads `sndout`
+/// (docs/verify-passthrough.md), not the patch graph. `multich` (decoded 5.1 PCM) is off in the
+/// owner's recorded configuration and this declaration is stereo regardless.
 fn with_iec_pcm_info(p: &str, audio: &str) -> String {
     if audio != "PCM" {
         return p.to_string();
@@ -1722,14 +1757,59 @@ fn start_bufferfeed_inner(
                 log(&format!("start_bufferfeed: {codec} audio is converted to AC3 on the television"));
             }
             dts_iec = ac == "DTS" && receiver_ready(caps.dts_passthrough, "DTS");
+            // WebOS 25: the core is the only DTS route there (the carrier below is never
+            // available on that major), so it is armed as on any other set — but it is
+            // unverified on that firmware, and the `nocore25` developer trigger disarms it
+            // if it breaks on a set, without touching the owner's `DTS to receiver` setting
+            // or any other major's behaviour. That trigger is a DEVELOPMENT instrument
+            // only: without the `devtriggers` feature `devtrig::flag` is `false` at compile
+            // time, so a release build cannot be disarmed this way — it is not a user escape
+            // hatch, and the user-facing way to stop this route is the setting itself.
+            let major = nj_platform::tv::device::info().major;
+            if dts_iec && !core_allowed(major, nj_base::devtrig::flag("nocore25")) {
+                dts_iec = false;
+                #[cfg(feature = "devtriggers")]
+                log("start_bufferfeed: DTS core on webOS 25 disabled by /tmp/nativejelly-nocore25");
+            }
             // Lossless audio: DTS-HD over the DD+ carrier (es_carrier) replaces the PCM core carrier;
             // `pump` falls back to the core if LG's DD+ route turns out not to be in pass-through.
             let carrier = dts_iec && crate::player::es_carrier::available();
             let hbr = if truehd { true } else { crate::player::es_carrier::set_on(carrier) };
             if carrier {
                 log(&format!("start_bufferfeed: DTS-HD over the DD+ pass-through carrier ({})", if hbr { "HBR" } else { "192 kHz" }));
+            } else if dts_iec && core_unverified(major) {
+                log("audio: core iec61937 on webos 25 (unverified)");
             }
+            let dts_play = ac == "DTS";
             let ac = if carrier || truehd { "AC3 PLUS" } else if dts_iec { "PCM" } else { ac };
+            // First DTS play of this run on a set where dts_restore_plus was detected: name
+            // the route chosen and the evidence the trust rested on, in one line — a silent
+            // track from a partial patch (fail-open, `devcaps::dts_restore_trusted`) is
+            // diagnosable from this line alone.
+            if dts_play && nj_platform::devcaps::dts_restore_detected() {
+                static DTS_RESTORE_ROUTE_LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !DTS_RESTORE_ROUTE_LOGGED.swap(true, Ordering::AcqRel) {
+                    let route = if carrier {
+                        "ddplus-carrier"
+                    } else if dts_iec {
+                        "pcm-core"
+                    } else {
+                        "dts-declared"
+                    };
+                    log(&format!(
+                        "audio: dts_restore detected=yes trusting={} evidence=gstcool adecswitch>0 route={route}",
+                        if nj_platform::devcaps::dts_restore_trusted_now() { "yes" } else { "no" }
+                    ));
+                }
+                // The patch's own per-receiver markers at this play start (see
+                // `devcaps::dts_markers`): reported, never acted on — with a receiver that
+                // declares no DTS-HD (e.g. a HW-Q70T) `decode=yes` means the patch decodes
+                // DTS on the TV unless `rx-plays-dtshd` is also yes. Read every DTS start,
+                // not latched with the route line above: the watcher can flip them between
+                // plays when the receiver or its switch changes.
+                log(&nj_platform::devcaps::dts_markers_line());
+            }
             SHARED.dg_load_a.store(diagnostic, Ordering::Relaxed);
             audio_declared = ac;
             // The sink envelope — `adaptiveStreaming`'s maxWidth/maxHeight/maxFrameRate — used
@@ -6080,6 +6160,26 @@ mod sink_envelope_tests {
         let off = nj_platform::devcaps::Caps::assumed();
         assert!(!receiver_ready(off.dts_passthrough, "DTS"), "never without the setting in the attempt's caps");
         assert!(!receiver_ready(off.truehd_passthrough, "TrueHD"), "never without the setting in the attempt's caps");
+    }
+
+    #[test]
+    fn the_webos25_core_is_unverified_and_only_its_kill_switch_disarms_it() {
+        // The unverified-core major is webOS 25 alone.
+        assert!(core_unverified(25), "webOS 25: the core there is unverified");
+        for major in [0, 3, 4, 5, 6, 7, 10, 11, 24, 26] {
+            assert!(!core_unverified(major), "webOS {major}: not the unverified-core firmware");
+        }
+        // Without the trigger the core is armed on webOS 25, as on every other major: the
+        // HD carrier gate (`es_carrier::firmware_measured`, webOS 6 only) was never what
+        // stood in front of the PCM core route.
+        assert!(core_allowed(25, false), "webOS 25 without the trigger arms the core");
+        // The `nocore25` trigger disarms it on webOS 25 alone…
+        assert!(!core_allowed(25, true), "webOS 25 with the trigger disarms the core");
+        // …and changes nothing anywhere else, the carrier's measured webOS 6 included.
+        for major in [0, 4, 5, 6, 10, 11, 24, 26] {
+            assert!(core_allowed(major, true), "webOS {major}: the trigger is not its kill switch");
+            assert!(core_allowed(major, false), "webOS {major}: core behaviour unchanged");
+        }
     }
 
     #[test]
