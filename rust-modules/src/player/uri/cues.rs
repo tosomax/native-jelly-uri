@@ -1,0 +1,875 @@
+//! Subtitle cue source for URI plays: which track the app can transport to its own
+//! renderer, and (for the textual path) lightweight parsers to test timing and text.
+//!
+//! In a URI play the television's pipeline decodes the video, so the app's subtitle
+//! renderer — which already exists and is not rewritten here — cannot ride the
+//! buffer-feed demuxer any more. It needs two things instead:
+//!
+//! * **the selected track's content**, planned by [`plan`]: a server URL the app
+//!   fetches (the existing `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/0/Stream.{fmt}`
+//!   endpoint, the same shape `jf::convert::stream` builds for sidecars and
+//!   `jf::api::sidecar_subtitle` fetches), or the bitmap path for image subtitles; and
+//! * **the playback time**, which the renderer takes from `UriClock` (service
+//!   `currentTime` interpolated with the monotonic clock, re-anchored after a seek)
+//!   in another lane's module. The ASS renderer keeps its current interface; only
+//!   the source of the playhead changes.
+//!
+//! This module is pure: no network, no clock, no I/O. [`plan`] decides over the
+//! minimal [`JfStream`] view below (the same seam style as the audio lane's
+//! `ContainerTrack`); the session adapts `jf::models::MediaStream` rows into it
+//! next to `uri/mod.rs`, so this file names no `jf` type and touches no `jf` file.
+//! Fetching the planned URL stays with the session, through the existing client
+//! helpers; a fetch the server refuses there is the session's `ServerRefused`,
+//! exactly as a planned refusal here is.
+//!
+//! ## Transport rules ([`plan`])
+//!
+//! * Text tracks are asked of the server in the format the renderer draws best:
+//!   ASS/SSA sources as `Stream.ass` (libass keeps the authored styling), every
+//!   other text source (subrip/srt/webvtt and any codec the server itself marks
+//!   text) as `Stream.srt` — the same preference `jf::api::sidecar_subtitle`
+//!   applies to sidecars. A server delivery URL already on this server wins over a
+//!   constructed path, with its extension rewritten to the chosen format and its
+//!   query (the `api_key` the server appends) dropped, mirroring
+//!   `jf::playback::subtitle_delivery`: the fetch carries the request header.
+//! * A remote delivery URL (the source's own file, not a server path) cannot be
+//!   fetched that way: [`CueError::ExternalUnavailable`].
+//! * Image tracks (PGS/VobSub/DVB) plan onto the bitmap path
+//!   ([`CueSource::Bitmap`]) with the same endpoint shape; the existing bitmap
+//!   renderer/decoder consumes them over the video plane as it does on the feed.
+//! * The server's own verdict for this play is honoured before any URL is built:
+//!   `Drop` and `Encode` (burned — a URI play shows the original file, so no burn
+//!   exists to draw) are [`CueError::ServerRefused`]; `Hls` is
+//!   [`CueError::FormatUnsupported`]. TTML is unsupported outright: it is the
+//!   format the feed path already refuses to draw (`jf::playback` tests), and this
+//!   lane does not ask the server to convert it behind the renderer's back.
+//! * An embedded text track the server cannot deliver externally
+//!   (`supports_external_stream` false, no usable delivery URL) is
+//!   [`CueError::ExternalUnavailable`]: extracting it by demuxing only that stream
+//!   from the direct-play file is a session decision with its own second
+//!   connection, and [`plan`] refuses explicitly rather than inventing a file URL
+//!   inside a server-endpoint plan.
+//! * No selection (`SubtitleSelection::Off`), a selected index that is absent or
+//!   is not a subtitle stream, and unusable item/source ids are all
+//!   `ExternalUnavailable`. There is deliberately no "Ok, no subtitles" plan: the
+//!   session calls [`plan`] only when a subtitle is on, and an `Err` here is the
+//!   plan's instruction to hand the play to the feed path rather than play it
+//!   silently without the subtitle the viewer asked for (plan, "Subtitles").
+//!
+//! ## The textual path ([`parse_srt`], [`parse_ass_dialogue`], [`cues_at`], [`rebase_after_seek`])
+//!
+//! These are deliberately lightweight: enough to test cue timing/text and to draw
+//! plain text if libass is ever unavailable. They do not replace libass in the
+//! renderer — no styling, positioning, fonts or animation survives them (ASS
+//! override blocks are dropped, `\N` becomes a newline). The ASS path reads
+//! `UriClock` directly; [`cues_at`] and [`rebase_after_seek`] serve the textual
+//! and bitmap paths, where the renderer asks "what is due at this playhead" and
+//! re-anchors cue times after a seek ("due" is start-inclusive, end-exclusive,
+//! overlaps included).
+//!
+//! Integration note: `player/uri/mod.rs` (this lane) declares this module; the
+//! module-level `allow(dead_code)` covers the staged interval before the URI
+//! session consumes `plan` — drop it then.
+
+#![allow(dead_code)] // staged pure module: the URI session lands in another lane; tests exercise it now
+
+/// One media stream as the URI subtitle planner needs it — the fields of
+/// `jf::models::MediaStream` this lane reads, nothing more. The session builds
+/// these from the PlaybackInfo answer's streams for the chosen media source.
+///
+/// `item_id`/`media_source_id` repeat on every stream of the source because
+/// [`plan`]'s agreed signature takes only the streams and the selection; the
+/// adapter copies the same pair onto each row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JfStream {
+    /// Container stream index (`MediaStream.Index`) — what the server's subtitle
+    /// endpoint and the renderer's track identity both name.
+    pub index: i64,
+    /// The server's kind spelling: `"Video" | "Audio" | "Subtitle" | …`.
+    /// [`plan`] only ever selects `"Subtitle"` rows.
+    pub kind: String,
+    /// The server's codec spelling: `"ass"`, `"ssa"`, `"subrip"`, `"webvtt"`,
+    /// `"pgssub"`, `"dvdsub"`, `"dvbsub"`, `"ttml"`, …
+    pub codec: String,
+    /// Language tag as stated (`"eng"`, …); empty when the server does not say.
+    pub language: String,
+    /// True for a sidecar file delivered beside the media, false for a stream
+    /// embedded in the container.
+    pub is_external: bool,
+    /// The server's own verdict that the codec is text (`IsTextSubtitleStream`).
+    /// A codec this lane does not name but the server marks text is asked of the
+    /// server as SRT (see the module doc); a codec the server marks non-text and
+    /// this lane does not name is unsupported.
+    pub is_text: bool,
+    /// Whether the server can deliver this stream as an external file
+    /// (`SupportsExternalStream`) — the extraction route [`plan`] builds URLs for.
+    pub supports_external_stream: bool,
+    /// How a PlaybackInfo answer delivers this subtitle to the play it negotiated:
+    /// `External | Embed | Encode | Hls | Drop`; `None` when the server states no
+    /// method (an ordinary media-source record).
+    pub delivery_method: Option<String>,
+    /// With `External`: where the file is — a server path (possibly carrying the
+    /// `api_key` query the server appends) or a remote source's own URL.
+    pub delivery_url: Option<String>,
+    /// The item this stream belongs to (Jellyfin GUID, dashed or not).
+    pub item_id: String,
+    /// The media source this stream belongs to (Jellyfin GUID, dashed or not).
+    pub media_source_id: String,
+}
+
+/// The viewer's subtitle choice for a URI play, in container stream indexes
+/// (the same identity the feed path's track selection uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleSelection {
+    /// No subtitle. [`plan`] answers [`CueError::ExternalUnavailable`] for this:
+    /// there is no cue source to plan, and the session must not call [`plan`] at
+    /// all when subtitles are off.
+    Off,
+    /// The subtitle stream with this container index.
+    Stream(i64),
+}
+
+/// An image-subtitle format: no text form exists, so the cue source is the
+/// existing bitmap path (the renderer's PGS/VobSub decoder over the video plane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitmapFormat {
+    /// Blu-ray PGS (`pgssub`).
+    Pgs,
+    /// DVD VobSub (`dvdsub`).
+    VobSub,
+    /// DVB subtitle (`dvbsub`).
+    Dvb,
+}
+
+impl BitmapFormat {
+    /// The extension the subtitle endpoint is asked for, in the app's spelling
+    /// (`jf::convert::codec`: `pgssub → pgs`, `dvdsub → vobsub`).
+    fn extension(self) -> &'static str {
+        match self {
+            BitmapFormat::Pgs => "pgs",
+            BitmapFormat::VobSub => "vobsub",
+            BitmapFormat::Dvb => "dvbsub",
+        }
+    }
+}
+
+/// Where the selected subtitle's content comes from, for the URI play's renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CueSource {
+    /// Authored ASS (or an SSA source asked of the server as ASS): fetch `url`
+    /// and feed it to the existing libass path, headers and fonts intact.
+    Ass {
+        /// Server path on the playback origin (`/Videos/…/Stream.ass`); the
+        /// session resolves it against the origin and fetches it through the
+        /// existing client (which carries the credential header).
+        url: String,
+    },
+    /// Plain text asked of the server as SubRip: fetch `url`; draw it through
+    /// the text path (`parse_srt` here covers its timing/text; the renderer's
+    /// own text path keeps its synthesized styles).
+    Srt {
+        /// Server path on the playback origin (`/Videos/…/Stream.srt`).
+        url: String,
+    },
+    /// An image subtitle: the bitmap path consumes `url`'s stream (demuxed for
+    /// the existing decoder) and draws it over the video plane.
+    Bitmap {
+        /// Server path on the playback origin (`/Videos/…/Stream.{ext}`).
+        url: String,
+        /// Which decoder/canvas the bitmap path should expect.
+        format: BitmapFormat,
+    },
+}
+
+/// The plan for one selected subtitle: its transportable source, and the stream
+/// identity the renderer and the diagnostics keep naming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitlePlan {
+    /// The content source the session fetches/demuxes for the renderer.
+    pub source: CueSource,
+    /// Container index of the selected subtitle stream.
+    pub stream_index: i64,
+    /// Language tag as the server stated it; empty when it did not say.
+    pub lang: String,
+}
+
+/// Why the selected subtitle cannot be transported to the URI renderer. Every
+/// variant sends the play to the feed path (plan, "Subtitles": silent subtitle
+/// loss is not acceptable); the variant says which refusal it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueError {
+    /// There is no fetchable/entitled source here: no selection, no such
+    /// subtitle stream, a remote (non-server) external file, an embedded text
+    /// track the server cannot deliver externally, or unusable ids.
+    ExternalUnavailable,
+    /// The track's format has no path to the renderer: a codec this lane does
+    /// not draw (TTML, an unlisted non-text codec), an `Hls` delivery, or a
+    /// delivery method spelling this lane does not know.
+    FormatUnsupported,
+    /// The server refused this delivery for this play: it answered `Drop`, or
+    /// `Encode` (burned server-side — a URI play of the original file has no
+    /// burn to draw). The session hands off to the feed, which can negotiate
+    /// the transcode instead.
+    ServerRefused,
+}
+
+impl core::fmt::Display for CueError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            CueError::ExternalUnavailable => "subtitle external source unavailable",
+            CueError::FormatUnsupported => "subtitle format unsupported",
+            CueError::ServerRefused => "server refused subtitle delivery",
+        })
+    }
+}
+
+impl std::error::Error for CueError {}
+
+/// One textual cue: the half-open interval `[start_ms, end_ms)` and its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// How a subtitle codec classifies for transport. `TextAss`/`TextSrt` name the
+/// format asked of the server, in the module doc's preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodecClass {
+    TextAss,
+    TextSrt,
+    Bitmap(BitmapFormat),
+    Unsupported,
+}
+
+fn classify(codec: &str, is_text: bool) -> CodecClass {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "ass" | "ssa" => CodecClass::TextAss,
+        "subrip" | "srt" | "webvtt" | "vtt" => CodecClass::TextSrt,
+        "pgssub" | "hdmv_pgs_subtitle" | "pgs" => CodecClass::Bitmap(BitmapFormat::Pgs),
+        "dvdsub" | "dvd_subtitle" | "vobsub" | "dvd" => CodecClass::Bitmap(BitmapFormat::VobSub),
+        "dvbsub" | "dvb_subtitle" => CodecClass::Bitmap(BitmapFormat::Dvb),
+        // TTML is a deliverable the feed path already refuses to draw; asking the
+        // server to convert it to SRT behind the renderer's back is a negotiation
+        // this lane does not invent.
+        "ttml" | "dfxp" => CodecClass::Unsupported,
+        // Anything else the server itself marks text, it can also convert to SRT
+        // (`jf::api::sidecar_subtitle` asks every non-ASS sidecar as SubRip).
+        _ if is_text => CodecClass::TextSrt,
+        _ => CodecClass::Unsupported,
+    }
+}
+
+/// The GUID segment the endpoint paths carry: lower-case hex, dashes dropped —
+/// the same normalisation `jf::convert::stream` applies via `jf::ids::normalize`
+/// (duplicated here so this module names no `jf` item; see the module doc).
+fn guid_segment(guid: &str) -> String {
+    guid.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// `/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/0/Stream.{fmt}` — the path
+/// `jf::convert::stream` builds for a sidecar, with the real stream index and a
+/// zero start position (the measured shape; the plan's `{index}` shorthand).
+fn subtitle_path(item_id: &str, media_source_id: &str, index: i64, ext: &str) -> String {
+    format!(
+        "/Videos/{}/{}/Subtitles/{}/0/Stream.{ext}",
+        guid_segment(item_id),
+        guid_segment(media_source_id),
+        index
+    )
+}
+
+/// The URL [`plan`] hands the session for `stream` at extension `ext`:
+/// the server's own on-server delivery URL when there is one (query dropped —
+/// the fetch carries the credential header — and the extension rewritten to the
+/// format being asked for), else the constructed endpoint path. A delivery URL
+/// that is not on this server is a remote source's own file, which the session's
+/// fetch cannot reach with the server's credential: `ExternalUnavailable`.
+fn source_url(stream: &JfStream, ext: &str) -> Result<String, CueError> {
+    if let Some(url) = stream.delivery_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        let path = url.split('?').next().unwrap_or("");
+        let on_server = path.starts_with("/Videos/") && path.contains("/Subtitles/");
+        if on_server {
+            if let Some((head, _)) = path.rsplit_once("/Stream.") {
+                return Ok(format!("{head}/Stream.{ext}"));
+            }
+            return Ok(path.to_string());
+        }
+        if stream.is_external
+            || stream
+                .delivery_method
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+        {
+            return Err(CueError::ExternalUnavailable);
+        }
+        // An embedded stream carrying an off-server URL: fall through and build
+        // the endpoint path from the ids instead of trusting that URL.
+    }
+    let ids_unusable = guid_segment(&stream.item_id).is_empty()
+        || guid_segment(&stream.media_source_id).is_empty();
+    if ids_unusable {
+        return Err(CueError::ExternalUnavailable);
+    }
+    // An embedded text track the server cannot deliver externally would need a
+    // local, demux-the-one-stream extraction from the direct-play file — a
+    // session decision (its own second connection), not a URL this plan invents.
+    // (Checked by the caller for text; bitmaps ride the bitmap path regardless.)
+    Ok(subtitle_path(&stream.item_id, &stream.media_source_id, stream.index, ext))
+}
+
+/// Decide whether the selected subtitle can be transported to the URI renderer,
+/// and as what. Pure: the session fetches the planned [`CueSource`] URL through
+/// the existing client; a refusal there is the session's to map (module doc).
+pub fn plan(streams: &[JfStream], selection: SubtitleSelection) -> Result<SubtitlePlan, CueError> {
+    let selected = match selection {
+        SubtitleSelection::Off => return Err(CueError::ExternalUnavailable),
+        SubtitleSelection::Stream(index) => index,
+    };
+    let stream = streams
+        .iter()
+        .find(|s| s.index == selected && s.kind.eq_ignore_ascii_case("subtitle"))
+        .ok_or(CueError::ExternalUnavailable)?;
+
+    // The server's verdict for this play comes first: Drop/Encode are refusals
+    // (a burn does not exist on an original-file URI play), Hls is a playlist,
+    // not a cue file, and a spelling this lane does not know stays unsupported
+    // rather than guessed at.
+    let method = stream
+        .delivery_method
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase());
+    match method.as_deref() {
+        None | Some("") | Some("external") | Some("embed") => {}
+        Some("drop") | Some("encode") => return Err(CueError::ServerRefused),
+        // `hls` (a playlist, not a cue file) and every unlisted spelling.
+        Some(_) => return Err(CueError::FormatUnsupported),
+    }
+
+    let lang = stream.language.trim().to_string();
+    let plan_with = |source: CueSource| SubtitlePlan {
+        source,
+        stream_index: stream.index,
+        lang: lang.clone(),
+    };
+
+    match classify(&stream.codec, stream.is_text) {
+        CodecClass::Unsupported => Err(CueError::FormatUnsupported),
+        CodecClass::TextAss | CodecClass::TextSrt => {
+            let is_ass = matches!(classify(&stream.codec, stream.is_text), CodecClass::TextAss);
+            let ext = if is_ass { "ass" } else { "srt" };
+            let has_delivery = stream
+                .delivery_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            if !stream.is_external && !stream.supports_external_stream && !has_delivery {
+                return Err(CueError::ExternalUnavailable);
+            }
+            let url = source_url(stream, ext)?;
+            Ok(plan_with(if is_ass {
+                CueSource::Ass { url }
+            } else {
+                CueSource::Srt { url }
+            }))
+        }
+        CodecClass::Bitmap(format) => {
+            let url = source_url(stream, format.extension())?;
+            Ok(plan_with(CueSource::Bitmap { url, format }))
+        }
+    }
+}
+
+/// Parse SRT text into cues, in file order. A leading BOM is tolerated, CRLF is
+/// line-split away, blank lines separate blocks, and a block's cue is its
+/// `-->` timing line plus the text lines under it (joined with `\n`). Blocks
+/// without a parseable timing line, with `end <= start`, or with no text are
+/// skipped. Times accept `HH:MM:SS,mmm` and `MM:SS,mmm`; the fraction is read
+/// as a decimal fraction of a second (`",5"` is 500 ms). Tags in the text are
+/// kept verbatim — stripping them is the drawing path's business, not the
+/// parser's.
+pub fn parse_srt(input: &str) -> Vec<Cue> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut cues = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    for line in input.lines() {
+        if line.trim().is_empty() {
+            if let Some(cue) = parse_srt_block(&block) {
+                cues.push(cue);
+            }
+            block.clear();
+        } else {
+            block.push(line);
+        }
+    }
+    if let Some(cue) = parse_srt_block(&block) {
+        cues.push(cue);
+    }
+    cues
+}
+
+fn parse_srt_block(lines: &[&str]) -> Option<Cue> {
+    let at = lines.iter().position(|l| l.contains("-->"))?;
+    let timing = lines[at].trim();
+    let (a, b) = timing.split_once("-->")?;
+    let start_ms = hms_to_ms(a.trim())?;
+    let end_token = b.trim().split_whitespace().next()?;
+    let end_ms = hms_to_ms(end_token)?;
+    if end_ms <= start_ms {
+        return None;
+    }
+    let text = lines[at + 1..]
+        .iter()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(Cue {
+        start_ms,
+        end_ms,
+        text,
+    })
+}
+
+/// Parse the `Dialogue:` events of an ASS/SSA script into cues, in file order.
+/// Only the timing and the plain text survive: override blocks (`{...}`) are
+/// dropped and `\N`/`\n` become newlines. The text is everything after the
+/// ninth comma of the event, so commas inside the spoken line are kept. Events
+/// with unparseable times, `end <= start`, or no surviving text are skipped.
+/// Times are `H:MM:SS.cc` (centiseconds, read as a decimal fraction).
+pub fn parse_ass_dialogue(input: &str) -> Vec<Cue> {
+    let mut cues = Vec::new();
+    for line in input.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("Dialogue:") else {
+            continue;
+        };
+        // Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text.
+        let fields: Vec<&str> = rest.splitn(10, ',').collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let (Some(start_ms), Some(end_ms)) = (hms_to_ms(fields[1]), hms_to_ms(fields[2])) else {
+            continue;
+        };
+        if end_ms <= start_ms {
+            continue;
+        }
+        let text = ass_plain_text(fields[9]);
+        if text.is_empty() {
+            continue;
+        }
+        cues.push(Cue {
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    cues
+}
+
+/// ASS event text with its drawing directives removed: `{...}` override blocks
+/// dropped, `\N`/`\n` as newlines, surrounding whitespace trimmed.
+fn ass_plain_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                // Skip the override block (an unclosed one runs to end of text).
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('N') | Some('n') => out.push('\n'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// `H:MM:SS.frac` / `MM:SS.frac` → milliseconds. The fraction is a decimal
+/// fraction of a second (ASS centiseconds `"50"` → 500 ms; SRT `",250"` →
+/// 250 ms), padded right and truncated to three digits. `None` on any
+/// malformed field or overflow.
+fn hms_to_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let parts: Vec<&str> = s.split(':').collect();
+    let (hours, minutes, sec) = match parts.len() {
+        2 => (0u64, parts[0], parts[1]),
+        3 => (parts[0].parse().ok()?, parts[1], parts[2]),
+        _ => return None,
+    };
+    let minutes: u64 = minutes.parse().ok()?;
+    let sec_norm = sec.replace(',', ".");
+    let (secs, frac) = match sec_norm.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (sec_norm.as_str(), ""),
+    };
+    let secs: u64 = secs.parse().ok()?;
+    if !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut ms_str = String::with_capacity(3);
+    ms_str.push_str(&frac[..frac.len().min(3)]);
+    while ms_str.len() < 3 {
+        ms_str.push('0');
+    }
+    let frac_ms: u64 = ms_str.parse().ok()?;
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(secs.checked_mul(1_000)?)?
+        .checked_add(frac_ms)
+}
+
+/// The cues due at `t_ms`, in slice order, overlaps included: a cue is due
+/// when `start_ms <= t_ms < end_ms` (start inclusive, end exclusive).
+pub fn cues_at<'a>(cues: &'a [Cue], t_ms: u64) -> impl Iterator<Item = &'a Cue> {
+    cues.iter()
+        .filter(move |c| c.start_ms <= t_ms && t_ms < c.end_ms)
+}
+
+/// Re-anchor cue times by `delta_ms` (added to both bounds): the textual/
+/// bitmap path's answer to a seek, where the playhead jumps by the same delta
+/// the caller computed for the seek. Times clamp at zero; a cue that ends at
+/// or before zero after the shift is dropped, a cue straddling zero starts at
+/// zero. Order is preserved. (The ASS renderer does not use this: it reads
+/// `UriClock` directly and libass owns its event times.)
+pub fn rebase_after_seek(cues: &[Cue], delta_ms: i64) -> Vec<Cue> {
+    let shift = |t: u64| -> i64 {
+        i64::try_from(t).unwrap_or(i64::MAX).saturating_add(delta_ms)
+    };
+    let mut out = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let end = shift(cue.end_ms);
+        if end <= 0 {
+            continue;
+        }
+        out.push(Cue {
+            start_ms: shift(cue.start_ms).max(0) as u64,
+            end_ms: end as u64,
+            text: cue.text.clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ITEM: &str = "0123456789abcdef0123456789abcdef";
+    const SOURCE: &str = "fedcba9876543210fedcba9876543210";
+
+    /// A subtitle stream of the chosen item/source: embedded, text-or-not by
+    /// codec, externals supported, no delivery stated — the ordinary
+    /// media-source record. Tests mutate the fields they exercise.
+    fn stream(index: i64, codec: &str) -> JfStream {
+        let is_text = matches!(
+            codec,
+            "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "vtt" | "mov_text" | "ttml"
+        );
+        JfStream {
+            index,
+            kind: "Subtitle".into(),
+            codec: codec.into(),
+            language: "eng".into(),
+            is_external: false,
+            is_text,
+            supports_external_stream: true,
+            delivery_method: None,
+            delivery_url: None,
+            item_id: ITEM.into(),
+            media_source_id: SOURCE.into(),
+        }
+    }
+
+    #[test]
+    fn embedded_ass_plans_to_ass_endpoint() {
+        let streams = vec![stream(4, "ass")];
+        let p = plan(&streams, SubtitleSelection::Stream(4)).unwrap();
+        assert_eq!(p.stream_index, 4);
+        assert_eq!(p.lang, "eng");
+        assert_eq!(
+            p.source,
+            CueSource::Ass {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/4/0/Stream.ass")
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_ssa_is_asked_as_ass() {
+        let streams = vec![stream(2, "ssa")];
+        let p = plan(&streams, SubtitleSelection::Stream(2)).unwrap();
+        assert!(matches!(p.source, CueSource::Ass { .. }), "{:?}", p.source);
+    }
+
+    #[test]
+    fn embedded_srt_plans_to_srt_not_ass() {
+        // The ASS preference applies only where the source is ASS/SSA; a subrip
+        // source is asked as SRT, as sidecars are.
+        let streams = vec![stream(3, "subrip")];
+        let p = plan(&streams, SubtitleSelection::Stream(3)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Srt {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/3/0/Stream.srt")
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_pgs_plans_to_bitmap_path() {
+        let streams = vec![stream(5, "pgssub")];
+        let p = plan(&streams, SubtitleSelection::Stream(5)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Bitmap {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/5/0/Stream.pgs"),
+                format: BitmapFormat::Pgs,
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_dvdsub_plans_to_vobsub_bitmap() {
+        let streams = vec![stream(6, "dvdsub")];
+        let p = plan(&streams, SubtitleSelection::Stream(6)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Bitmap {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/6/0/Stream.vobsub"),
+                format: BitmapFormat::VobSub,
+            }
+        );
+    }
+
+    #[test]
+    fn sidecar_srt_uses_delivery_url_without_query() {
+        let mut s = stream(2, "subrip");
+        s.is_external = true;
+        s.delivery_method = Some("External".into());
+        s.delivery_url = Some(format!(
+            "/Videos/{ITEM}/{SOURCE}/Subtitles/2/0/Stream.srt?api_key=tok"
+        ));
+        let p = plan(&[s], SubtitleSelection::Stream(2)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Srt {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/2/0/Stream.srt")
+            }
+        );
+    }
+
+    #[test]
+    fn sidecar_without_delivery_url_builds_path_from_ids() {
+        let mut s = stream(7, "srt");
+        s.is_external = true;
+        // Dashed spellings normalise to the undashed endpoint segments.
+        s.item_id = "01234567-89ab-cdef-0123-456789abcdef".into();
+        let p = plan(&[s], SubtitleSelection::Stream(7)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Srt {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/7/0/Stream.srt")
+            }
+        );
+    }
+
+    #[test]
+    fn no_selection_is_unavailable() {
+        let streams = vec![stream(1, "ass")];
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Off),
+            Err(CueError::ExternalUnavailable)
+        );
+    }
+
+    #[test]
+    fn absent_or_non_subtitle_selection_is_unavailable() {
+        let mut audio = stream(1, "ac3");
+        audio.kind = "Audio".into();
+        let streams = vec![audio, stream(2, "ass")];
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Stream(9)),
+            Err(CueError::ExternalUnavailable),
+            "an index no stream carries"
+        );
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Stream(1)),
+            Err(CueError::ExternalUnavailable),
+            "an index that names the audio stream"
+        );
+    }
+
+    #[test]
+    fn server_drop_is_refused() {
+        let mut s = stream(2, "ass");
+        s.delivery_method = Some("Drop".into());
+        assert_eq!(
+            plan(&[s], SubtitleSelection::Stream(2)),
+            Err(CueError::ServerRefused)
+        );
+    }
+
+    #[test]
+    fn server_encode_burn_is_refused() {
+        // A burn exists only inside a server transcode; the URI play shows the
+        // original file, so the session must hand off to the feed instead.
+        let mut s = stream(2, "ass");
+        s.delivery_method = Some("Encode".into());
+        assert_eq!(
+            plan(&[s], SubtitleSelection::Stream(2)),
+            Err(CueError::ServerRefused)
+        );
+    }
+
+    #[test]
+    fn unsupported_format_is_format_unsupported() {
+        let streams = vec![stream(2, "ttml")];
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Stream(2)),
+            Err(CueError::FormatUnsupported)
+        );
+        let mut unknown = stream(3, "tx3g");
+        unknown.is_text = false;
+        assert_eq!(
+            plan(&[unknown], SubtitleSelection::Stream(3)),
+            Err(CueError::FormatUnsupported),
+            "an unlisted codec the server does not mark text"
+        );
+    }
+
+    #[test]
+    fn embedded_text_without_external_support_is_unavailable() {
+        let mut s = stream(2, "ass");
+        s.supports_external_stream = false;
+        assert_eq!(
+            plan(&[s], SubtitleSelection::Stream(2)),
+            Err(CueError::ExternalUnavailable)
+        );
+    }
+
+    #[test]
+    fn remote_delivery_url_is_unavailable() {
+        let mut s = stream(2, "srt");
+        s.is_external = true;
+        s.delivery_method = Some("External".into());
+        s.delivery_url = Some("https://cdn.example.com/subs/movie.srt".into());
+        assert_eq!(
+            plan(&[s], SubtitleSelection::Stream(2)),
+            Err(CueError::ExternalUnavailable)
+        );
+    }
+
+    #[test]
+    fn srt_overlapping_cues_and_milliseconds() {
+        let srt = "\u{feff}1\r\n00:00:01,250 --> 00:00:03,500\r\nHello\r\nworld\r\n\r\n\
+                   2\r\n00:00:03,000 --> 00:00:04,750\r\nOverlap line\r\n\r\n\
+                   3\r\n00:00:05,000 --> 00:00:04,000\r\nBackwards, skipped\r\n";
+        let cues = parse_srt(srt);
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1250, 3500));
+        assert_eq!(cues[0].text, "Hello\nworld");
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (3000, 4750));
+        assert_eq!(cues[1].text, "Overlap line");
+    }
+
+    #[test]
+    fn srt_skips_block_without_timing() {
+        let srt = "a stray preamble\n\n1\n00:01.000 --> 00:02.000\nShort form\n";
+        let cues = parse_srt(srt);
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 2000));
+    }
+
+    #[test]
+    fn ass_dialogue_keeps_commas_in_text_and_strips_overrides() {
+        let ass = "[Events]\n\
+                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8}Hello, world, again\\Nsecond line\n\
+                   Comment: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,Not a cue\n\
+                   Dialogue: 0,0:00:04.00,0:00:05.25,Default,,0,0,0,,{\\pos(10,20)}After\n";
+        let cues = parse_ass_dialogue(ass);
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 3500));
+        assert_eq!(cues[0].text, "Hello, world, again\nsecond line");
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (4000, 5250));
+        assert_eq!(cues[1].text, "After");
+    }
+
+    fn sample_cues() -> Vec<Cue> {
+        vec![
+            Cue {
+                start_ms: 1000,
+                end_ms: 3000,
+                text: "first".into(),
+            },
+            Cue {
+                start_ms: 2000,
+                end_ms: 4000,
+                text: "overlap".into(),
+            },
+            Cue {
+                start_ms: 5000,
+                end_ms: 6000,
+                text: "last".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn cues_at_start_inclusive_end_exclusive_with_overlaps() {
+        let cues = sample_cues();
+        let texts = |t: u64| cues_at(&cues, t).map(|c| c.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts(999), Vec::<&str>::new());
+        assert_eq!(texts(1000), vec!["first"], "start is inclusive");
+        assert_eq!(texts(2500), vec!["first", "overlap"], "overlaps are both due");
+        assert_eq!(texts(3000), vec!["overlap"], "end is exclusive");
+        assert_eq!(texts(6000), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn rebase_positive_shifts_forward() {
+        let cues = sample_cues();
+        let out = rebase_after_seek(&cues, 1500);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].start_ms, out[0].end_ms), (2500, 4500));
+        assert_eq!((out[2].start_ms, out[2].end_ms), (6500, 7500));
+        assert_eq!(out[1].text, "overlap", "text rides along untouched");
+    }
+
+    #[test]
+    fn rebase_negative_clamps_and_drops() {
+        let cues = sample_cues();
+        let out = rebase_after_seek(&cues, -2500);
+        // "first" (1000..3000) straddles zero and clamps; "overlap" (2000..4000)
+        // becomes 0..1500; nothing here ends at or before zero, so all survive.
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (0, 500));
+        assert_eq!((out[1].start_ms, out[1].end_ms), (0, 1500));
+
+        let out = rebase_after_seek(&cues, -3000);
+        // Now "first" ends exactly at zero — exclusive end, so it is gone.
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].text, "overlap");
+        assert_eq!((out[0].start_ms, out[0].end_ms), (0, 1000));
+    }
+}
