@@ -51,10 +51,12 @@ pub(crate) mod sim_video; // the simulator's decoded picture, for screenshots (s
 #[cfg(feature = "hostsim")]
 pub(crate) mod sim_audio; // the simulator's sound, through a system ffmpeg (see its doc)
 pub(crate) mod threads;
-pub(crate) mod uri; // the opt-in URI (TV pipeline) submodule root; `uri::cues` plans the subtitle source for those plays
+// The opt-in URI (TV pipeline) submodule root: `uri::tracks` maps container tracks to the
+// service's, `uri::cues` plans the subtitle source. Session, preflight and clock land here
+// as their lanes merge (docs/uri-engine-plan.md).
+pub(crate) mod uri;
 pub(crate) mod video_geometry;
 pub(crate) mod vp9_hdr; // HDR10 for a VP9 stream: the container's PQ tag, written into the sourceInfo envelope ACB is sent
-pub mod uri; // opt-in URI (TV-pipeline) playback backend; pure pieces land first (tracks)
 
 use nj_base::task::MainThread;
 #[cfg(test)]
