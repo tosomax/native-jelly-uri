@@ -28,7 +28,7 @@
 
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::{
-    DefaultTransport, ExportedWindow, Reason, ServiceTrack, SinkExportedWindow, UriDiag, UriMedia,
+    DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow, UriMedia,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -191,6 +191,9 @@ pub(crate) fn uri_preflight_input(
             None => false,
         },
         origin_tv_trusted: preflight::classify_origin_trusted(&origin_of(url), false),
+        // Diagnostic only, never a gate (owner decision): this lane gathers no
+        // fresh DTS-support facts at route time, so it honestly reports Unknown.
+        dts_support: preflight::DtsSupport::Unknown,
         dolby_vision: dv.present.then_some(DvFacts {
             profile7_convertible: dv.converts_to_p81(),
         }),
@@ -224,12 +227,10 @@ pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoic
         }
         Ok(()) => {
             if subtitle_unobtainable(ps) {
-                super::log(
-                    &UriDiag::Declined {
-                        reason: Reason::SubtitleUnobtainable,
-                    }
-                    .serialize(),
-                );
+                super::log(&format!(
+                    "player: TV-player play declined, selected subtitle unobtainable ({})",
+                    RuntimeReason::SubtitleUnobtainable.wire()
+                ));
                 return BackendChoice::Feed;
             }
             BackendChoice::Uri
@@ -488,7 +489,10 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
             glue.startup_audio_done = true;
         }
         Err(e) => {
-            super::log(e.as_log_reason());
+            super::log(&format!(
+                "player: TV-player audio track mapping declined ({})",
+                e.as_log_reason().wire()
+            ));
             if glue.handoff_reason.is_none() {
                 glue.handoff_reason = Some("track-map");
                 u.stop(now_ms);
@@ -520,7 +524,10 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
                 Ok(()) => super::log("player: TV-player audio switch sent"),
                 // Ambiguous/NoMatch: keep the current track, no reload (the cost
                 // of a handoff per switch would dwarf the benefit).
-                Err(e) => super::log(e.as_log_reason()),
+                Err(e) => super::log(&format!(
+                    "player: TV-player audio track mapping declined ({})",
+                    e.as_log_reason().wire()
+                )),
             }
             crate::route::finish_route_action(
                 ps,

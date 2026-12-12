@@ -1,5 +1,6 @@
-//! URI playback in the player: preflight gates, the session state machine and the
-//! epoch clock, over the platform transport in `nj_platform::tv::uri`.
+//! URI playback in the player: preflight gates, the session state machine, the
+//! epoch clock, the container<->service track mapping (`tracks`) and the subtitle
+//! cue plan (`cues`), over the platform transport in `nj_platform::tv::uri`.
 //!
 //! [`tracks`] is the container <-> service audio-track mapping, [`cues`] plans how a
 //! selected subtitle track reaches the app's renderer. The engine/route integration —
@@ -18,10 +19,10 @@ pub use clock::{Clock, UriClock, RELOAD_BACKWARD_MS, SNAP_BAND_MS, SLEW_BAND_MS,
 #[allow(unused_imports)]
 pub use preflight::{
     check as preflight_check, classify_origin_trusted, container_extension, uri_binding_major,
-    Decline, DvFacts, PreflightInput,
+    Decline, DtsSupport, DvFacts, PreflightInput,
 };
 #[allow(unused_imports)]
 pub use session::{
-    Effect, HandoffToken, SessionState, UriSession, LOAD_TIMEOUT_MS, PLAY_TIMEOUT_MS,
+    UriEffect, HandoffToken, SessionState, UriSession, LOAD_TIMEOUT_MS, PLAY_TIMEOUT_MS,
     PREPARE_FEED_BACKOFF_MS, REGISTER_TIMEOUT_MS, RELEASE_ALLOWANCE_MS, SEEK_TIMEOUT_MS,
 };

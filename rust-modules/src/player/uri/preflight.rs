@@ -8,10 +8,12 @@
 //!
 //! * **Audio and subtitle counts are not gates** — several audio tracks are mapped and
 //!   verified at runtime, and subtitles are drawn by this app over the URI picture.
-//! * **The `dts_restore_plus` patch is not a gate.** The target set is rooted with the
-//!   patch installed and the user's opt-in is the whole guarantee; without the patch the
-//!   LG player behaves as it always has. Patch detection lives only in the settings text
-//!   and the `audio: dts_restore detected=…` diagnostic (see `tv::uri`).
+//! * **The `dts_restore_plus` patch is not a gate** (owner decision, final):
+//!   "I have root and dts_restore_plus installed: the opt-in is fine on a TV like
+//!   mine." [`DtsSupport`] is carried only so the caller can state it in
+//!   diagnostics (the T15 expectation basis, the settings line); it never decides
+//!   whether the play is offered. The user chooses; the patch is diagnosed, not
+//!   required. Unknown/present alike offer the play.
 
 /// Everything the gates read, gathered by the caller per play.
 #[derive(Clone, Debug)]
@@ -36,6 +38,10 @@ pub struct PreflightInput {
     /// origin is declined before the load (plan v2 §10) — the pipeline cannot be told
     /// to trust it.
     pub origin_tv_trusted: bool,
+    /// DTS support tri-state for this set (v5 D5), carried for diagnostics only
+    /// (the caller's expectation basis / settings line). **Not a gate** — see the
+    /// module doc (owner decision): every state offers the play.
+    pub dts_support: DtsSupport,
     /// Dolby Vision facts, when the file carries DV.
     pub dolby_vision: Option<DvFacts>,
     /// The set's webOS version.
@@ -51,6 +57,20 @@ pub struct DvFacts {
     /// new firmware the TV demuxer plays a P7 as plain HDR10, silently losing the DV the
     /// feed path would have shown.
     pub profile7_convertible: bool,
+}
+
+/// DTS support as one pure tri-state (v5 D5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtsSupport {
+    /// Nothing fresh establishes DTS at the receiver. Declines.
+    Unknown,
+    /// Patch markers seen, but the pipeline's own DTS ranking is unproven
+    /// (the partial-patch trap). Declines.
+    PatchPresent,
+    /// The TV pipeline ranks its own DTS decoder on this set.
+    PipelineDtsRanked,
+    /// Every fact fresh and agreeing. Offerable.
+    Confirmed,
 }
 
 /// The first gate that refused, in check order.
@@ -76,8 +96,8 @@ impl Decline {
     /// The closed-table reason (plan diagnostics): the gate vocabulary has no
     /// video-codec token, so an undecodable codec declines as `not-direct-play` —
     /// for this television that is what it is.
-    pub fn closed_reason(&self) -> nj_platform::tv::uri::diag::Reason {
-        use nj_platform::tv::uri::diag::Reason;
+    pub fn closed_reason(&self) -> nj_platform::tv::uri::diag::GateReason {
+        use nj_platform::tv::uri::diag::GateReason as Reason;
         match self {
             Decline::NotOptedIn => Reason::NotOptedIn,
             Decline::NotDirectPlay => Reason::NotDirectPlay,
@@ -86,7 +106,7 @@ impl Decline {
             Decline::UrlNotFetchableByTv => Reason::OriginUntrusted,
             Decline::Rate => Reason::Rate,
             Decline::AudioEnhancement => Reason::Enhancement,
-            Decline::VideoCodec => Reason::NotDirectPlay,
+            Decline::VideoCodec => Reason::VideoCodec,
             Decline::DolbyVision => Reason::DolbyVision,
         }
     }
@@ -111,19 +131,14 @@ pub fn container_extension(container: &str) -> String {
     ext.trim().trim_start_matches('.').to_ascii_lowercase()
 }
 
-/// Firmware majors on which a URI binding has been shown (plan v2 §5: a table, not an
-/// inference — without a confirmed binding the play is picture-less silence with no
-/// error). Majors 5 and 10 carry the exported window on tester evidence; 6–9 are
-/// bracketed between them. Major 4 is declined in v1 (the ACB binding is deleted,
-/// v5 D6), major 11 (webOS 26) is excluded until a set has run it, as is every
-/// unlisted major.
-///
-/// PLAN-DEVIATION: the table is inherited from the reference implementation's strata
-/// evidence rather than re-earned here (the plan requires revalidation per major); the
-/// acceptance run on the owner's set (firmware major 10) is that revalidation, and no
-/// other major should be offered until its own run lands.
+/// Firmware majors with a **measured** URI binding (v2 §5: a table, not an
+/// inference — without a confirmed binding the play is picture-less silence with
+/// no error). Only 5 and 10 have run the exported window on a real set; 6–9 were
+/// merely bracketed between them and have never run, major 4's ACB binding is
+/// deleted in v1 (v5 D6), and major 11 (webOS 26) is unproven. A major enters
+/// only with its own device run (the plan's per-major evidence rule).
 pub fn uri_binding_major(major: u32) -> bool {
-    matches!(major, 5..=10)
+    matches!(major, 5 | 10)
 }
 
 /// Whether the television's own fetch can be trusted with this origin, from the origin
@@ -199,6 +214,7 @@ pub fn check(input: &PreflightInput) -> Result<(), Decline> {
     if !input.video_codec_tv_decodable {
         return Err(Decline::VideoCodec);
     }
+    // dts_support is deliberately not consulted here (owner decision above).
     if !pipeline_carries_dolby_vision(input, &ext) {
         return Err(Decline::DolbyVision);
     }
@@ -218,6 +234,7 @@ mod tests {
             audio_enhancement_on: false,
             video_codec_tv_decodable: true,
             origin_tv_trusted: true,
+            dts_support: DtsSupport::Confirmed,
             dolby_vision: None,
             os_major: 10,
             os_minor: 3,
@@ -255,13 +272,13 @@ mod tests {
         input.origin_tv_trusted = false;
         assert_eq!(check(&input), Err(Decline::UrlNotFetchableByTv));
 
-        for major in [0, 3, 4, 11, 12, 25] {
+        for major in [0, 3, 4, 6, 7, 8, 9, 11, 12, 25] {
             let mut input = permit();
             input.os_major = major;
             assert_eq!(check(&input), Err(Decline::FirmwareUnsupported), "major {major}");
         }
-        for major in [5, 6, 7, 8, 9, 10] {
-            assert!(uri_binding_major(major), "major {major} has shown a binding");
+        for major in [5, 10] {
+            assert!(uri_binding_major(major), "major {major} has a measured binding");
         }
         assert!(!uri_binding_major(11), "webOS 26 / major 11 is unproven: excluded");
 
@@ -293,9 +310,9 @@ mod tests {
         assert_eq!(check(&input), Err(Decline::DolbyVision));
         input.os_minor = 3;
         assert_eq!(check(&input), Ok(()));
-        input.os_major = 9;
-        input.os_minor = 9;
-        assert_eq!(check(&input), Err(Decline::DolbyVision));
+        input.os_major = 5;
+        input.os_minor = 0;
+        assert_eq!(check(&input), Err(Decline::DolbyVision), "MKV DV before 10.3 on an admitted major");
         input.os_major = 10;
         input.os_minor = 3;
         assert_eq!(check(&input), Ok(()));
@@ -320,6 +337,56 @@ mod tests {
     fn decline_log_line_uses_the_plan_vocabulary() {
         assert_eq!(Decline::NotOptedIn.log_line(), "uri: declined (not-opted-in)");
         assert_eq!(Decline::DolbyVision.log_line(), "uri: declined (dolby-vision)");
+    }
+
+    #[test]
+    fn only_majors_with_a_measured_binding_are_admitted() {
+        for major in [6, 7, 8, 9] {
+            let mut input = permit();
+            input.os_major = major;
+            assert_eq!(
+                check(&input),
+                Err(Decline::FirmwareUnsupported),
+                "major {major} was only ever bracketed, never run"
+            );
+        }
+        for major in [5, 10] {
+            let mut input = permit();
+            input.os_major = major;
+            assert_eq!(check(&input), Ok(()), "major {major}");
+        }
+    }
+
+    #[test]
+    fn unknown_dts_support_still_offers_the_play() {
+        // Owner decision: the patch state is diagnosed, never required. Unknown
+        // offers the play exactly like Confirmed does.
+        let mut input = permit();
+        input.dts_support = DtsSupport::Unknown;
+        assert_eq!(check(&input), Ok(()));
+    }
+
+    #[test]
+    fn patch_present_offers_the_play() {
+        let mut input = permit();
+        input.dts_support = DtsSupport::PatchPresent;
+        assert_eq!(check(&input), Ok(()), "a merely-present patch still offers (diagnosed, not required)");
+        let mut input = permit();
+        input.dts_support = DtsSupport::PipelineDtsRanked;
+        assert_eq!(check(&input), Ok(()));
+    }
+
+    #[test]
+    fn video_codec_has_its_own_reason() {
+        let mut input = permit();
+        input.video_codec_tv_decodable = false;
+        assert_eq!(check(&input), Err(Decline::VideoCodec));
+        assert_eq!(Decline::VideoCodec.reason(), "video-codec");
+        assert_eq!(
+            Decline::VideoCodec.log_line(),
+            "uri: declined (video-codec)",
+            "the file IS direct play; the codec is the liar, not the play"
+        );
     }
 
     #[test]

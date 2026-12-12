@@ -2319,7 +2319,10 @@ pub(crate) fn switch_audio_native(ps: &mut crate::route::PlaybackSession, pa: &m
         let now = super::uri_route::uri_now_ms();
         if let Some(u) = pa.uri() {
             if let Err(e) = super::uri_route::switch_audio_uri(ps, u, i64::from(audio_idx), now) {
-                log(e.as_log_reason());
+                super::log(&format!(
+                    "player: TV-player audio track mapping declined ({})",
+                    e.as_log_reason().wire()
+                ));
             }
         }
         return ReloadOutcome::Started;

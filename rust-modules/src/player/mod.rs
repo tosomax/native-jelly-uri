@@ -54,7 +54,7 @@ pub(crate) mod threads;
 // The opt-in URI (TV pipeline) submodule root: `uri::tracks` maps container tracks to the
 // service's, `uri::cues` plans the subtitle source; `uri::session`/`preflight`/`clock`
 // are the core lane. Engine/route integration is the route lane (uri_route).
-#[allow(dead_code)]
+#[allow(dead_code)] // staged URI core (uri/): engine/route integration is the route lane's; see uri/mod.rs
 pub(crate) mod uri;
 pub(crate) mod uri_route;
 #[cfg(test)]

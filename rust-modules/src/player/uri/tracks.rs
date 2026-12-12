@@ -94,10 +94,11 @@
 //!   duplicate rule that is `Ambiguous`, whichever way the service spells them. The
 //!   session's `TrackSelected` verification (plan step 5) stays a backstop, never a
 //!   substitute for a forced mapping.
-//! * **Diagnostics.** [`describe`] renders a successful map as one compact log fragment
-//!   (`tracks map=3 [0->2, 1->0, 2->1]`); [`TrackMapError::as_log_reason`] gives each
-//!   refusal its fixed plan vocabulary (`uri: declined (...)`), so callers invent no
-//!   strings of their own.
+//! * **Diagnostics.** A successful map renders through the closed serializer
+//!   (`UriDiag::Map` with `order=` from `diag::order_token`); [`describe`] is the
+//!   plain fragment of that rendering for non-log callers. Each refusal maps to a
+//!   closed `MapDecline` token ([`TrackMapError::as_log_reason`]) — no free text
+//!   ever reaches a `uri:` line.
 //! * **Determinism.** No hash maps anywhere: linear scans over vectors in fixed orders, so
 //!   the same inputs always produce the same output (or the same error).
 //!
@@ -142,13 +143,16 @@ pub enum TrackMapError {
 }
 
 impl TrackMapError {
-    /// This refusal in the plan's diagnostics vocabulary — the fixed string after
-    /// `uri: declined (...)`, so every surface logs the same reason.
-    pub fn as_log_reason(self) -> &'static str {
+    /// This refusal as a closed T6 decline token (diagnostics grammar): the
+    /// caller emits `UriDiag::Map { ok: false, reason }`, never free text.
+    /// (Signature changed from `&'static str` to the closed enum — no caller
+    /// outside this module consumed the string form.)
+    pub fn as_log_reason(self) -> nj_platform::tv::uri::diag::MapDecline {
+        use nj_platform::tv::uri::diag::MapDecline;
         match self {
-            TrackMapError::CountMismatch => "uri: declined (audio track count mismatch)",
-            TrackMapError::Ambiguous => "uri: declined (ambiguous audio tracks)",
-            TrackMapError::NoMatch => "uri: declined (no matching audio track)",
+            TrackMapError::CountMismatch => MapDecline::CountMismatch,
+            TrackMapError::Ambiguous => MapDecline::Ambiguous,
+            TrackMapError::NoMatch => MapDecline::NoMatch,
         }
     }
 }
@@ -271,19 +275,11 @@ fn compact_codec(raw: &str) -> String {
         .collect()
 }
 
-/// Render a successful map as one compact log fragment:
-/// `tracks map=3 [0->2, 1->0, 2->1]` — entries are (result position, service index), in
-/// result order. An empty map renders `tracks map=0 []`.
+/// The T6 `order=` fragment of a successful map (`0>2,1>0,2>1`): delegated to
+/// the serializer's `order_token`, so the rendering can contain only digits,
+/// `>` and `,` by construction.
 pub fn describe(map: &[i64]) -> String {
-    let mut out = format!("tracks map={} [", map.len());
-    for (i, idx) in map.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("{i}->{idx}"));
-    }
-    out.push(']');
-    out
+    nj_platform::tv::uri::diag::order_token(map)
 }
 
 /// One normalized track: the unit both lists are compared in.
@@ -1051,25 +1047,34 @@ mod tests {
 
     #[test]
     fn describe_formats_compact_log_line() {
-        assert_eq!(describe(&[2, 0, 1]), "tracks map=3 [0->2, 1->0, 2->1]");
-        assert_eq!(describe(&[7]), "tracks map=1 [0->7]");
-        assert_eq!(describe(&[]), "tracks map=0 []");
+        assert_eq!(describe(&[2, 0, 1]), "0>2,1>0,2>1");
+        assert_eq!(describe(&[7]), "0>7");
+        assert_eq!(describe(&[]), "");
     }
 
     #[test]
     fn as_log_reason_vocabulary() {
+        use nj_platform::tv::uri::diag::{MapDecline, UriDiag};
         assert_eq!(
             TrackMapError::CountMismatch.as_log_reason(),
-            "uri: declined (audio track count mismatch)"
+            MapDecline::CountMismatch
         );
         assert_eq!(
             TrackMapError::Ambiguous.as_log_reason(),
-            "uri: declined (ambiguous audio tracks)"
+            MapDecline::Ambiguous
         );
-        assert_eq!(
-            TrackMapError::NoMatch.as_log_reason(),
-            "uri: declined (no matching audio track)"
-        );
+        assert_eq!(TrackMapError::NoMatch.as_log_reason(), MapDecline::NoMatch);
+        // The closed T6 line a caller emits for a refusal: no free text anywhere.
+        let line = UriDiag::Map {
+            attempt: 1,
+            ok: false,
+            tracks: 4,
+            order: None,
+            reason: Some(TrackMapError::Ambiguous.as_log_reason()),
+            dup: None,
+        }
+        .serialize();
+        assert_eq!(line, "uri#1: map declined tracks=4 reason=ambiguous");
     }
 
     /// v3: the identical-AAC pair with empty languages is `Ambiguous` by descriptor
