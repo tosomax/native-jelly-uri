@@ -199,6 +199,16 @@ URI is offered only when **all** hold: opt-in on; the play is a direct play of t
 offered only where the TV's demuxer carries it (MKV from webOS 10.3, or non-MKV). Audio and subtitle
 counts are **not** gates any more — that is the point of this work.
 
+**The target set is a rooted TV with `dts_restore_plus` installed**, and the owner accepts that the
+opt-in is the whole of the safety story. So the patch is a documented prerequisite, not a gate: the
+presence of the patch (`avdec_truehd` / `adecswitch` / `avdec_dca` above zero in `gstcool.conf`, or a
+`TRUEHD` row in the device table — this repository already parses both, `devcaps.rs:680-716`) is used
+to word the setting and to write one diagnostics line (`audio: dts_restore detected=yes|no`), and for
+nothing else. A stock set is not protected from the opt-in and does not need to be: without the patch
+the TV's own player simply answers what it always answered, and the play looks exactly like a feed
+play with a possibly silent track — which is why the switch carries the same caution text `Direct
+Play` uses when forced.
+
 ## Handoff
 
 At most one handoff per play, from URI to feed, at the current position, after the service is
@@ -239,3 +249,78 @@ protocol behaviour, not copied: the reference implementation's `uri_protocol` an
 are close enough to be adapted rather than transcribed, and its `route` logic does not apply here.
 Where a quirk is inherited (error 104, track reordering, `seekDone` attribution), the code comments
 name the observed behaviour and the source.
+
+## Corrections after review (v2) — this section supersedes the text above where they conflict
+
+A design review (independently run, 12 Dec) rejected v1 as not implementable. The blocking findings,
+and the rules that replace the earlier ones:
+
+**1. The URI session needs an owner and a latch.** `start_bufferfeed_inner` is the entry point of
+*every* load: `reload_at` and `switch_audio_native` return to it, so "branch here" would make every
+seek a fresh URI load, and `teardown` treats "no Engine" as "nothing to close" (`engine.rs:2313`), so
+BACK would never `unload` and the system pipeline and window would stay alive. Therefore: a
+`SessionKind::{Feed, Uri}` in the adapter; `UriSession::stop()` = unload → fence → destroy, called by
+`teardown`; a `uri_tried` latch on `PlaybackSession` read **before** the branch; and in URI no
+`reload_at` (a reload is stop + start under the same latch).
+
+**2. The `SHARED` contract is part of the design, not an afterthought.** Today `playpos_ns`,
+`dur`, `seen_frame` and `ended` have one writer each (the demux and `sf_on_event` type 0). The
+Jellyfin reporter needs both, `ended` needs `dur>0`, the HUD and subtitles read `playpos_ns`. URI
+must: write `SHARED.playpos_ns` on every `CurrentTime`; take duration from the route's runtime;
+set `seen_frame` on the first `VideoInfo`; set `ended` on `EndOfStream`; and start the normal
+timeline thread. **Without this, the first device test shows a spinner and nothing else.**
+
+**3. Track duplicates are `Ambiguous`, never "declaration order".** If two rows share a normalized
+descriptor, the service's order is exactly the thing that cannot be trusted, and the real-world case
+is two tracks with an empty language. So: a group of identical descriptors of size > 1 → decline to
+feed, always. `Declaration order` is removed as a tie-breaker. The service's current track is
+`audioInfo.track`, not a per-track `selected` flag. And a reload is **not** an alternative to
+`selectTrack`: a URI load does not preselect a track, so the tracked choice must be made at startup
+(cost of a wrong choice there is one failed play), and a hot switch is allowed only between
+*different* descriptors, confirmed by the `audioInfo` that follows.
+
+**4. The gate that makes the feature work, and its opposite.** On webOS 25 LG ranks DTS at 0 and this
+repository trusts `dts_restore` only behind a developer trigger, so in a release build the route
+converts DTS and no URI play is ever offered. Conversely, a *partial* patch makes the app believe
+there is a decoder while the TV pipeline has none: silence with no error. URI therefore needs its own
+predicate, separate from the feed's trust: fresh `getSoundOutput` (reuse `receiver_ready`), an
+`edidType` that contains `dts`, and the patch markers. Anything ambiguous → decline and log it.
+
+**5. Gates on the display path and on the firmware.** Without a confirmed binding the play produces a
+picture-less silence with no error, so URI is offered only on a firmware that has shown one (table, not
+inference) and never on a major nobody has run (webOS 26 / major 11 is excluded until it is). The
+exported window is a C singleton created by `with_window_id` (`engine.rs:1330`): `window.rs` must
+*use* that owner, never `dlopen` a second one. Dolby Vision: a Profile 7 file stays on feed; an MKV
+before webOS 10.3 stays on feed.
+
+**6. Startup sequence.** Handle: resume (seek **before** the first play), a deadline on `audioInfo`, a
+video-only file (no audio tracks), `SourceInfo`/duration carried to the route, and `loadCompleted`
+arriving inside the load reply. The ACB ordering in v1 was written backwards; follow the spec's order.
+
+**7. Subtitles: no local demux of the media file.** Reading "only the subtitle track" is still a full
+file read for the whole duration (containers are not indexed per track) and doubles egress. Use the
+server's subtitle endpoint for text tracks, embedded ones included (to be measured, not assumed) and
+the same endpoint for bitmap formats; the local demux path is a last resort behind a flag. Cues are
+tagged by the Jellyfin `Index`, not by a demux ordinal. The clock needs concrete numbers: interpolate
+with a ceiling, freeze on pause/buffering/seek, re-anchor on `seekDone` + the first `currentTime`,
+invalidate the rendered frame when the anchor moves.
+
+**8. Registration ladder.** A refused `load` ("Denied method call") is also a rejected rung, not only
+`-1027`; both close the named registration and retry anonymously, once.
+
+**9. The seam is synchronous.** `VideoSink` is Starfish-shaped and `load` blocks; there is no async
+executor in a main-thread + pump player. Keep three window verbs and a `poll()` the pump calls; no
+"async facade".
+
+**10. Security.** Never log a URL (it carries `ApiKey=`). Gate the origin: plain HTTP on the LAN, or
+HTTPS with a publicly valid certificate; a self-signed or bare-IP HTTPS origin is declined before
+load, because the TV's own fetch cannot be told to trust it.
+
+**11. Acceptance is measurable.** Every check names a `uri:` log line and, where applicable, a
+tolerance in milliseconds; the network-failure check is split in two (brief drop; server down), since
+a feed cannot resume against a server that is gone.
+
+**Consequence for the work split.** "Multi-audio" is not a pure mapping function any more: the
+mapping may decline, and the decline is a product behaviour. The module keeps its signature, but
+`Ambiguous` is now the expected answer for duplicate descriptors and must be exercised by a test that
+v1 would have passed with a wrong index.
