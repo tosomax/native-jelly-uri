@@ -657,11 +657,21 @@ fn feed_conformance_half() {
     assert!(pa.engine().is_some_and(|e| e.flushed), "the pump armed the seek");
     {
         SHARED.seek_to_ns.store(-1, std::sync::atomic::Ordering::Release);
+        // Enough of BOTH lanes to prime: `seeking` clears only on the prime's Play, which
+        // needs video past PRIME_NS and audio past PRIME_AUDIO_NS — or the video-only
+        // escape at PRIME_VIDEO_MAX_NS. Sixty video AUs span 2.46 s, short of that escape,
+        // and with no audio lane nothing primes; the pump rig's 60-AU landing never
+        // asserts `seeking` for exactly this reason. The audio top-up mirrors
+        // `segment_seek_played` there, and the wider video span clears the escape either way.
         let au = [0u8; 64];
         let qv = &mut **pa.engine().unwrap().aq_video.as_mut().unwrap() as *mut crate::aq::AuQueue;
-        for i in 0..60 {
+        for i in 0..100 {
             let key = if i == 0 { crate::aq::AU_KEY } else { 0 };
             crate::aq::aq_push(qv, au.as_ptr(), au.len() as c_int, 905_000_000_000 + i * 41_708_333, key, 1);
+        }
+        let qa = &mut **pa.engine().unwrap().aq_audio.as_mut().unwrap() as *mut crate::aq::AuQueue;
+        for i in 0..100 {
+            crate::aq::aq_push(qa, au.as_ptr(), au.len() as c_int, 905_000_000_000 + i * 32_000_000, 1, 2);
         }
     }
     for _ in 0..300 {
