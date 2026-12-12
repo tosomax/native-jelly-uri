@@ -56,9 +56,11 @@
 //!   answers it for an *embedded* stream's `Index`, and converts to the format
 //!   asked for (ASS for an embedded ASS track, the native bitmap format for
 //!   embedded PGS/VobSub), is **to be measured on a live server, not assumed**
-//!   here. If the server itself states it cannot deliver a text track
-//!   externally (`supports_external_stream` false, no usable delivery URL), the
-//!   primary plan is [`CueError::ExternalUnavailable`].
+//!   here. If the server itself states it cannot serve the track externally
+//!   (`supports_external_stream` false, no usable delivery URL), the primary
+//!   plan refuses with [`CueError::ServerRefused`] — for bitmap tracks too:
+//!   no hoped-for `Stream.pgs` from a server that just declined to extract
+//!   that track.
 //! * The local demux survives only as a **last resort behind an explicit flag**
 //!   ([`PlanOptions::allow_local_demux`], see [`plan_with_options`]): it hands
 //!   the session the media file's own URL ([`CueSource::LocalDemux`]) at the
@@ -76,16 +78,20 @@
 //!   plan's instruction to hand the play to the feed path rather than play it
 //!   silently without the subtitle the viewer asked for (plan, "Subtitles").
 //!
-//! ## The textual path ([`parse_srt`], [`parse_ass_dialogue`], [`cues_at`], [`rebase_after_seek`])
+//! ## The textual path ([`parse_srt`], [`parse_ass_dialogue`], [`cues_at`])
 //!
 //! These are deliberately lightweight: enough to test cue timing/text and to draw
 //! plain text if libass is ever unavailable. They do not replace libass in the
 //! renderer — no styling, positioning, fonts or animation survives them (ASS
 //! override blocks are dropped, `\N` becomes a newline). The ASS path reads
-//! `UriClock` directly; [`cues_at`] and [`rebase_after_seek`] serve the textual
-//! and bitmap paths, where the renderer asks "what is due at this playhead" and
-//! re-anchors cue times after a seek ("due" is start-inclusive, end-exclusive,
-//! overlaps included).
+//! `UriClock` directly; [`cues_at`] serves the textual and bitmap paths, where
+//! the renderer asks "what is due at this playhead" ("due" is start-inclusive,
+//! end-exclusive, overlaps included).
+//!
+//! There is deliberately **no cue-rebasing helper**: cue times are absolute
+//! media-timeline values and the sampled clock is absolute too, so shifting
+//! cues by a seek delta would apply the seek twice. Re-anchoring after a seek
+//! belongs to the clock (its epochs, below), not to cue data.
 //!
 //! **Clock contract (plan v2 §7, v3 §2).** Nothing here assumes a continuous
 //! clock. `UriClock` (another lane) *samples* the service `currentTime` and
@@ -115,7 +121,7 @@
 /// `item_id`/`media_source_id` repeat on every stream of the source because
 /// [`plan`]'s agreed signature takes only the streams and the selection; the
 /// adapter copies the same pair onto each row.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)] // no derived Debug: `delivery_url` can carry `api_key` (see `redacted_url`)
 pub struct JfStream {
     /// The Jellyfin stream index (`MediaStream.Index`) — what the server's
     /// subtitle endpoint, the app's track identity and the TV service all
@@ -203,7 +209,7 @@ pub enum DemuxKind {
 }
 
 /// Where the selected subtitle's content comes from, for the URI play's renderer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)] // no derived Debug: `LocalDemux::url` carries the credential query (see `redacted_url`)
 pub enum CueSource {
     /// Authored ASS (or an SSA source asked of the server as ASS): fetch `url`
     /// and feed it to the existing libass path, headers and fonts intact.
@@ -254,7 +260,7 @@ pub enum CueSource {
 /// may fall back to a local demux of the media file when the server endpoint
 /// cannot deliver the selected track. Off by default ([`plan`] is exactly
 /// `plan_with_options` with `PlanOptions::default()`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)] // no derived Debug: `local_file_url` carries the credential query (see `redacted_url`)
 pub struct PlanOptions {
     /// Allow the last-resort local demux ([`CueSource::LocalDemux`]). Cost
     /// when taken: a full-file read for the whole play on a second
@@ -266,14 +272,14 @@ pub struct PlanOptions {
     /// by the session; required when `allow_local_demux` is set and the
     /// fallback is actually taken. An empty/`None` value with the flag on
     /// still plans nothing — the result stays
-    /// [`CueError::ExternalUnavailable`], never a guessed file URL. Never log
+    /// [`CueError::ServerRefused`], never a guessed file URL. Never log
     /// this value (plan v2 §10).
     pub local_file_url: Option<String>,
 }
 
 /// The plan for one selected subtitle: its transportable source, and the stream
 /// identity the renderer and the diagnostics keep naming.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)] // no derived Debug: the source can carry a credentialled URL (see `redacted_url`)
 pub struct SubtitlePlan {
     /// The content source the session fetches/demuxes for the renderer.
     pub source: CueSource,
@@ -289,18 +295,20 @@ pub struct SubtitlePlan {
 /// loss is not acceptable); the variant says which refusal it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueError {
-    /// There is no fetchable/entitled source here: no selection, no such
-    /// subtitle stream, a remote (non-server) external file, an embedded text
-    /// track the server cannot deliver externally, or unusable ids.
+    /// There is no fetchable source here: no selection, no such subtitle
+    /// stream, a remote (non-server) external file, or unusable ids.
     ExternalUnavailable,
     /// The track's format has no path to the renderer: a codec this lane does
     /// not draw (TTML, an unlisted non-text codec), an `Hls` delivery, or a
     /// delivery method spelling this lane does not know.
     FormatUnsupported,
-    /// The server refused this delivery for this play: it answered `Drop`, or
+    /// The server refused this delivery for this play: it answered `Drop`,
     /// `Encode` (burned server-side — a URI play of the original file has no
-    /// burn to draw). The session hands off to the feed, which can negotiate
-    /// the transcode instead.
+    /// burn to draw), or it states it cannot serve the selected track
+    /// externally at all (`SupportsExternalStream` false with no usable
+    /// delivery URL — for bitmap tracks too: no hoped-for `Stream.pgs`).
+    /// The session hands off to the feed, which can negotiate the transcode
+    /// instead.
     ServerRefused,
 }
 
@@ -322,6 +330,98 @@ pub struct Cue {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+}
+
+/// A URL safe to print: everything from the first `?`/`#` dropped (that is
+/// where Jellyfin puts `api_key`/`ApiKey`) and any `user:pass@` userinfo cut
+/// from the authority. Diagnostics log `Debug` output, and a credential in a
+/// log line is a leak (plan v2 §10) — that is why the types carrying URLs
+/// above have no derived `Debug` and print through this instead.
+fn redacted_url(url: &str) -> String {
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    let head = &url[..end];
+    if let Some((scheme, rest)) = head.split_once("://") {
+        if let Some(at) = rest.find('@') {
+            let slash = rest.find('/').unwrap_or(rest.len());
+            if at < slash {
+                return format!("{scheme}://{}", &rest[at + 1..]);
+            }
+        }
+    }
+    head.to_string()
+}
+
+impl core::fmt::Debug for JfStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("JfStream")
+            .field("index", &self.index)
+            .field("kind", &self.kind)
+            .field("codec", &self.codec)
+            .field("language", &self.language)
+            .field("is_external", &self.is_external)
+            .field("is_text", &self.is_text)
+            .field("supports_external_stream", &self.supports_external_stream)
+            .field("delivery_method", &self.delivery_method)
+            .field(
+                "delivery_url",
+                &self.delivery_url.as_deref().map(redacted_url),
+            )
+            .field("item_id", &self.item_id)
+            .field("media_source_id", &self.media_source_id)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for CueSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CueSource::Ass { url } => f
+                .debug_struct("Ass")
+                .field("url", &redacted_url(url))
+                .finish(),
+            CueSource::Srt { url } => f
+                .debug_struct("Srt")
+                .field("url", &redacted_url(url))
+                .finish(),
+            CueSource::Bitmap { url, format } => f
+                .debug_struct("Bitmap")
+                .field("url", &redacted_url(url))
+                .field("format", format)
+                .finish(),
+            CueSource::LocalDemux {
+                url,
+                stream_index,
+                kind,
+            } => f
+                .debug_struct("LocalDemux")
+                .field("url", &redacted_url(url))
+                .field("stream_index", stream_index)
+                .field("kind", kind)
+                .finish(),
+        }
+    }
+}
+
+impl core::fmt::Debug for PlanOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PlanOptions")
+            .field("allow_local_demux", &self.allow_local_demux)
+            .field(
+                "local_file_url",
+                &self.local_file_url.as_deref().map(redacted_url),
+            )
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for SubtitlePlan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SubtitlePlan")
+            .field("source", &self.source)
+            .field("stream_index", &self.stream_index)
+            .field("lang", &self.lang)
+            .finish()
+    }
 }
 
 /// How a subtitle codec classifies for transport. `TextAss`/`TextSrt` name the
@@ -382,11 +482,25 @@ fn subtitle_path(item_id: &str, media_source_id: &str, index: i64, ext: &str) ->
 /// fetch cannot reach with the server's credential: `ExternalUnavailable`.
 fn source_url(stream: &JfStream, ext: &str) -> Result<String, CueError> {
     if let Some(url) = stream.delivery_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        let path = url.split('?').next().unwrap_or("");
+        let no_query_end = url.find(['?', '#']).unwrap_or(url.len());
+        let no_query = &url[..no_query_end];
+        // An absolute on-server URL contributes only its path: the authority
+        // is not trusted here (the session resolves against the playback
+        // origin), and the query — the `api_key` — is dropped either way.
+        let path = match no_query.split_once("://") {
+            Some((_, rest)) => match rest.find('/') {
+                Some(at) => &rest[at..],
+                None => "",
+            },
+            None => no_query,
+        };
         let on_server = path.starts_with("/Videos/") && path.contains("/Subtitles/");
         if on_server {
             if let Some((head, _)) = path.rsplit_once("/Stream.") {
                 return Ok(format!("{head}/Stream.{ext}"));
+            }
+            if path.ends_with("/Stream") {
+                return Ok(format!("{path}.{ext}"));
             }
             return Ok(path.to_string());
         }
@@ -406,11 +520,28 @@ fn source_url(stream: &JfStream, ext: &str) -> Result<String, CueError> {
     if ids_unusable {
         return Err(CueError::ExternalUnavailable);
     }
-    // An embedded text track the server cannot deliver externally would need a
-    // local, demux-the-one-stream extraction from the direct-play file — a
-    // session decision (its own second connection), not a URL this plan invents.
-    // (Checked by the caller for text; bitmaps ride the bitmap path regardless.)
+    // The caller has already refused (or diverted behind the flag) tracks the
+    // server cannot serve externally — for every codec class, bitmaps
+    // included — so reaching here means the endpoint path is the plan.
     Ok(subtitle_path(&stream.item_id, &stream.media_source_id, stream.index, ext))
+}
+
+/// The last-resort local demux source, when (and only when) the explicit flag
+/// is on and the session supplied a usable file URL. `None` means the caller
+/// must refuse — with [`CueError::ServerRefused`], never a guessed file URL.
+fn demux_fallback(options: &PlanOptions, stream: &JfStream, kind: DemuxKind) -> Option<CueSource> {
+    if !options.allow_local_demux {
+        return None;
+    }
+    let url = options
+        .local_file_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())?;
+    Some(CueSource::LocalDemux {
+        url: url.to_string(),
+        stream_index: stream.index,
+        kind,
+    })
 }
 
 /// Decide whether the selected subtitle can be transported to the URI renderer,
@@ -427,12 +558,13 @@ pub fn plan(streams: &[JfStream], selection: SubtitleSelection) -> Result<Subtit
 }
 
 /// [`plan`] with explicit options — currently only the local-demux last
-/// resort. When `options.allow_local_demux` is set *and* the server endpoint
-/// cannot deliver an embedded text track, the plan is
-/// [`CueSource::LocalDemux`] over `options.local_file_url` (full-file-read
-/// cost, see [`PlanOptions`]); with the flag off, or without a usable file
-/// URL, the same case stays [`CueError::ExternalUnavailable`]. Every other
-/// case plans identically to [`plan`].
+/// resort. When the server states it cannot serve the selected embedded
+/// track externally (`supports_external_stream` false, no usable delivery
+/// URL — checked for every codec class, bitmaps included), the primary plan
+/// refuses with [`CueError::ServerRefused`]; only then, and only with
+/// `options.allow_local_demux` set *and* a usable `options.local_file_url`,
+/// does it become [`CueSource::LocalDemux`] instead (full-file-read cost,
+/// see [`PlanOptions`]). Every other case plans identically to [`plan`].
 pub fn plan_with_options(
     streams: &[JfStream],
     selection: SubtitleSelection,
@@ -469,38 +601,30 @@ pub fn plan_with_options(
         lang: lang.clone(),
     };
 
+    // The server's own statement that it cannot serve this track externally
+    // gates EVERY class, bitmaps included: without it, an embedded PGS would
+    // be planned to a `Stream.pgs` the server just refused to produce. A
+    // sidecar is already external, and a usable delivery URL is the server
+    // serving the track, so neither is gated. The local demux behind the
+    // explicit flag is the only way past this gate.
+    let has_delivery = stream
+        .delivery_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let server_cannot_serve =
+        !stream.is_external && !stream.supports_external_stream && !has_delivery;
+
     match classify(&stream.codec, stream.is_text) {
         CodecClass::Unsupported => Err(CueError::FormatUnsupported),
         CodecClass::TextAss | CodecClass::TextSrt => {
+            if server_cannot_serve {
+                return match demux_fallback(options, stream, DemuxKind::Text) {
+                    Some(source) => Ok(plan_with(source)),
+                    None => Err(CueError::ServerRefused),
+                };
+            }
             let is_ass = matches!(classify(&stream.codec, stream.is_text), CodecClass::TextAss);
             let ext = if is_ass { "ass" } else { "srt" };
-            let has_delivery = stream
-                .delivery_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty());
-            if !stream.is_external && !stream.supports_external_stream && !has_delivery {
-                // The primary endpoint cannot deliver this embedded text
-                // track (the server says so itself). The local demux is the
-                // last resort only, behind the explicit flag, at the cost of
-                // a full-file read (plan v2 §7); without the flag — or
-                // without the session-supplied file URL — this stays a
-                // decline to the feed path, never a silent subtitle-less play.
-                if !options.allow_local_demux {
-                    return Err(CueError::ExternalUnavailable);
-                }
-                let Some(file_url) = options
-                    .local_file_url
-                    .as_deref()
-                    .filter(|u| !u.trim().is_empty())
-                else {
-                    return Err(CueError::ExternalUnavailable);
-                };
-                return Ok(plan_with(CueSource::LocalDemux {
-                    url: file_url.to_string(),
-                    stream_index: stream.index,
-                    kind: DemuxKind::Text,
-                }));
-            }
             let url = source_url(stream, ext)?;
             Ok(plan_with(if is_ass {
                 CueSource::Ass { url }
@@ -509,14 +633,29 @@ pub fn plan_with_options(
             }))
         }
         CodecClass::Bitmap(format) => {
+            if server_cannot_serve {
+                return match demux_fallback(options, stream, DemuxKind::Bitmap(format)) {
+                    Some(source) => Ok(plan_with(source)),
+                    None => Err(CueError::ServerRefused),
+                };
+            }
             let url = source_url(stream, format.extension())?;
             Ok(plan_with(CueSource::Bitmap { url, format }))
         }
     }
 }
 
-/// Parse SRT text into cues, in file order. A leading BOM is tolerated, CRLF is
-/// line-split away, blank lines separate blocks, and a block's cue is its
+/// Fold CRLF and CR-only line endings to LF. `str::lines` splits on LF and
+/// CRLF but not on a lone CR (classic-Mac SRT/ASS exports), which would
+/// otherwise read as one giant line; CRLF must fold first or it would become
+/// two LFs (a spurious blank line).
+fn normalize_newlines(input: &str) -> String {
+    input.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Parse SRT text into cues, in file order. A leading BOM is tolerated, CRLF,
+/// LF and CR-only line endings are all line-split (see `normalize_newlines`),
+/// blank lines separate blocks, and a block's cue is its
 /// `-->` timing line plus the text lines under it (joined with `\n`). Blocks
 /// without a parseable timing line, with `end <= start`, or with no text are
 /// skipped. Times accept `HH:MM:SS,mmm` and `MM:SS,mmm`; the fraction is read
@@ -525,6 +664,8 @@ pub fn plan_with_options(
 /// parser's.
 pub fn parse_srt(input: &str) -> Vec<Cue> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let normalized = normalize_newlines(input);
+    let input = normalized.as_str();
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     for line in input.lines() {
@@ -572,28 +713,64 @@ fn parse_srt_block(lines: &[&str]) -> Option<Cue> {
 
 /// Parse the `Dialogue:` events of an ASS/SSA script into cues, in file order.
 /// Only the timing and the plain text survive: override blocks (`{...}`) are
-/// dropped and `\N`/`\n` become newlines. The text is everything after the
-/// ninth comma of the event, so commas inside the spoken line are kept. Events
-/// with unparseable times, `end <= start`, or no surviving text are skipped.
-/// Times are `H:MM:SS.cc` (centiseconds, read as a decimal fraction).
+/// dropped and `\N`/`\n` become newlines. Event columns are located by name
+/// from the `Format:` line when one is present (it may reorder columns), and
+/// the standard ASS order otherwise; the text column absorbs the rest of the
+/// line, so commas inside the spoken line are kept. Events with unparseable
+/// times, `end <= start`, or no surviving text are skipped. Times are
+/// `H:MM:SS.cc` (centiseconds, read as a decimal fraction: `0:00:01.5` is
+/// 1500 ms, `0:00:01.05` is 1050 ms).
 pub fn parse_ass_dialogue(input: &str) -> Vec<Cue> {
+    let normalized = normalize_newlines(input);
+    let input = normalized.as_str();
+    // The standard ASS event order, used until a `Format:` line says otherwise.
+    let mut columns: Vec<String> = [
+        "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect",
+        "text",
+    ]
+    .iter()
+    .map(|c| c.to_string())
+    .collect();
     let mut cues = Vec::new();
     for line in input.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("Dialogue:") else {
-            continue;
-        };
-        // Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text.
-        let fields: Vec<&str> = rest.splitn(10, ',').collect();
-        if fields.len() < 10 {
+        let trimmed = line.trim_start();
+        if let Some(fmt) = trimmed.strip_prefix("Format:") {
+            let cols: Vec<String> = fmt
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            if cols.iter().any(|c| c == "text") {
+                columns = cols;
+            }
             continue;
         }
-        let (Some(start_ms), Some(end_ms)) = (hms_to_ms(fields[1]), hms_to_ms(fields[2])) else {
+        let Some(rest) = trimmed.strip_prefix("Dialogue:") else {
+            continue;
+        };
+        let pos = |name: &str| columns.iter().position(|c| c == name);
+        let (Some(start_at), Some(end_at), Some(text_at)) =
+            (pos("start"), pos("end"), pos("text"))
+        else {
+            continue;
+        };
+        if start_at >= text_at || end_at >= text_at {
+            continue;
+        }
+        // Split only up to the text column: everything from there on (commas
+        // included) is the spoken line.
+        let fields: Vec<&str> = rest.splitn(text_at + 1, ',').collect();
+        if fields.len() <= text_at {
+            continue;
+        }
+        let (Some(start_ms), Some(end_ms)) =
+            (hms_to_ms(fields[start_at]), hms_to_ms(fields[end_at]))
+        else {
             continue;
         };
         if end_ms <= start_ms {
             continue;
         }
-        let text = ass_plain_text(fields[9]);
+        let text = ass_plain_text(fields[text_at]);
         if text.is_empty() {
             continue;
         }
@@ -683,39 +860,6 @@ fn hms_to_ms(s: &str) -> Option<u64> {
 pub fn cues_at<'a>(cues: &'a [Cue], t_ms: u64) -> impl Iterator<Item = &'a Cue> {
     cues.iter()
         .filter(move |c| c.start_ms <= t_ms && t_ms < c.end_ms)
-}
-
-/// Re-anchor cue times by `delta_ms` (added to both bounds): the textual/
-/// bitmap path's answer to a seek, where the playhead jumps by the same delta
-/// the caller computed for the seek. Times clamp at zero; a cue that ends at
-/// or before zero after the shift is dropped, a cue straddling zero starts at
-/// zero. Order is preserved. (The ASS renderer does not use this: it reads
-/// `UriClock` directly and libass owns its event times.)
-///
-/// With a sampled clock (module doc) a seek re-anchors rather than shifting:
-/// after `seekDone` + the first `currentTime`, samples come from the new
-/// anchor and the frame rendered at the old one is invalidated. This helper
-/// is for callers holding cue times in the *pre-seek* timeline (a retained
-/// text/bitmap set): shifting them by the seek delta puts them on the new
-/// anchor's timeline before the next sampled [`cues_at`] poll. It performs
-/// no interpolation across the jump.
-pub fn rebase_after_seek(cues: &[Cue], delta_ms: i64) -> Vec<Cue> {
-    let shift = |t: u64| -> i64 {
-        i64::try_from(t).unwrap_or(i64::MAX).saturating_add(delta_ms)
-    };
-    let mut out = Vec::with_capacity(cues.len());
-    for cue in cues {
-        let end = shift(cue.end_ms);
-        if end <= 0 {
-            continue;
-        }
-        out.push(Cue {
-            start_ms: shift(cue.start_ms).max(0) as u64,
-            end_ms: end as u64,
-            text: cue.text.clone(),
-        });
-    }
-    out
 }
 
 #[cfg(test)]
@@ -865,6 +1009,11 @@ mod tests {
             Err(CueError::ExternalUnavailable),
             "an index that names the audio stream"
         );
+        assert_eq!(
+            plan(&streams, SubtitleSelection::Stream(-1)),
+            Err(CueError::ExternalUnavailable),
+            "a negative index (Jellyfin's -1 = off sentinel) selects nothing"
+        );
     }
 
     #[test]
@@ -906,12 +1055,38 @@ mod tests {
     }
 
     #[test]
-    fn embedded_text_without_external_support_is_unavailable() {
+    fn embedded_text_without_external_support_is_server_refused() {
         let mut s = stream(2, "ass");
         s.supports_external_stream = false;
         assert_eq!(
             plan(&[s], SubtitleSelection::Stream(2)),
-            Err(CueError::ExternalUnavailable)
+            Err(CueError::ServerRefused)
+        );
+    }
+
+    #[test]
+    fn embedded_bitmap_without_external_support_is_server_refused() {
+        // The gate is not text-only: a server that cannot extract this PGS
+        // track must not be planned to a hoped-for `Stream.pgs` either.
+        let mut s = stream(5, "pgssub");
+        s.supports_external_stream = false;
+        assert_eq!(
+            plan(&[s.clone()], SubtitleSelection::Stream(5)),
+            Err(CueError::ServerRefused)
+        );
+        // Behind the explicit flag the same track plans the last-resort demux.
+        let opts = PlanOptions {
+            allow_local_demux: true,
+            local_file_url: Some("/Videos/x/stream.mkv".into()),
+        };
+        let p = plan_with_options(&[s], SubtitleSelection::Stream(5), &opts).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::LocalDemux {
+                url: "/Videos/x/stream.mkv".into(),
+                stream_index: 5,
+                kind: DemuxKind::Bitmap(BitmapFormat::Pgs),
+            }
         );
     }
 
@@ -925,8 +1100,8 @@ mod tests {
         let streams = vec![s];
         assert_eq!(
             plan(&streams, SubtitleSelection::Stream(8)),
-            Err(CueError::ExternalUnavailable),
-            "the default plan never demuxes locally"
+            Err(CueError::ServerRefused),
+            "the default plan never demuxes locally; the server refused the track"
         );
         let flag_no_url = PlanOptions {
             allow_local_demux: true,
@@ -934,7 +1109,7 @@ mod tests {
         };
         assert_eq!(
             plan_with_options(&streams, SubtitleSelection::Stream(8), &flag_no_url),
-            Err(CueError::ExternalUnavailable),
+            Err(CueError::ServerRefused),
             "flag on but no session file URL: still a decline, never a guessed URL"
         );
         let file_url = format!("/Videos/{ITEM}/{SOURCE}/stream.mkv");
@@ -1062,29 +1237,103 @@ mod tests {
     }
 
     #[test]
-    fn rebase_positive_shifts_forward() {
-        let cues = sample_cues();
-        let out = rebase_after_seek(&cues, 1500);
-        assert_eq!(out.len(), 3);
-        assert_eq!((out[0].start_ms, out[0].end_ms), (2500, 4500));
-        assert_eq!((out[2].start_ms, out[2].end_ms), (6500, 7500));
-        assert_eq!(out[1].text, "overlap", "text rides along untouched");
+    fn debug_output_never_carries_the_credential() {
+        // Plan v2 §10: diagnostics log Debug output, so no `{:?}` of a type
+        // holding a URL may contain the credential query, in either spelling.
+        let mut s = stream(8, "ass");
+        s.supports_external_stream = false;
+        s.delivery_url = Some(format!(
+            "https://user:pass@192.168.1.10:8096/Videos/{ITEM}/{SOURCE}/\
+             Subtitles/8/0/Stream.ass?api_key=tok-secret"
+        ));
+        let opts = PlanOptions {
+            allow_local_demux: true,
+            local_file_url: Some("http://192.168.1.10:8096/Videos/x/stream.mkv?ApiKey=tok-secret".into()),
+        };
+        let printed = format!("{:?} {:?} {:?}", s, opts, opts.local_file_url.as_deref().map(redacted_url));
+        assert!(!printed.contains("tok-secret"), "{printed}");
+        assert!(!printed.contains("api_key"), "{printed}");
+        assert!(!printed.contains("ApiKey"), "{printed}");
+        assert!(!printed.contains("user:pass"), "{printed}");
+        assert!(printed.contains("/Videos/"), "the path head still prints: {printed}");
+
+        // And a whole plan: the LocalDemux URL (credentialled by construction)
+        // is redacted by SubtitlePlan's Debug too. (The delivery URL above is
+        // on-server, so this track plans through it; drop it to reach the flag.)
+        let mut bare = stream(8, "ass");
+        bare.supports_external_stream = false;
+        let p = plan_with_options(&[bare], SubtitleSelection::Stream(8), &opts).unwrap();
+        let printed = format!("{p:?}");
+        assert!(!printed.contains("tok-secret"), "{printed}");
+        assert!(!printed.contains("ApiKey"), "{printed}");
+        assert!(printed.contains("stream.mkv"), "{printed}");
     }
 
     #[test]
-    fn rebase_negative_clamps_and_drops() {
-        let cues = sample_cues();
-        let out = rebase_after_seek(&cues, -2500);
-        // "first" (1000..3000) straddles zero and clamps; "overlap" (2000..4000)
-        // becomes 0..1500; nothing here ends at or before zero, so all survive.
-        assert_eq!(out.len(), 3, "{out:?}");
-        assert_eq!((out[0].start_ms, out[0].end_ms), (0, 500));
-        assert_eq!((out[1].start_ms, out[1].end_ms), (0, 1500));
+    fn absolute_on_server_delivery_url_plans_by_path() {
+        let mut s = stream(2, "subrip");
+        s.is_external = true;
+        s.delivery_method = Some("External".into());
+        s.delivery_url = Some(format!(
+            "http://192.168.1.10:8096/Videos/{ITEM}/{SOURCE}/Subtitles/2/0/Stream.srt?api_key=tok"
+        ));
+        let p = plan(&[s], SubtitleSelection::Stream(2)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Srt {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/2/0/Stream.srt")
+            }
+        );
+    }
 
-        let out = rebase_after_seek(&cues, -3000);
-        // Now "first" ends exactly at zero — exclusive end, so it is gone.
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert_eq!(out[0].text, "overlap");
-        assert_eq!((out[0].start_ms, out[0].end_ms), (0, 1000));
+    #[test]
+    fn stream_without_extension_gets_the_asked_format() {
+        let mut s = stream(3, "srt");
+        s.is_external = true;
+        s.delivery_url = Some(format!(
+            "/Videos/{ITEM}/{SOURCE}/Subtitles/3/0/Stream?api_key=tok"
+        ));
+        let p = plan(&[s], SubtitleSelection::Stream(3)).unwrap();
+        assert_eq!(
+            p.source,
+            CueSource::Srt {
+                url: format!("/Videos/{ITEM}/{SOURCE}/Subtitles/3/0/Stream.srt")
+            }
+        );
+    }
+
+    #[test]
+    fn ass_format_line_reorders_dialogue_columns() {
+        // End before Start in the declared Format: the times must be read by
+        // column name, not by the standard positions.
+        let ass = "[Events]\n\
+                   Format: Layer, End, Start, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:05.00,0:00:01.00,Default,,0,0,0,,Swapped, still commas\n";
+        let cues = parse_ass_dialogue(ass);
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 5000));
+        assert_eq!(cues[0].text, "Swapped, still commas");
+    }
+
+    #[test]
+    fn ass_fraction_is_a_decimal_fraction() {
+        // The documented drift, pinned: one fractional digit is tenths of a
+        // second (500 ms), two are centiseconds (50 ms) — right-padded, never
+        // read as a bare millisecond count.
+        let ass = "Dialogue: 0,0:00:01.5,0:00:02.05,Default,,0,0,0,,Fractions\n";
+        let cues = parse_ass_dialogue(ass);
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1500, 2050));
+    }
+
+    #[test]
+    fn srt_with_cr_only_line_endings() {
+        let srt = "1\r00:00:01,000 --> 00:00:02,000\rMac line endings\r\r\
+                   2\r00:00:03,000 --> 00:00:04,000\rSecond cue\r";
+        let cues = parse_srt(srt);
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (1000, 2000));
+        assert_eq!(cues[0].text, "Mac line endings");
+        assert_eq!(cues[1].text, "Second cue");
     }
 }
