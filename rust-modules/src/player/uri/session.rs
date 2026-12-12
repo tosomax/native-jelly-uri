@@ -85,9 +85,33 @@ pub const SEEK_TIMEOUT_MS: u64 = 30_000;
 /// is emitted anyway — a quarantined bus session must not strand the play (the reference
 /// implementation's release allowance).
 pub const RELEASE_ALLOWANCE_MS: u64 = 10_000;
+/// A pause with no `paused` event is assumed once the clock has been frozen this
+/// long (red team §1); it never hands off.
+pub const PAUSE_ASSUME_MS: u64 = 3_000;
 /// The prepared handoff seeks the feed demux this far before the last confirmed sample
 /// (plan v3: ~1–2 s), so the feed's Load lands on a keyframe-backed position.
 pub const PREPARE_FEED_BACKOFF_MS: u64 = 1_500;
+
+/// Whether a bus release ever failed to confirm and this process's URI option is
+/// quarantined for the rest of its life (red team §3): once sealed, every later
+/// play goes straight to feed — `begin` refuses without touching the bus. A
+/// deadline never proves a release; only the transport's confirmed unregister
+/// clears a session, and its absence seals this.
+static URI_QUARANTINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once any URI session's release failed to confirm (see above).
+pub fn uri_quarantined() -> bool {
+    URI_QUARANTINED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn seal_quarantine() {
+    URI_QUARANTINED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn reset_quarantine_for_test() {
+    URI_QUARANTINED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The one handoff permission of a play, as a linear token (v5 D1): minted by
 /// [`UriSession::begin`], consumed exactly once when a failure prepares the
@@ -154,6 +178,11 @@ struct SeekNow {
     seek_done: bool,
 }
 
+struct PendingResume {
+    target_ms: u64,
+    sent_ms: u64,
+}
+
 struct PendingSelect {
     index: i64,
     sent_ms: u64,
@@ -192,8 +221,9 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     attempt: u64,
     expectation: Option<ExpectationBasis>,
     expectation_sent: bool,
-    pending_pause: bool,
-    pending_resume: Option<u64>,
+    pending_pause: Option<u64>,
+    pending_resume: Option<PendingResume>,
+    window_place_retried: bool,
     last_progress_ms: u64,
 }
 
@@ -228,8 +258,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             attempt: 0,
             expectation: None,
             expectation_sent: false,
-            pending_pause: false,
+            pending_pause: None,
             pending_resume: None,
+            window_place_retried: false,
             last_progress_ms: 0,
         }
     }
@@ -337,8 +368,20 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.queued_effects.clear();
         self.expectation = expectation;
         self.expectation_sent = false;
-        self.pending_pause = false;
+        self.pending_pause = None;
         self.pending_resume = None;
+        self.window_place_retried = false;
+        if uri_quarantined() {
+            // Quarantined for the process (red team §3): never offer URI again.
+            // No attempt starts, no bus call is made; the caller runs feed.
+            UriDiag::Declined {
+                reason: nj_platform::tv::uri::diag::Reason::WindowUnconfirmed,
+            }
+            .emit();
+            self.handoff_token = None;
+            self.state = SessionState::HandedOff;
+            return;
+        }
         self.last_progress_ms = now_ms;
         self.attempt = nj_platform::tv::uri::diag::next_attempt();
         self.clock.set_attempt(self.attempt);
@@ -421,16 +464,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_id = self.window.create(mt);
             self.window_live = self.window_id.is_some();
             if self.window_live {
-                let rv = self.window.place(mt, None);
-                UriDiag::Window {
-                    attempt: self.attempt,
-                    placed: rv != 0,
-                    step: "place",
-                    src_w: nj_platform::tv::uri::CANVAS.0,
-                    src_h: nj_platform::tv::uri::CANVAS.1,
-                    rv,
-                }
-                .emit();
+                self.place_window(mt, None, now_ms);
             } else {
                 UriDiag::Window {
                     attempt: self.attempt,
@@ -444,7 +478,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             }
             self.state = SessionState::WindowReady;
         }
-        if self.state == SessionState::WindowReady && self.client.phase() == ClientPhase::Registered {
+        if self.terminal.is_none()
+            && self.state == SessionState::WindowReady
+            && self.client.phase() == ClientPhase::Registered
+        {
             let window_id = self.window_id.clone();
             // A refusal here is the client's ladder speaking (climb or fail); the next
             // Registered phase re-enters this arm with the same window held.
@@ -509,16 +546,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             UriEvent::VideoInfo { width, height } => {
                 crate::player::SHARED.seen_frame.store(true, Relaxed);
                 if self.window_live {
-                    let rv = self.window.place(mt, Some((width, height)));
-                    UriDiag::Window {
-                        attempt: self.attempt,
-                        placed: rv != 0,
-                        step: "place",
-                        src_w: width,
-                        src_h: height,
-                        rv,
-                    }
-                    .emit();
+                    self.place_window(mt, Some((width, height)), now_ms);
                 }
             }
             UriEvent::TrackSelected {
@@ -536,12 +564,13 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         .playpos_ns
                         .store((confirmed as i64).saturating_mul(1_000_000), Relaxed);
                 }
-                if let Some(target) = self.pending_resume.take() {
+                if let Some(pending) = self.pending_resume.take() {
+                    self.paused = false;
                     UriDiag::Control {
                         attempt: self.attempt,
                         verb: "resume",
                         done: true,
-                        target_ms: target,
+                        target_ms: pending.target_ms,
                         got_ms: self.clock.confirmed_ms(),
                         discarded: None,
                         after_ms: None,
@@ -560,8 +589,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             }
             UriEvent::Playing => self.on_playing(now_ms),
             UriEvent::Paused => {
-                if self.pending_pause {
-                    self.pending_pause = false;
+                if self.pending_pause.take().is_some() {
                     let pos = self.clock.now_ms(now_ms).unwrap_or(0);
                     UriDiag::Control {
                         attempt: self.attempt,
@@ -642,6 +670,49 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
     }
 
+    /// Place the window, with the red-team §2 rule: an `rv=0` retries once on the
+    /// canvas source; a second refusal declines the play (handoff) — never enter
+    /// `Playing` on an unconfirmed plane. Degenerate coded sizes are clamped by
+    /// `placement()` and a zero size never overwrites a good source.
+    fn place_window(&mut self, mt: &MainThread, coded: Option<(u32, u32)>, now_ms: u64) {
+        let (src_w, src_h) = {
+            let p = nj_platform::tv::uri::placement(coded);
+            (p.src_w as u32, p.src_h as u32)
+        };
+        let rv = self.window.place(mt, coded);
+        UriDiag::Window {
+            attempt: self.attempt,
+            placed: rv != 0,
+            step: "place",
+            src_w,
+            src_h,
+            rv,
+        }
+        .emit();
+        if rv != 0 {
+            self.window_place_retried = false;
+            return;
+        }
+        if self.window_place_retried {
+            self.fail("window-unconfirmed", now_ms);
+            return;
+        }
+        self.window_place_retried = true;
+        let rv = self.window.place(mt, None);
+        UriDiag::Window {
+            attempt: self.attempt,
+            placed: rv != 0,
+            step: "place",
+            src_w: nj_platform::tv::uri::CANVAS.0,
+            src_h: nj_platform::tv::uri::CANVAS.1,
+            rv,
+        }
+        .emit();
+        if rv == 0 {
+            self.fail("window-unconfirmed", now_ms);
+        }
+    }
+
     fn on_playing(&mut self, now_ms: u64) {
         if let Some(sent) = self.play_sent_ms.take() {
             UriDiag::Play {
@@ -652,7 +723,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             }
             .emit();
             self.state = SessionState::Playing;
-            self.paused = false;
+            // A resume confirms only on the first currentTime after it (red team
+            // §1): until then the session still reads paused, whatever `playing`
+            // said. The clock rebases now; the confirming sample re-anchors it.
+            if self.pending_resume.is_none() {
+                self.paused = false;
+            }
             self.last_progress_ms = now_ms;
             self.clock.on_playing(now_ms);
         } else if self.state == SessionState::Playing && !self.paused {
@@ -832,6 +908,41 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.terminal.is_some() {
             return;
         }
+        // Pause deadline (red team §1): a pause is *assumed* once the clock has been
+        // frozen 3 s with no `paused` event — a real case on this service. It is
+        // never a handoff: the freeze is already the safe state.
+        if let Some(sent) = self.pending_pause {
+            if now_ms.saturating_sub(sent) >= PAUSE_ASSUME_MS {
+                self.pending_pause = None;
+                let pos = self.clock.now_ms(now_ms).unwrap_or(0);
+                UriDiag::Control {
+                    attempt: self.attempt,
+                    verb: "pause",
+                    done: true,
+                    target_ms: pos,
+                    got_ms: Some(pos),
+                    discarded: None,
+                    after_ms: None,
+                }
+                .emit();
+            }
+        }
+        if let Some(pending) = self.pending_resume {
+            if now_ms.saturating_sub(pending.sent_ms) > PLAY_TIMEOUT_MS {
+                UriDiag::Control {
+                    attempt: self.attempt,
+                    verb: "resume",
+                    done: false,
+                    target_ms: pending.target_ms,
+                    got_ms: self.clock.confirmed_ms(),
+                    discarded: None,
+                    after_ms: Some(now_ms.saturating_sub(pending.sent_ms)),
+                }
+                .emit();
+                self.fail("play-timeout", now_ms);
+                return;
+            }
+        }
         let due = |limit: u64, since: u64| now_ms.saturating_sub(since) > limit;
         if self.loaded_ms.is_none() {
             match self.client.phase() {
@@ -989,6 +1100,13 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             return;
         }
         self.terminal = None;
+        if !released {
+            // The deadline proves nothing about the release: the bus session is
+            // unconfirmed, so URI is quarantined for the rest of the process and
+            // the window is left undestroyed (destroy only ever follows a
+            // confirmed release, above).
+            seal_quarantine();
+        }
         if released && self.window_live {
             self.window.release(mt);
             self.window_live = false;
@@ -1049,7 +1167,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             return Err(ClientError::Busy);
         }
         self.client.pause(now_ms)?;
-        self.pending_pause = true;
+        self.pending_pause = Some(now_ms);
         self.paused = true;
         self.clock.on_paused(now_ms);
         Ok(())
@@ -1061,7 +1179,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.state != SessionState::Playing || !self.paused {
             return Err(ClientError::Busy);
         }
-        self.pending_resume = Some(self.clock.now_ms(now_ms).unwrap_or(0));
+        self.pending_resume = Some(PendingResume {
+            target_ms: self.clock.now_ms(now_ms).unwrap_or(0),
+            sent_ms: now_ms,
+        });
         self.send_play(now_ms);
         if self.terminal.is_some() {
             self.pending_resume = None;
@@ -1197,6 +1318,10 @@ mod tests {
         released_sessions: Vec<u64>,
         next_session: u64,
         silent_register: bool,
+        // Release only after this many transport polls since close (0 = immediate).
+        release_after_polls: u32,
+        polls_since_close: std::cell::Cell<u32>,
+        closed: std::cell::Cell<bool>,
     }
 
     impl Fake {
@@ -1235,6 +1360,10 @@ mod tests {
             Ok(())
         }
         fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+            if self.closed.get() {
+                self.polls_since_close
+                    .set(self.polls_since_close.get().saturating_add(1));
+            }
             self.inbound
                 .drain(..)
                 .map(|(request, method, payload)| Inbound {
@@ -1246,26 +1375,49 @@ mod tests {
                 .collect()
         }
         fn close(&mut self, session: SessionId) {
-            self.released_sessions.push(session.0);
+            if self.release_after_polls == 0 {
+                self.released_sessions.push(session.0);
+            } else {
+                self.closed.set(true);
+            }
         }
         fn released(&self, session: SessionId) -> bool {
             self.released_sessions.contains(&session.0)
+                || (self.release_after_polls > 0
+                    && self.polls_since_close.get() >= self.release_after_polls)
         }
     }
 
-    #[derive(Default)]
     struct FakeWindow {
         id: Option<String>,
         released: bool,
+        creates: u32,
+        placed: Vec<(u32, u32)>,
+        place_rv: i32,
+    }
+
+    impl FakeWindow {
+        fn new() -> Self {
+            Self {
+                id: None,
+                released: false,
+                creates: 0,
+                placed: Vec::new(),
+                place_rv: 1,
+            }
+        }
     }
 
     impl ExportedWindow for FakeWindow {
         fn create(&mut self, _mt: &MainThread) -> Option<String> {
+            self.creates += 1;
             self.id = Some("win-1".into());
             self.id.clone()
         }
-        fn place(&mut self, _mt: &MainThread, _coded: Option<(u32, u32)>) -> i32 {
-            1
+        fn place(&mut self, _mt: &MainThread, coded: Option<(u32, u32)>) -> i32 {
+            let p = nj_platform::tv::uri::placement(coded);
+            self.placed.push((p.src_w as u32, p.src_h as u32));
+            self.place_rv
         }
         fn release(&mut self, _mt: &MainThread) {
             self.id = None;
@@ -1286,7 +1438,7 @@ mod tests {
     }
 
     fn begun(desired: Option<i64>, resume: Option<u64>) -> TestSession {
-        let mut session = UriSession::new(Fake::default(), FakeWindow::default());
+        let mut session = UriSession::new(Fake::default(), FakeWindow::new());
         session.begin(
             "http://h/v.mkv?ApiKey=t".into(),
             "app",
@@ -1397,7 +1549,7 @@ mod tests {
                 silent_register: true,
                 ..Fake::default()
             },
-            FakeWindow::default(),
+            FakeWindow::new(),
         );
         session.begin("http://h/v".into(), "app", None, None, 0, "mkv", "hevc", 1, 0, None, 0);
         let effects = tick(&mut session, REGISTER_TIMEOUT_MS + 1);
@@ -1472,8 +1624,14 @@ mod tests {
             .transport()
             .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
         tick(&mut session, 202);
-        assert!(!session.is_paused());
-        assert_eq!(session.clock_mut().now_ms(1_202), Some(6078));
+        assert!(session.is_paused(), "`playing` alone does not confirm a resume");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":6100,"mediaId":"m1"}"#);
+        tick(&mut session, 300);
+        assert!(!session.is_paused(), "the first currentTime after resume confirms it");
+        assert_eq!(session.clock_mut().now_ms(1_300), Some(7100));
     }
 
     #[test]
@@ -1618,7 +1776,7 @@ mod tests {
     fn shared_contract_writes_duration_playpos_and_seen_frame() {
         let _serial = nj_base::testlock::serial();
         crate::player::SHARED.reset_session();
-        let mut session = UriSession::new(Fake::default(), FakeWindow::default());
+        let mut session = UriSession::new(Fake::default(), FakeWindow::new());
         session.begin(
             "http://h/v.mkv".into(),
             "app",
@@ -1693,5 +1851,367 @@ mod tests {
             session.client_mut().transport().methods().iter().filter(|m| **m == "play").count() >= 2,
             "resumed after the verified switch"
         );
+    }
+    #[test]
+    fn pause_has_a_deadline() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.pause(100).unwrap();
+        // No `paused` event ever arrives (a real case): at 3 s frozen the pause is
+        // assumed — and crucially there is no handoff for an unconfirmed pause.
+        let effects = tick(&mut session, 100 + PAUSE_ASSUME_MS);
+        assert!(session.is_paused());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        // A late `paused` after the assumption is harmless.
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"paused":true,"mediaId":"m1"}"#);
+        tick(&mut session, 3_200);
+        assert!(session.is_paused());
+        assert_eq!(session.state(), SessionState::Playing);
+        // Resume confirms only on the first currentTime, not on `playing`.
+        session.resume(3_300).unwrap();
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 3_400);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 3_401);
+        assert!(session.is_paused(), "playing alone never confirms a resume");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":9000,"mediaId":"m1"}"#);
+        tick(&mut session, 3_500);
+        assert!(!session.is_paused());
+    }
+
+    #[test]
+    fn place_zero_declines() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = UriSession::new(
+            Fake::default(),
+            FakeWindow {
+                place_rv: 0,
+                ..FakeWindow::new()
+            },
+        );
+        session.begin(
+            "http://h/v.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            None,
+            0,
+        );
+        let effects = tick(&mut session, 10);
+        assert_eq!(session.window.placed.len(), 2, "initial place + one canvas retry");
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "window-unconfirmed")),
+            "{effects:?}"
+        );
+        assert!(
+            !session.client_mut().transport().methods().contains(&"load"),
+            "never load (let alone play) on an unconfirmed plane"
+        );
+    }
+
+    #[test]
+    fn video_info_is_clamped() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.window.placed.clear();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // Degenerate 0x0: ignored entirely, a good source is never overwritten by it.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"videoInfo":{"width":0,"height":0},"mediaId":"m1"}"#);
+        tick(&mut session, 100);
+        assert!(session.window.placed.is_empty(), "0x0 places nothing");
+        // Legitimate coded size beyond the canvas passes through (3840 on a 1920 canvas).
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"videoInfo":{"width":3840,"height":1608},"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        assert_eq!(session.window.placed.last(), Some(&(3840, 1608)));
+        // Absurd sizes clamp to the 8K ceiling.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"videoInfo":{"width":16384,"height":8640},"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.window.placed.last(), Some(&(7680, 4320)));
+        assert_eq!(session.state(), SessionState::Playing);
+    }
+
+    #[test]
+    fn only_seek_done_lands() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        let seek = session.client_mut().transport().request_of("seek");
+        session
+            .client_mut()
+            .transport()
+            .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 101);
+        assert_eq!(session.state(), SessionState::Seeking, "an ack is never a landing");
+    }
+
+    #[test]
+    fn seek_done_needs_its_id() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = playing_session();
+        session.seek(60_000, 100).unwrap();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // Bare seekDone (no media id) and another media's seekDone: neither lands.
+        session.client_mut().transport().queue(sub, "subscribe", r#"{"seekDone":true}"#);
+        tick(&mut session, 101);
+        assert_eq!(session.state(), SessionState::Seeking);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"other"},"currentTime":1}"#);
+        tick(&mut session, 102);
+        assert_eq!(session.state(), SessionState::Seeking);
+        // The loaded media's attributed seekDone, then its first currentTime, lands.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":59900}"#);
+        tick(&mut session, 103);
+        assert_eq!(session.state(), SessionState::Playing);
+    }
+
+    fn playing_with_delayed_release() -> TestSession {
+        let mut session = UriSession::new(
+            Fake {
+                release_after_polls: 3,
+                ..Fake::default()
+            },
+            FakeWindow::new(),
+        );
+        session.begin(
+            "http://h/v.mkv?ApiKey=t".into(),
+            "app",
+            None,
+            None,
+            3_600_000_000_000,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            Some(ExpectationBasis {
+                patch: true,
+                edid_dts: true,
+                out: nj_platform::tv::uri::diag::SoundOut::Earc,
+            }),
+            0,
+        );
+        loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        session
+    }
+
+    #[test]
+    fn release_is_confirmed_before_destroy() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_with_delayed_release();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"error":{"errorCode":200,"errorText":"boom"},"mediaId":"m1"}"#,
+        );
+        // Failure decided: PrepareFeed fires, but no handoff and no destroy yet —
+        // the release is not confirmed (the fake needs 3 polls after close).
+        let effects = tick(&mut session, 1_000);
+        assert!(effects.iter().any(|e| matches!(e, Effect::PrepareFeed { .. })), "{effects:?}");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        assert!(session.window_live(), "destroy only ever follows a confirmed release");
+        let mut effects = Vec::new();
+        for now in 1_001..1_010 {
+            effects = tick(&mut session, now);
+            if effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })) {
+                break;
+            }
+        }
+        assert!(effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })), "{effects:?}");
+        assert!(!session.window_live(), "destroyed after the confirmed release");
+        assert!(!uri_quarantined(), "a confirmed release never quarantines");
+    }
+
+    #[test]
+    fn quarantined_session_never_offers_uri_again() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = UriSession::new(
+            Fake {
+                release_after_polls: u32::MAX,
+                ..Fake::default()
+            },
+            FakeWindow::new(),
+        );
+        session.begin(
+            "http://h/v.mkv?ApiKey=t".into(),
+            "app",
+            None,
+            None,
+            3_600_000_000_000,
+            "mkv",
+            "hevc",
+            1,
+            0,
+            None,
+            0,
+        );
+        loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"error":{"errorCode":200,"errorText":"boom"},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 1_000);
+        assert!(session.window_live(), "unconfirmed release: window left alone");
+        let effects = tick(&mut session, 1_000 + RELEASE_ALLOWANCE_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { .. })),
+            "the allowance lapse still hands off, window quarantined: {effects:?}"
+        );
+        assert!(uri_quarantined(), "sealed for the rest of the process");
+        // Every later play is offered feed only: begin refuses without a bus call.
+        let mut next = begun(None, None);
+        assert_eq!(next.state(), SessionState::HandedOff);
+        assert!(next.client_mut().transport().sent.is_empty(), "no register, no load");
+        assert!(!next.handoff_available());
+        reset_quarantine_for_test();
+    }
+
+    #[test]
+    fn window_is_per_session() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert_eq!(session.window.creates, 1);
+        session.stop(100);
+        tick(&mut session, 101);
+        assert!(!session.window_live());
+        assert!(session.window.released, "destroyed with its session, after release");
+        // The next play on the same session object makes a fresh window.
+        session.begin(
+            "http://h/v2.mkv".into(),
+            "app",
+            None,
+            None,
+            0,
+            "mkv",
+            "h264",
+            1,
+            0,
+            None,
+            200,
+        );
+        loaded_session(&mut session, 210);
+        assert_eq!(session.window.creates, 2, "one window per session, never shared");
+    }
+
+    #[test]
+    fn teardown_always_unloads() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        session.stop(100);
+        let effects = tick(&mut session, 101);
+        assert_eq!(effects, [Effect::Released]);
+        assert!(
+            session.client_mut().transport().methods().contains(&"unload"),
+            "stop always unloads before the release fence"
+        );
+    }
+
+    #[test]
+    fn drop_hands_off_once() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"error":{"errorCode":200,"errorText":"boom"},"mediaId":"m1"}"#,
+        );
+        let mut handed = 0;
+        let mut prepared = 0;
+        for now in [1_000, 1_100, 1_200, 1_300, 1_400] {
+            for effect in tick(&mut session, now) {
+                match effect {
+                    Effect::HandedOff { .. } => handed += 1,
+                    Effect::PrepareFeed { .. } => prepared += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((prepared, handed), (1, 1), "one preparation, one handoff, ever");
+    }
+
+    #[test]
+    fn load_timeout_unloads_first() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(None, None);
+        tick(&mut session, 1); // load sent
+        let load = session.client_mut().transport().request_of("load");
+        // The load reply carries the mediaId but loadCompleted never arrives.
+        session
+            .client_mut()
+            .transport()
+            .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 2);
+        let effects = tick(&mut session, 2 + LOAD_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::HandedOff { reason, .. } if *reason == "load-timeout")),
+            "{effects:?}"
+        );
+        let methods = session.client_mut().transport().methods();
+        assert!(methods.contains(&"unload"), "unload precedes the handoff effect: {methods:?}");
     }
 }

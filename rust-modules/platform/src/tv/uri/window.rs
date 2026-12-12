@@ -35,9 +35,17 @@ pub struct Placement {
 /// when `videoInfo` has reported one (non-zero), else the canvas itself — the first
 /// frames then come out of a canvas-sized source until the real size arrives, which the
 /// reference implementation measured as harmless.
+/// Largest coded source rectangle accepted from `videoInfo` (8K). Legitimate coded
+/// sizes exceed the canvas (a 3840x1608 source on the 1920x1080 canvas is measured
+/// device behaviour), so the clamp is against absurd values, not the canvas; a zero
+/// dimension is degenerate and falls back to the canvas without overwriting a good
+/// source (red team §2).
+pub const MAX_CODED: (u32, u32) = (7680, 4320);
+
 pub fn placement(coded: Option<(u32, u32)>) -> Placement {
     let (src_w, src_h) = coded
         .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| (w.min(MAX_CODED.0), h.min(MAX_CODED.1)))
         .unwrap_or(CANVAS);
     Placement {
         src_w: src_w as i32,
@@ -148,6 +156,8 @@ mod tests {
         );
         assert_eq!(placement(Some((3840, 1608))).src_w, 3840);
         assert_eq!(placement(Some((3840, 1608))).src_h, 1608);
+        assert_eq!(placement(Some((16384, 8640))).src_w, MAX_CODED.0);
+        assert_eq!(placement(Some((16384, 8640))).src_h, MAX_CODED.1);
         assert_eq!(placement(Some((0, 720))), placement(None));
         assert_eq!(placement(Some((1280, 0))), placement(None));
     }
