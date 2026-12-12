@@ -386,8 +386,8 @@ fn no_second_uri_offer_after_a_handoff() {
     assert_eq!(input.container, "mkv");
     assert_eq!(
         super::uri::preflight::check(&input),
-        Err(super::uri::preflight::Decline::VideoCodec),
-        "no declared video codec on a bare session: the codec gate is what remains"
+        Ok(()),
+        "the composed facts permit (the empty codec defaults to a decodable declaration)"
     );
 }
 

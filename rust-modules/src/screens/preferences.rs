@@ -120,6 +120,14 @@ fn copy_text<'a>(subject: Subject, status: &'a str, direct_play: DirectPlayMode)
         } else { Cow::Borrowed(status) };
     }
     if forced { return Cow::Borrowed(nj_platform::i18n::msg::settings_playback_force_note()); }
+    // The TV-player picker's detail ends with the live patch line (R3): a fact
+    // about this television right now, never a gate on the switch (the opt-in is
+    // the whole of the safety story — plan v2 §gates).
+    if let Subject::Picker(PickerKind::UriEngine) = subject {
+        return Cow::Owned(format!("{}\n\naudio: dts_restore detected={}",
+            PickerKind::UriEngine.copy(),
+            if nj_platform::devcaps::dts_restore_detected() { "yes" } else { "no" }));
+    }
     Cow::Borrowed(match subject {
         Subject::Page(Kind::AudioSubtitles) => nj_platform::i18n::msg::settings_audio_account_note(),
         Subject::Page(Kind::Playback) => nj_platform::i18n::msg::settings_playback_copy(),
@@ -524,12 +532,8 @@ fn field_readout(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::SubtitleMode => subtitle_mode_readout(prefs.map_or(SubtitleMode::Default, |p| p.subtitle_mode)).into(),
         PickerKind::SubtitleSize => subtitle_size_label(crate::route::subtitle_size()).into(),
         PickerKind::SubtitlePosition => subtitle_position_label(crate::route::subtitle_position()).into(),
-        // The row's value carries the patch line live (R3): detected is a fact about
-        // this television right now, never a gate on the switch beside it.
-        PickerKind::UriEngine => format!("{} · audio: dts_restore detected={}",
-            if crate::route::uri_engine().is_on() { nj_platform::i18n::msg::settings_playback_instant_dpad_seeking_on() }
-            else { nj_platform::i18n::msg::settings_playback_instant_dpad_seeking_off() },
-            if nj_platform::devcaps::dts_restore_detected() { "yes" } else { "no" }),
+        // (The patch's live line rides this field's picker detail, not the narrow
+        // value column — see `copy_text`.)
         _ => {
             let current = resolve_value(field, quality, direct_play, prefs);
             field_options(field, quality, direct_play, prefs).into_iter().find(|(_, v)| *v == current)

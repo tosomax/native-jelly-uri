@@ -75,7 +75,7 @@
     "description": "HBR install failed: the installer's own reason (English, from the TV)."
   },
   "settings.playback.uri_engine": {
-    "value": "Play with the TV's own player (experimental)",
+    "value": "TV player (experimental)",
     "description": "Playback preference title: hand eligible direct-play files to the television's own media pipeline."
   },
   "settings.playback.uri_engine.copy": {
