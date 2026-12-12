@@ -1198,8 +1198,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.terminal.is_some() {
             return;
         }
-        self.clock.on_handoff(now_ms);
         self.handoff_position_ms = self.clock.now_ms(now_ms);
+        self.clock.on_handoff(now_ms);
         // Prepared handoff (v3), gated by the linear token (v5 D1): consumed here,
         // exactly once; without it there is nothing to prepare.
         if self.handoff_token.take().is_some() {
@@ -1946,7 +1946,7 @@ mod tests {
             .transport()
             .queue(sub, "subscribe", r#"{"endOfStream":true,"mediaId":"m1"}"#);
         let effects = tick(&mut session, 100);
-        assert_eq!(effects, [Effect::Ended]);
+        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Ended]);
         assert_eq!(session.state(), SessionState::Ended);
         assert!(crate::player::SHARED.ended.load(Relaxed));
         assert!(tick(&mut session, 200).is_empty());
@@ -1958,7 +1958,7 @@ mod tests {
         let mut session = playing_session();
         session.stop(100);
         let effects = tick(&mut session, 101);
-        assert_eq!(effects, [Effect::Released]);
+        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Released]);
         assert_eq!(session.state(), SessionState::Released);
         assert!(!session.window_live());
     }
@@ -2353,7 +2353,7 @@ mod tests {
         let mut session = playing_session();
         session.stop(100);
         let effects = tick(&mut session, 101);
-        assert_eq!(effects, [Effect::Released]);
+        assert_eq!(effects, [Effect::PlaneBound { bound: false }, Effect::Released]);
         assert!(
             session.client_mut().transport().methods().contains(&"unload"),
             "stop always unloads before the release fence"

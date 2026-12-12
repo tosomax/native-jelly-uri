@@ -434,11 +434,28 @@ impl Clock {
         }
     }
 
+    /// The display value at `t` with no staleness side effect (freeze valuations:
+    /// a seek/paused/handoff freeze is not a stale episode).
+    fn display_at(&mut self, t: u64) -> i64 {
+        if let Some((frozen, _)) = self.frozen {
+            return self.clamp_display(frozen);
+        }
+        match self.anchor {
+            Some((sa, ma)) => {
+                self.decay_delta(t);
+                self.clamp_display(sa + (t.saturating_sub(ma) as i64) + self.delta)
+            }
+            None => self
+                .seek_pending
+                .map_or(0, |seek| self.clamp_display(seek.target_ms)),
+        }
+    }
+
     fn freeze_at(&mut self, t: u64, kind: FrozenKind) {
         if self.frozen.is_some() {
             return;
         }
-        let value = self.now_ms(t).map_or(0, |ms| ms as i64);
+        let value = self.display_at(t);
         self.frozen = Some((value, kind));
     }
 
@@ -503,7 +520,7 @@ impl Clock {
         let frozen_value = if self.frozen.is_some() {
             None
         } else {
-            self.now_ms(t).map(|ms| ms as i64)
+            Some(self.display_at(t))
         };
         self.seek_pending = Some(PendingSeek {
             target_ms: clamp_service_ms(target_ms),
@@ -534,7 +551,7 @@ impl Clock {
 
     /// End of stream: freeze at min(display, duration); no sample is accepted after.
     pub fn on_end_of_stream(&mut self, t: u64) {
-        let value = self.now_ms(t).map_or(0, |ms| ms as i64);
+        let value = self.display_at(t);
         let clamped = if self.duration_ms > 0 {
             value.min(self.duration_ms)
         } else {
@@ -546,7 +563,7 @@ impl Clock {
     /// Handoff: epoch++ and freeze — no later URI sample is ever accepted.
     pub fn on_handoff(&mut self, t: u64) {
         self.epoch = self.epoch.saturating_add(1);
-        let value = self.frozen.map_or_else(|| self.now_ms(t).unwrap_or(0) as i64, |(f, _)| f);
+        let value = self.display_at(t);
         self.frozen = Some((value, FrozenKind::Ended));
     }
 }
@@ -638,11 +655,11 @@ mod tests {
         assert_eq!(c.confirmed_ms(), Some(300_950));
         // 17-18: seek sent (epoch 3->4); no seekDone, escape sample within LANDING
         // at >= SEEK_ESCAPE lands by sample (epoch 4->5). Display at send: the
-        // doc's footnote value (307370) ignores its own staleness ceiling; the
-        // §2 formula freezes at the crossing (302960). Asserted as computed.
+        // The doc's footnote (307370) decays delta past zero to -80; the §2
+        // decay-to-zero formula gives 307450. Asserted as computed.
         c.begin_seek(600_000, 720_000);
         assert_eq!(c.epoch(), 4);
-        assert_eq!(c.now_ms(720_000), Some(302_960), "staleness froze the display at its crossing before the send");
+        assert_eq!(c.now_ms(720_000), Some(307_450), "frozen at the send display (delta decayed to zero)");
         assert!(c.on_current_time(599_800, 721_500), "escape: 1500ms >= SEEK_ESCAPE, |s-T|=200 <= LANDING");
         assert_eq!(c.epoch(), 5);
         assert_eq!(c.now_ms(721_500), Some(599_800));
