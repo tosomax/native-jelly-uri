@@ -1,6 +1,6 @@
 name: Quick CI
 
-# WHAT THIS IS: the fast gate for this fork's `uri/**`, `ci/**` and `fix/**` lanes —
+# WHAT THIS IS: the fast gate for this fork's `uri/**`, `audio/**`, `ci/**` and `fix/**` lanes —
 # ONLY the two host jobs copied/adapted from ci.yml's host split (`host-lint` and
 # `host-unit-default`). It answers "does it still compile checked, and does the
 # default-feature unit suite still pass" in a few minutes on a warm cache. WHAT IT
@@ -45,7 +45,24 @@ name: Quick CI
 
 on:
   push:
-    branches: ['uri/**', 'ci/**', 'fix/**']
+    branches: ['uri/**', 'audio/**', 'ci/**', 'fix/**']
+    # Same reasoning as ci.yml's `paths` (see the comment there): neither job
+    # reads prose, so a docs-only push must not spend runner minutes. Every
+    # `.md` is excluded, with ONE re-include: `PRIVACY.md` is compiled into the
+    # binary via `include_str!` (telemetry tests) and read back by the
+    # `diag::schema` test, so changing it is a compile/test event, not prose.
+    # (`docs/screenshots/CREDITS.md` and `site/credits.html`, which ci.yml
+    # re-includes, are graded by `tests/test_demo_library.py` — that is
+    # `check-python`, which this gate does not run, so they stay excluded here.
+    # `site/**` is deployed by pages.yml, never built or checked here.)
+    # Patterns are evaluated in order: the later positive `PRIVACY.md`
+    # re-includes what the earlier `!*.md` / `!**/*.md` dropped.
+    paths:
+      - '**'
+      - '!*.md'
+      - '!**/*.md'
+      - '!site/**'
+      - 'PRIVACY.md'
   workflow_dispatch:
 
 permissions:

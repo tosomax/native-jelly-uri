@@ -1,16 +1,17 @@
 //! URI playback in the player: preflight gates, the session state machine and the
 //! epoch clock, over the platform transport in `nj_platform::tv::uri`.
 //!
-//! Staged core (docs/uri-engine-plan.md v5): the engine/route integration — the
-//! adapter's `Session::{Feed, Uri}` sum type, the exhaustive `teardown` match, and
+//! [`tracks`] is the container <-> service audio-track mapping, [`cues`] plans how a
+//! selected subtitle track reaches the app's renderer. The engine/route integration —
+//! the adapter's `Session::{Feed, Uri}` sum type, the exhaustive `teardown` match, and
 //! starting `timeline_thread` for a URI play — is the route lane's work and is spelled
-//! out as a contract in `session.rs`'s module doc. Nothing here is called by the
-//! engine yet, so the declaration in `player/mod.rs` carries a `dead_code` allowance
-//! until it is.
+//! out as a contract in `session.rs`'s module doc.
 
 pub mod clock;
+pub mod cues;
 pub mod preflight;
 pub mod session;
+pub mod tracks;
 
 #[allow(unused_imports)] // staged for the route lane
 pub use clock::{Clock, UriClock, RELOAD_BACKWARD_MS, SNAP_BAND_MS, SLEW_BAND_MS, STALE_CEILING_MS};
