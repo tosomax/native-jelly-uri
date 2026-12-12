@@ -16,5 +16,7 @@
   "settings.playback.hbr_support.removing": "Quitando…",
   "settings.playback.hbr_support.no_root": "Esto requiere un televisor con root y Homebrew Channel.",
   "settings.playback.hbr_support.download_failed": "No se pudo descargar el módulo. Comprueba la conexión e inténtalo de nuevo.",
-  "settings.playback.hbr_support.refused": "El televisor lo rechazó: {why}"
+  "settings.playback.hbr_support.refused": "El televisor lo rechazó: {why}",
+  "settings.playback.uri_engine": "Reproducir con el reproductor del TV (experimental)",
+  "settings.playback.uri_engine.copy": "Envía los archivos de reproducción directa aptos al reproductor del propio TV, que puede pasar las pistas DTS y TrueHD/Atmos sin cambios a un receptor. No todos los archivos son aptos y es posible que el TV no tenga el audio del archivo; si el TV no acepta el archivo, la aplicación continúa en su propio reproductor. La insignia del reproductor indica qué motor está reproduciendo. Las pistas sin pérdida necesitan un TV con root y el parche dts_restore_plus; sin él, el reproductor del TV simplemente hace lo de siempre."
 }

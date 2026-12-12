@@ -16,5 +16,7 @@
   "settings.playback.hbr_support.removing": "Выдаленне…",
   "settings.playback.hbr_support.no_root": "Патрэбны тэлевізар з root і Homebrew Channel.",
   "settings.playback.hbr_support.download_failed": "Не ўдалося спампаваць модуль. Праверце злучэнне і паспрабуйце зноў.",
-  "settings.playback.hbr_support.refused": "Тэлевізар адмовіў: {why}"
+  "settings.playback.hbr_support.refused": "Тэлевізар адмовіў: {why}",
+  "settings.playback.uri_engine": "Прайграванне праз плэер тэлебачання (эксперыментальна)",
+  "settings.playback.uri_engine.copy": "Адпраўляе прыдатныя файлы з прамым прайграваннем у ўласны плэер тэлебачання, які можа перадаваць дарожкі DTS і TrueHD/Atmos на прыёмнік без зменаў. Не ўсе файлы прыдатныя, і ў тэлебачання можа не быць гуку файла; калі тэлебачанне не прыме файл, дадатак працягне прайграванне ў сваім уласным плэеры. Значок плэера паказвае, які рухавік прайгравае. Для lossless-гуку патрэбны тэлебачанне з root і патчам dts_restore_plus; без яго плэер тэлебачання проста зробіць тое, што рабіў заўсёды."
 }
