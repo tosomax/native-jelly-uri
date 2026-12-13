@@ -214,6 +214,9 @@ pub fn handoff_reason(reason: &str) -> RuntimeReason {
         "map-count-mismatch" => RuntimeReason::MapCountMismatch,
         "map-no-match" => RuntimeReason::MapNoMatch,
         "clock-lost" => RuntimeReason::ClockLost,
+        // A sidecar subtitle failure hands off stop-shaped (no T13), so this is
+        // the only place the pump's own token reaches the Info line.
+        "subtitle-unobtainable" => RuntimeReason::SubtitleUnobtainable,
         _ => RuntimeReason::ServiceError,
     }
 }
@@ -1384,6 +1387,11 @@ mod tests {
         assert_eq!(handoff_reason("load-timeout"), RuntimeReason::LoadTimeout);
         assert_eq!(handoff_reason("track-select-mismatch"), RuntimeReason::AudioMismatch);
         assert_eq!(handoff_reason("anything-else"), RuntimeReason::ServiceError);
+        assert_eq!(
+            handoff_reason("subtitle-unobtainable"),
+            RuntimeReason::SubtitleUnobtainable,
+            "the sidecar handoff is stop-shaped and carries no T13, so its token is the Info line"
+        );
         assert_eq!(
             handoff_reason("service-failed"),
             RuntimeReason::ServiceError,

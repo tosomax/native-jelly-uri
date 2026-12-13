@@ -1568,12 +1568,13 @@ fn start_bufferfeed_for(
     pa: &mut super::adapter::PlayerAdapter,
     route_start: crate::route::RouteStartTransaction,
 ) -> BufferfeedStartOutcome {
-    // A parked URI release still owns the exported window: poll it once here,
-    // and if the settle has not run, queue this start behind it (answered
-    // `Deferred`, launched the frame the settle completes) rather than loading
-    // a second session over a bus session that is still closing. The parked
-    // session's own allowance bounds that wait, so no start is stranded.
-    if pa.has_pending_uri_release() && !drive_pending_uri_release(ps, pa, true) {
+    // A parked URI release still owns the exported window: queue this start behind
+    // it (answered `Deferred`, launched the frame the settle completes) rather than
+    // loading a second session over a bus session that is still closing. The settle
+    // itself is `poll_release_frame`'s job on every frame: driving it here could
+    // complete the settle, launch an earlier queued start, and then fall through to
+    // start this one over it (`start_bufferfeed_inner` has no live-slot guard).
+    if pa.has_pending_uri_release() {
         if let Some(superseded) = pa.queue_uri_release_start(route_start) {
             let _ = crate::route::abort_route_start(
                 superseded,
