@@ -285,6 +285,15 @@ pub(crate) struct PlaybackSession {
     /// else the account's — carried straight from [`super::plan::Plan::sub_pref_lang`] so the
     /// Subtitles menu's "yours" grouping (`metadata::sub_layout::sub_sections`) survives a reload.
     cur_sub_pref_lang: Option<String>,
+    /// The selected EMBEDDED subtitle's facts as this resolve fetched them
+    /// ([`CarriedSubtitle::from_stream`] of the `plan.playing` row naming `cur_sub_sid`), beside
+    /// [`Self::cur_audio`] for the same reason: the URI lane plans the embedded subtitle's
+    /// transport from the session alone (it cannot reach the metadata store), and a codec it
+    /// had to guess would fetch the wrong track or none. `None` = no embedded facts were read
+    /// (subs off, a sidecar, or a list never fetched); a mid-play pick CLEARS it rather than
+    /// letting it describe the new sid (see [`commit_subtitle_selection`]). Readers compare
+    /// `sid` against `cur_sub_sid` and fail closed on a mismatch.
+    cur_sub: Option<CarriedSubtitle>,
     /// Opaque internal playback generation, regenerated on each play_movie/play_episode. It is
     /// also the first encoder's PMS session id. Adaptive replacements keep this app generation
     /// stable but use their own coupled PMS wire id; the active encoder mutex supplies timeline,
@@ -476,6 +485,7 @@ impl PlaybackSession {
         cur_sub_sidecar: false,
         cur_sub_delivery: None,
         cur_sub_pref_lang: None,
+        cur_sub: None,
         sess: String::new(),
         machine_id: String::new(),
         machine_sid: ServerId::UNSET,
@@ -557,6 +567,7 @@ impl PlaybackSession {
             cur_sub_sidecar,
             cur_sub_delivery,
             cur_sub_pref_lang,
+            cur_sub,
             sess,
             machine_id,
             machine_sid,
@@ -619,6 +630,7 @@ impl PlaybackSession {
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_delivery: cur_sub_delivery.clone(),
             cur_sub_pref_lang: cur_sub_pref_lang.clone(),
+            cur_sub: cur_sub.clone(),
             sess: sess.clone(),
             machine_id: machine_id.clone(),
             machine_sid: *machine_sid,
@@ -935,6 +947,7 @@ struct AppliedRouteProjection {
     subtitle_sid: i64,
     subtitle_sidecar: bool,
     subtitle_delivery: Option<crate::catalog::SubtitleDelivery>,
+    subtitle: Option<CarriedSubtitle>,
     stream_vcodec: String,
     stream_acodec: String,
     stream_fps: f64,
@@ -956,6 +969,7 @@ fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
         subtitle_sid: s.cur_sub_sid,
         subtitle_sidecar: s.cur_sub_sidecar,
         subtitle_delivery: s.cur_sub_delivery.clone(),
+        subtitle: s.cur_sub.clone(),
         stream_vcodec: s.stream_vcodec.clone(),
         stream_acodec: s.stream_acodec.clone(),
         stream_fps: s.stream_fps,
@@ -977,6 +991,7 @@ fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteP
         s.cur_sub_sid = projection.subtitle_sid;
         s.cur_sub_sidecar = projection.subtitle_sidecar;
         s.cur_sub_delivery = projection.subtitle_delivery.clone();
+        s.cur_sub = projection.subtitle.clone();
         s.stream_vcodec = projection.stream_vcodec.clone();
         s.stream_acodec = projection.stream_acodec.clone();
         s.stream_fps = projection.stream_fps;
@@ -4479,6 +4494,27 @@ pub(crate) fn set_subtitle(ps: &mut PlaybackSession, sid: i64) {
 pub(crate) fn cur_sub_sid(ps: &PlaybackSession) -> i64 {
     ps.cur_sub_sid
 }
+/// The selected embedded subtitle's facts as this resolve fetched them
+/// ([`PlaybackSession::cur_sub`]) — the URI lane's input for planning that track's transport
+/// (`player::uri::cues::plan`). `None` = no embedded facts were read; a reader must also check
+/// `sid` still names [`cur_sub_sid`] (a mid-play pick clears the snapshot, and a stale one
+/// must fail closed rather than describe the new track).
+pub(crate) fn cur_sub(ps: &PlaybackSession) -> Option<CarriedSubtitle> {
+    ps.cur_sub.clone()
+}
+/// Test-only: select an embedded subtitle and freeze its facts, as an `apply_plan` over a
+/// fetched track list would (`sid` = the track id, `index` = its Jellyfin stream index).
+#[cfg(test)]
+pub(crate) fn set_carried_subtitle_for_test(ps: &mut PlaybackSession, sid: i64, index: i64, codec: &str) {
+    ps.cur_sub_sid = sid;
+    ps.cur_sub_sidecar = false;
+    ps.cur_sub = Some(CarriedSubtitle {
+        sid,
+        index,
+        codec: codec.to_lowercase(),
+        lang: "eng".into(),
+    });
+}
 /// Whether the client renderer may draw the selected subtitle: always on direct play, and on a
 /// conversion only when the server delivers it softly — muxed in or as its own file. A burned
 /// subtitle is already in the picture, and drawing it again would double the line.
@@ -7159,6 +7195,18 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
         String::new()
     };
     let resolve_failed = plan.url.is_empty() && plan.verdict.is_none();
+    // The selected embedded subtitle's facts, read off the track list this plan fetched —
+    // computed BEFORE `plan.playing` moves into the metadata store below, because the URI
+    // lane reads them from the session alone (`cur_sub`). A sidecar pick carries none: its
+    // transport is its own key, already on the session.
+    let carried_sub = (plan.sub_sid > 0).then(|| {
+        plan.playing.as_ref().and_then(|p| {
+            p.subs
+                .iter()
+                .find(|s| s.id == plan.sub_sid && !s.external)
+                .map(CarriedSubtitle::from_stream)
+        })
+    }).flatten();
     meta.run(crate::stores::metadata::MetadataCmd::InstallPlaying(
         plan.playing,
     ));
@@ -7255,6 +7303,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             cur_sub_sidecar: plan.sub_render_ordinal.is_some_and(|ord| ord < 0),
             cur_sub_delivery: plan.sub_delivery,
             cur_sub_pref_lang: plan.sub_pref_lang,
+            cur_sub: carried_sub,
             sess: plan.sess,
             machine_id,
             machine_sid,
@@ -9046,6 +9095,10 @@ pub(crate) fn commit_subtitle_selection(
     // always republishes — keeps what the viewer found.
     if stream_id != ps.cur_sub_sid {
         crate::player::set_subtitle_offset(0);
+        // The frozen embedded facts describe the OLD pick; this commit cannot re-read the
+        // track list, so they are dropped rather than left to describe a track nobody read
+        // (a later URI start then declines to the feed instead of fetching by a stale codec).
+        ps.cur_sub = None;
     }
     crate::player::request_subtitle(sub_idx);
     set_subtitle(ps, stream_id);
