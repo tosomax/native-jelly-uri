@@ -81,5 +81,21 @@
   "settings.playback.uri_engine.copy": {
     "value": "Send eligible direct-play files to the TV's own player, which can pass DTS, DTS-HD or DTS:X and TrueHD or Atmos soundtracks unchanged to a receiver. Not every file qualifies: subtitles inside the file are drawn by this app, but some kinds are not carried, and if the TV won't take the file the app picks up again in its own player at the same position. The Player badge says whether the TV player or this app's player is playing. What reaches the receiver depends on the dts_restore_plus patch on a rooted TV: with a partial or missing patch a DTS track can play silently, so turn this off if DTS goes quiet. Only plain HTTP servers are handed to the TV's player today; an HTTPS server keeps playing in the app's own player.",
     "description": "Playback preference explanation: names the audio benefit, promises the fallback to the app's own player, and never promises a bitstream."
+  },
+  "settings.playback.dolby_vision": {
+    "value": "Dolby Vision",
+    "description": "Playback preference title: which player a Dolby Vision Profile 7 file plays in. The brand name stays untranslated."
+  },
+  "settings.playback.dolby_vision.copy": {
+    "value": "For a Dolby Vision Profile 7 file, choose one: the app's player, where the picture is Dolby Vision but the sound stays the file's DTS core (no DTS:X), or the TV's player, where the picture is HDR10 but DTS:X can reach a receiver. A Profile 7 file cannot give you both at once. Converted to Profile 8 in your library, a file can play with Dolby Vision and DTS:X together; this choice does not change Profile 8 files.",
+    "description": "Playback preference explanation: names what each player keeps and loses (the Dolby Vision picture against DTS:X) and never promises both for a Profile 7 file; the way to both is the file converted to Profile 8 in the library."
+  },
+  "settings.playback.dolby_vision.app_player": {
+    "value": "App player",
+    "description": "Playback preference option: Dolby Vision Profile 7 files play in this app's own player (Dolby Vision picture, DTS core sound). The default."
+  },
+  "settings.playback.dolby_vision.tv_player": {
+    "value": "TV player",
+    "description": "Playback preference option: Dolby Vision Profile 7 files play in the television's own player (HDR10 picture, DTS:X sound where the TV and receiver support it)."
   }
 }
