@@ -79,7 +79,7 @@
     "description": "Playback preference title: hand eligible direct-play files to the television's own media pipeline."
   },
   "settings.playback.uri_engine.copy": {
-    "value": "Send eligible direct-play files to the TV's own player, which can pass DTS and TrueHD/Atmos soundtracks unchanged to a receiver. Not every file qualifies, and the TV may not have the audio the file carries — if the TV won't take the file, the app picks up again in its own player. The Player badge in the player says which engine is playing. This needs a rooted TV with the dts_restore_plus patch for the lossless soundtracks; without it, the TV's player simply does what it always did.",
+    "value": "Send eligible direct-play files to the TV's own player, which can pass DTS, DTS-HD or DTS:X and TrueHD or Atmos soundtracks unchanged to a receiver. Not every file qualifies: subtitles inside the file are drawn by this app, but some kinds are not carried, and if the TV won't take the file the app picks up again in its own player at the same position. The Player badge says which engine is playing. What reaches the receiver depends on the dts_restore_plus patch on a rooted TV: with a partial or missing patch a DTS track can play silently, so turn this off if DTS goes quiet. Only plain HTTP servers are handed to the TV's player today; an HTTPS server keeps playing in the app's own player.",
     "description": "Playback preference explanation: names the audio benefit, promises the fallback to the app's own player, and never promises a bitstream."
   }
 }

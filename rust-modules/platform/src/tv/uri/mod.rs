@@ -25,9 +25,9 @@ pub use client::{
     Outcome, RequestId, SessionId, Shape, TransportError, UriClient, RUNGS,
 };
 pub use diag::{
-    codec_class_token, container_token, descriptor_token, handoff_reason, next_attempt,
-    video_token, ExpectationBasis, GateReason, MapDecline, RefusalCode, RuntimeReason, SoundOut,
-    Stage, UriDiag,
+    codec_class_token, container_token, descriptor_token, handoff_reason, last_handed_off,
+    last_handed_off_seq, next_attempt, video_token, ExpectationBasis, GateReason, MapDecline,
+    RefusalCode, RuntimeReason, SoundOut, Stage, UriDiag,
 };
 pub use protocol::{
     build_load, decode, media_payload, method_uri, scrub_text,

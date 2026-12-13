@@ -913,6 +913,16 @@ pub(crate) struct Shared {
     pub dg_place_rv: AtomicI32,
     pub dg_placed_w: AtomicI32,
     pub dg_placed_h: AtomicI32,
+    /// **Which engine is live, for the HUD badge** (plan R1): 0 = no live
+    /// session/unknown, 1 = feed (the app's player), 2 = URI (the TV's player) —
+    /// `player::engine_badge::kind_code` over `PlayerAdapter::which()`'s sum-type
+    /// projection. Written ONLY by `player::observe_video_plane` (the one place
+    /// that already reads the adapter once per frame for the video-plane bit),
+    /// read only by the badge. A mirror like the rest of this block: strictly
+    /// one-way, and playback must never branch on it. Unknown is a first-class
+    /// value here because the badge's whole honesty rule is "absent, not
+    /// defaulted to app" — see `engine_badge::badge_text`.
+    pub dg_engine_kind: AtomicU8,
 }
 
 impl Shared {
@@ -962,6 +972,7 @@ impl Shared {
             dg_place_rv: AtomicI32::new(i32::MIN),
             dg_placed_w: AtomicI32::new(0),
             dg_placed_h: AtomicI32::new(0),
+            dg_engine_kind: AtomicU8::new(0),
             playpos_ns: AtomicI64::new(0),
             report_pos_ns: AtomicI64::new(0),
             pres_fed: AtomicI64::new(0),
@@ -1628,6 +1639,10 @@ impl Shared {
         self.dg_place_rv.store(i32::MIN, Ordering::Relaxed);
         self.dg_placed_w.store(0, Ordering::Relaxed);
         self.dg_placed_h.store(0, Ordering::Relaxed);
+        // The badge mirror is per-session like the rest of this block: a reload
+        // republishes it from `observe_video_plane` within the frame, and a stop
+        // must not leave the last engine drawn over the next black screen.
+        self.dg_engine_kind.store(0, Ordering::Relaxed);
         self.playpos_ns.store(0, Ordering::Relaxed);
         self.report_pos_ns.store(0, Ordering::Relaxed);
         self.pres_fed.store(0, Ordering::Relaxed);

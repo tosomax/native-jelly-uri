@@ -31,7 +31,7 @@
 //! ([`codec_class_token`], [`channels_token`]); a service spelling the tables do not
 //! know becomes `other` / `n`, never the spelling itself.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// The next attempt number: monotonic in the process, from 1.
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
@@ -101,6 +101,52 @@ pub enum RuntimeReason {
 }
 
 impl RuntimeReason {
+    /// Every variant, in [`index`](Self::index) order — the closed table a consumer
+    /// (the Info panel's human-reason table) must cover completely. Adding a variant
+    /// without adding it here (and a phrase for it there) leaves the table short:
+    /// `runtime_reason_table_is_complete_and_round_trips` counts 16 on purpose.
+    pub const ALL: [RuntimeReason; 16] = [
+        RuntimeReason::RegisterRefused,
+        RuntimeReason::WindowUnconfirmed,
+        RuntimeReason::LoadRefused,
+        RuntimeReason::MapAmbiguous,
+        RuntimeReason::MapCountMismatch,
+        RuntimeReason::MapNoMatch,
+        RuntimeReason::SelectRefused,
+        RuntimeReason::AudioMismatch,
+        RuntimeReason::SubtitleUnobtainable,
+        RuntimeReason::PlayTimeout,
+        RuntimeReason::LoadTimeout,
+        RuntimeReason::SeekTimeout,
+        RuntimeReason::ServiceError,
+        RuntimeReason::Network,
+        RuntimeReason::AuthExpired,
+        RuntimeReason::ClockLost,
+    ];
+
+    /// This reason's slot in [`ALL`](Self::ALL). Exhaustive on purpose: a new
+    /// variant fails to compile here until it is placed in the table.
+    pub(crate) const fn index(self) -> u8 {
+        match self {
+            RuntimeReason::RegisterRefused => 0,
+            RuntimeReason::WindowUnconfirmed => 1,
+            RuntimeReason::LoadRefused => 2,
+            RuntimeReason::MapAmbiguous => 3,
+            RuntimeReason::MapCountMismatch => 4,
+            RuntimeReason::MapNoMatch => 5,
+            RuntimeReason::SelectRefused => 6,
+            RuntimeReason::AudioMismatch => 7,
+            RuntimeReason::SubtitleUnobtainable => 8,
+            RuntimeReason::PlayTimeout => 9,
+            RuntimeReason::LoadTimeout => 10,
+            RuntimeReason::SeekTimeout => 11,
+            RuntimeReason::ServiceError => 12,
+            RuntimeReason::Network => 13,
+            RuntimeReason::AuthExpired => 14,
+            RuntimeReason::ClockLost => 15,
+        }
+    }
+
     pub fn wire(self) -> &'static str {
         match self {
             RuntimeReason::RegisterRefused => "register-refused",
@@ -120,6 +166,16 @@ impl RuntimeReason {
             RuntimeReason::AuthExpired => "auth-expired",
             RuntimeReason::ClockLost => "clock-lost",
         }
+    }
+
+    /// The closed-table reason a wire token names, or `None` for a token this
+    /// build does not know — the honest answer a surface turns into its generic
+    /// fallback line plus the raw token, rather than a guessed reason.
+    pub fn from_wire(token: &str) -> Option<RuntimeReason> {
+        RuntimeReason::ALL
+            .iter()
+            .copied()
+            .find(|reason| reason.wire() == token)
     }
 }
 
@@ -160,6 +216,49 @@ pub fn handoff_reason(reason: &str) -> RuntimeReason {
         "clock-lost" => RuntimeReason::ClockLost,
         _ => RuntimeReason::ServiceError,
     }
+}
+
+/// **The last runtime handoff's reason, latched for the surface that must name it.**
+///
+/// The T13 `handed off (<reason>)` line is the one place the precise typed reason
+/// survives: the session settles it once into [`UriDiag::HandedOff`], the pump
+/// outcome that follows carries only a coarse string, and the slot is a feed
+/// session a frame later. So [`UriDiag::emit`] latches it here (the serializer's
+/// own module — the same place the pill counters above already keep per-attempt
+/// state) and the pump copies it into the app-side badge store in the same frame,
+/// told apart from a stale latch by [`last_handed_off_seq`]: a glue-forced stop
+/// ("track-map") emits no T13 at all, and must never be misread as the previous
+/// play's reason.
+///
+/// Process-wide and monotonic, like the pill bookkeeping. Validity for a
+/// PARTICULAR play is the caller's (`route::uri_spent` on its session), never
+/// this latch's — it answers "what was the last handoff", nothing more.
+static LAST_HANDED_OFF_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_HANDED_OFF_CODE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Latch one handoff reason. [`UriDiag::emit`] is the production caller; the
+/// pump reads the latch back through [`last_handed_off`] in the same frame.
+pub fn note_handed_off(reason: RuntimeReason) {
+    LAST_HANDED_OFF_CODE.store(reason.index(), Ordering::Relaxed);
+    LAST_HANDED_OFF_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many handoffs have been latched in this process (0 = none ever).
+pub fn last_handed_off_seq() -> u64 {
+    LAST_HANDED_OFF_SEQ.load(Ordering::Relaxed)
+}
+
+/// The most recent latched handoff as `(sequence, reason)`, or `None` before the
+/// first. A sequence equal to a caller's earlier reading proves nothing new was
+/// latched in between — the freshness test the pump's copy relies on.
+pub fn last_handed_off() -> Option<(u64, RuntimeReason)> {
+    let seq = last_handed_off_seq();
+    if seq == 0 {
+        return None;
+    }
+    let code = LAST_HANDED_OFF_CODE.load(Ordering::Relaxed);
+    let reason = RuntimeReason::ALL.get(usize::from(code)).copied()?;
+    Some((seq, reason))
 }
 
 /// The service stage a `service-error` belongs to (T12).
@@ -787,6 +886,12 @@ impl UriDiag {
     /// attempt, then one `diag truncated` line and suppression; terminals
     /// (T12/T13/T14/T1) always print; an identical T12 repeats is folded.
     pub fn emit(&self) {
+        // The T13 latch (see `note_handed_off`): latched even if a pill rule were
+        // to suppress the line, because the surface's need for the reason does
+        // not depend on the log's admission of it.
+        if let UriDiag::HandedOff { reason, .. } = self {
+            note_handed_off(*reason);
+        }
         match self.admit() {
             Admit::Line => nj_base::eventlog::log(&self.serialize()),
             Admit::Truncated => {
@@ -1500,5 +1605,43 @@ mod tests {
         .serialize();
         assert!(shape_matches("T13", &runtime));
         assert!(!shape_matches("T1", &runtime));
+    }
+
+    #[test]
+    fn runtime_reason_table_is_complete_and_round_trips() {
+        // Sixteen is the closed T13 table as built; a seventeenth variant must
+        // grow this count, `ALL`, `index` and the surface phrase table together.
+        assert_eq!(RuntimeReason::ALL.len(), 16);
+        let mut wires: Vec<&str> = Vec::new();
+        for reason in RuntimeReason::ALL {
+            assert_eq!(
+                RuntimeReason::ALL[usize::from(reason.index())],
+                reason,
+                "index must address ALL: {reason:?}"
+            );
+            assert_eq!(
+                RuntimeReason::from_wire(reason.wire()),
+                Some(reason),
+                "wire must round-trip: {reason:?}"
+            );
+            wires.push(reason.wire());
+        }
+        wires.sort_unstable();
+        wires.dedup();
+        assert_eq!(wires.len(), 16, "every wire token is distinct: {wires:?}");
+        assert_eq!(RuntimeReason::from_wire("no-such-reason"), None);
+    }
+
+    #[test]
+    fn handed_off_latch_records_the_last_reason_with_a_fresh_sequence() {
+        let _g = nj_base::testlock::serial();
+        let before = last_handed_off_seq();
+        note_handed_off(RuntimeReason::MapAmbiguous);
+        assert_eq!(
+            last_handed_off(),
+            Some((before + 1, RuntimeReason::MapAmbiguous)),
+            "the latch the pump copies in the handoff frame"
+        );
+        assert_eq!(last_handed_off_seq(), before + 1);
     }
 }

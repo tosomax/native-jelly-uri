@@ -1017,5 +1017,117 @@
   "widgets.player.live_tv": {
     "value": "Live TV",
     "description": "Context line above a Live TV channel's name in the player, followed by the programme on air when the guide has one."
+  },
+  "widgets.player.engine_tv": {
+    "value": "Player: TV",
+    "description": "Badge in the player HUD naming the engine that is playing: the television's own player."
+  },
+  "widgets.player.engine_app": {
+    "value": "Player: app",
+    "description": "Badge in the player HUD naming the engine that is playing: this app's own player."
+  },
+  "widgets.engine.unavailable": {
+    "value": "TV player unavailable",
+    "description": "Generic lead-in for the Info-panel line naming why the television's player is not playing; used alone with the raw reason token when no specific sentence exists."
+  },
+  "widgets.engine.runtime.register_refused": {
+    "value": "TV player unavailable: registration refused",
+    "description": "Info-panel line: the TV player play was handed to the app player because the television refused the app's registration."
+  },
+  "widgets.engine.runtime.window_unconfirmed": {
+    "value": "TV player unavailable: video window unconfirmed",
+    "description": "Info-panel line: the TV player's exported video window placement was never confirmed, so the play went to the app player."
+  },
+  "widgets.engine.runtime.load_refused": {
+    "value": "TV player unavailable: the TV refused the file",
+    "description": "Info-panel line: the television's player refused to load the file, so the app player took over."
+  },
+  "widgets.engine.runtime.map_ambiguous": {
+    "value": "TV player unavailable: audio tracks were ambiguous",
+    "description": "Info-panel line: the TV player play went to the app player because the audio tracks could not be matched unambiguously."
+  },
+  "widgets.engine.runtime.map_count_mismatch": {
+    "value": "TV player unavailable: audio track count mismatch",
+    "description": "Info-panel line: the TV player play went to the app player because the television reported a different number of audio tracks than the file."
+  },
+  "widgets.engine.runtime.map_no_match": {
+    "value": "TV player unavailable: no matching audio track",
+    "description": "Info-panel line: the TV player play went to the app player because no television audio track matched the chosen one."
+  },
+  "widgets.engine.runtime.select_refused": {
+    "value": "TV player unavailable: audio selection refused",
+    "description": "Info-panel line: the television refused the audio-track selection, so the app player took over."
+  },
+  "widgets.engine.runtime.audio_mismatch": {
+    "value": "TV player unavailable: the audio track did not match",
+    "description": "Info-panel line: after selection the television's audio track did not match the chosen one, so the app player took over."
+  },
+  "widgets.engine.runtime.subtitle_unobtainable": {
+    "value": "TV player unavailable: subtitles unobtainable",
+    "description": "Info-panel line: the selected subtitles could not be obtained for a TV-player play, so the app player (which draws them) took over."
+  },
+  "widgets.engine.runtime.play_timeout": {
+    "value": "TV player unavailable: playback did not start in time",
+    "description": "Info-panel line: the television's player did not start playing within its deadline, so the app player took over."
+  },
+  "widgets.engine.runtime.load_timeout": {
+    "value": "TV player unavailable: loading took too long",
+    "description": "Info-panel line: loading the file in the television's player timed out, so the app player took over."
+  },
+  "widgets.engine.runtime.seek_timeout": {
+    "value": "TV player unavailable: seeking took too long",
+    "description": "Info-panel line: a seek in the television's player timed out, so the app player took over at the current position."
+  },
+  "widgets.engine.runtime.service_error": {
+    "value": "TV player unavailable: the TV reported an error",
+    "description": "Info-panel line: the television's player reported an error, so the app player took over."
+  },
+  "widgets.engine.runtime.network": {
+    "value": "TV player unavailable: network error",
+    "description": "Info-panel line: a network error stopped the television's player fetch, so the app player took over."
+  },
+  "widgets.engine.runtime.auth_expired": {
+    "value": "TV player unavailable: sign-in expired",
+    "description": "Info-panel line: the sign-in expired while the television's player fetched the file, so the app player took over."
+  },
+  "widgets.engine.runtime.clock_lost": {
+    "value": "TV player unavailable: playback position lost",
+    "description": "Info-panel line: the television player's playback position was lost, so the app player took over."
+  },
+  "widgets.engine.gate.not_opted_in": {
+    "value": "TV player is off",
+    "description": "Info-panel line for completeness of the gate table; the line itself is shown only while the TV-player switch is on, so this sentence is not normally seen."
+  },
+  "widgets.engine.gate.not_direct_play": {
+    "value": "TV player unavailable: the server converted this video",
+    "description": "Info-panel line: the server converted (transcoded) this video, so it could not be handed to the television's player as the original file."
+  },
+  "widgets.engine.gate.container": {
+    "value": "TV player unavailable: unsupported file container",
+    "description": "Info-panel line: the file's container format cannot be offered to the television's player."
+  },
+  "widgets.engine.gate.firmware_unsupported": {
+    "value": "TV player unavailable: unproven TV software",
+    "description": "Info-panel line: this television software version has not been proven with the TV player, so the app player plays the file."
+  },
+  "widgets.engine.gate.url_not_fetchable": {
+    "value": "TV player unavailable: the TV cannot fetch this file",
+    "description": "Info-panel line: the television's own fetch cannot retrieve this file from its origin, so the app player plays it."
+  },
+  "widgets.engine.gate.rate": {
+    "value": "TV player unavailable: only normal speed is supported",
+    "description": "Info-panel line: the television's player cannot be offered this file at a non-normal playback speed."
+  },
+  "widgets.engine.gate.audio_enhancement": {
+    "value": "TV player unavailable: audio enhancement is on",
+    "description": "Info-panel line: an audio enhancement is on and the television's player would bypass it, so the app player plays the file."
+  },
+  "widgets.engine.gate.video_codec": {
+    "value": "TV player unavailable: unsupported video format",
+    "description": "Info-panel line: the television cannot decode this video format itself, so the app player plays the file."
+  },
+  "widgets.engine.gate.dolby_vision": {
+    "value": "TV player unavailable: Dolby Vision file",
+    "description": "Info-panel line: Dolby Vision files stay with the app player, which handles their presentation; the television's player would lose it."
   }
 }
