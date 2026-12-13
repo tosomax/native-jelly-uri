@@ -283,7 +283,7 @@ Token → user phrase (the tests in §11 require this table to stay in sync; phr
 | `patch=n` (Settings, R3) | **TODO — not implemented:** no localized Settings sentence exists. The TV-player picker detail appends only bare `audio: dts_restore detected=yes/no`; there is no "not detected — the TV will do what it always did" line in any locale, and without a working patch a DTS track can play silently in the TV player (the switch copy says so). |
 | `firmware-unproven` | Info only: "This TV software hasn't been tested with the TV's player." |
 | `origin-untrusted` | Settings only (R8): "The server address can't be trusted by the TV's player." |
-| `dolby-vision` | Info only: "This Dolby Vision file plays in the app." |
+| `dolby-vision` | Info only: "The app plays this file; on this TV its Dolby Vision may show only the base layer." |
 | `rate` / `enhancement` / `not-direct-play` / `container` | Info only, no on-screen line (identical outcome). |
 | `map-ambiguous` | "Two audio tracks look identical to the TV — the app is picking up instead." |
 | `select-refused` (200) | "The TV rejected that audio track. The app is picking up instead." |

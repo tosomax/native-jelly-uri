@@ -53,9 +53,11 @@ pub struct PreflightInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DvFacts {
     /// Profile 7 with an enhancement layer and base-layer compatibility: the shape the
-    /// feed path converts to a single-layer 8.1. On URI it is excluded always — even on
-    /// new firmware the TV demuxer plays a P7 as plain HDR10, silently losing the DV the
-    /// feed path would have shown.
+    /// feed path converts to a single-layer 8.1. On URI it is excluded always. That rests
+    /// on a deduction, not a measurement: a static reading of webOS 10.3 suggests the TV
+    /// demuxer would play a P7 as plain HDR10, silently losing the DV the feed path would
+    /// have shown. Not yet measured on the G5 (webOS 25); the missing proof is one P7
+    /// admitted behind a trigger, with a photo of what the panel actually showed.
     pub profile7_convertible: bool,
 }
 
