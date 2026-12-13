@@ -26,6 +26,7 @@ pub(crate) mod ass; // pinned libass worker and immutable rendered frames
 pub(crate) mod ass_source; // bounded embedded scripts and subtitle presentation clock
 pub(crate) mod dv_start; // the Dolby Vision landing guard: withdraw the node when the splitter would skip the landing
 pub(crate) mod engine;
+pub(crate) mod engine_badge; // R1: which engine is playing (HUD badge) + why the TV player is not (Info line)
 pub(crate) mod es_carrier; // lossless audio to a receiver: DTS-HD/TrueHD bursts swapped into LG's DD+ pass-through route
 pub(crate) mod hbr_support; // HBR on rooted webOS 6 TVs: download, verify and install earc_route on request
 pub(crate) mod lifecycle;
@@ -577,6 +578,11 @@ pub(crate) fn observe_video_plane(
     // session created it, and clearing the slot (stop/handoff) turns it off again —
     // without this the app surface stayed opaque over a URI picture: HUD on black,
     // audio and clock perfect, no log line anywhere.
+    // The badge mirror (R1), from the same adapter read on the same frame: the
+    // sum-type projection `pa.which()`, never a stored kind flag. One-way only —
+    // the HUD badge reads it, playback never branches on it (see `Shared`'s
+    // diagnostics-mirror block and `engine_badge`'s module doc).
+    SHARED.dg_engine_kind.store(engine_badge::kind_code(pa.which()), Relaxed);
     let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage))
         || pa.uri().is_some_and(|u| uri_route::surface_bound(u));
     pl.set_video_plane_bound(bound)

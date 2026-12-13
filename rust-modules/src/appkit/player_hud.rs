@@ -11,7 +11,8 @@ use nj_gfx::gfx::{delete_tex, upload_rgba};
 use crate::ui::consts::{SCR_H, SCR_W};
 use crate::ui::theme;
 use crate::ui::widgets::{
-    ControlGround, Spinner, StatusKind, StatusOverlay, TabPill, TransportButton,
+    badge, badge_w, BadgeStyle, ControlGround, Spinner, StatusKind, StatusOverlay, TabPill,
+    TransportButton,
 };
 use crate::ui::{Env, Painter, Rect, View};
 use std::ffi::CString;
@@ -1873,6 +1874,56 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     }
 }
 
+/// **The engine badge's top edge** — the safe area's own top (`MARGIN_Y`), so the
+/// chip's top and right edges are the overscan frame's, graded by
+/// [`overscan_rects`]. Bottom-anchored HUD chrome never reaches the top of the
+/// frame, and subtitles live at the bottom: the top-right corner is the one
+/// place a badge can sit for the whole OSD without covering either.
+pub(crate) const ENGINE_BADGE_TOP: f32 = crate::ui::consts::MARGIN_Y;
+
+/// The engine badge's rect for a label measured `w` wide: right-aligned to the
+/// control row's own right edge ([`CTRL_RIGHT`]), one chip tall. Pure, so the
+/// overscan audit and the draw share one geometry.
+pub(crate) fn engine_badge_rect(w: f32) -> Rect {
+    Rect::new(
+        CTRL_RIGHT - w,
+        ENGINE_BADGE_TOP,
+        w,
+        crate::ui::widgets::BADGE_H,
+    )
+}
+
+/// **R1's badge: which engine is playing, on every OSD appearance** (plan v4).
+///
+/// "Player: TV" / "Player: app", from `PlayerAdapter::which()`'s projection
+/// republished into the render path's mirror (`player::engine_badge`) — a
+/// projection of the live sum type, never a stored flag, and ABSENT when the
+/// mirror says unknown: an engine the app cannot name is never drawn as "app".
+///
+/// Drawn inside [`draw_hud`], so its lifetime is the OSD's own: it appears with
+/// the transport (the ~4.5 s linger [`LINGER_MS`] stamps on entry, and every
+/// later reopening) and leaves with it — never standing permanently on the
+/// picture. The `OverArt` chip is the surface built to ride over artwork/video
+/// (the idle-control face), so it stays legible over a bright frame without a
+/// scrim; it is read-only chrome, never a stop.
+fn draw_engine_badge(p: Painter, measure: &dyn nj_machine::machine::Measure) {
+    let Some(label) =
+        crate::player::engine_badge::badge_text(crate::player::engine_badge::live_which())
+    else {
+        return;
+    };
+    let rect = engine_badge_rect(badge_w(label, None, measure));
+    badge(
+        p,
+        rect.x,
+        rect.y + rect.h * 0.5,
+        label,
+        None,
+        BadgeStyle::OverArt,
+        measure,
+    );
+}
+
 /// The transport HUD, composed from retui widgets through a root `Painter`.
 /// `focus`: 0 = scrubber, 1 = the right control row, 2 = bottom tabs. `btn` (0..1) / `tab` (0..1) are the
 /// focused item within their row (only meaningful when `focus` selects that row). `now` drives the
@@ -1923,6 +1974,11 @@ pub(crate) fn draw_hud(
     let e = hud_env();
 
     draw_scrim(p);
+
+    // R1's engine badge rides at the top-right on every OSD appearance (and over
+    // the Info card, which passes `transport == false`): same lifetime as this
+    // draw, absent when the engine mirror is unknown. See `draw_engine_badge`.
+    draw_engine_badge(p, measure);
 
     if transport {
         let right = title_right(slot, row, measure);
@@ -2043,10 +2099,36 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
         "player title / elapsed clock",
         Rect::new(SB_X, SCR_H - 312.0, 0.0, 0.0),
     ));
+    // The engine badge (R1), at its widest honest bound: its graded edges are
+    // the top (`ENGINE_BADGE_TOP`) and the right (`CTRL_RIGHT`); the width bound
+    // is above every shipped label's measured width, and the audit is about
+    // those two edges, not the label.
+    out.push(("player engine badge", engine_badge_rect(360.0)));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_engine_badge_hugs_the_top_right_safe_corner() {
+        // Right edge: the control row's own right edge, every width. Top edge:
+        // the safe area's top. Wholly inside the frame the overscan audit
+        // grades — the badge is required content (it must be read), so it
+        // lives inside `SAFE` like any other required rect.
+        for w in [56.0, 200.0, 360.0] {
+            let r = super::engine_badge_rect(w);
+            assert_eq!(r.x + r.w, super::CTRL_RIGHT, "right-aligned at width {w}");
+            assert_eq!(r.y, crate::ui::consts::MARGIN_Y);
+            assert_eq!(r.h, crate::ui::widgets::BADGE_H);
+            assert!(
+                crate::ui::consts::inside_safe(r),
+                "w={w}: {r:?} must stay inside the safe frame"
+            );
+        }
+        // Far from the subtitles: the badge's bottom is above the panel's top
+        // quarter, caption lift or no caption lift.
+        assert!(super::engine_badge_rect(200.0).y + super::engine_badge_rect(200.0).h < 200.0);
+    }
+
     #[test]
     fn chapter_panel_retains_selection_without_borrowing_hud_focus() {
         assert_eq!(super::hud_tab_state(false, 2, 1, 1), (false, true));

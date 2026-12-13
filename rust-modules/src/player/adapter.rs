@@ -231,8 +231,9 @@ impl PlayerAdapter {
     }
 
     /// Which backend is live — a pure projection of the sum type for the HUD badge,
-    /// never a stored flag that could drift from it.
-    #[allow(dead_code)] // the HUD badge (blueprint §1.16) is the follow-up consumer
+    /// never a stored flag that could drift from it. Its consumer is
+    /// `player::observe_video_plane`, which republishes it into the render
+    /// path's `SHARED.dg_engine_kind` mirror (plan R1; `engine_badge`).
     #[inline]
     pub(crate) fn which(&self) -> Option<Which> {
         match self.session {

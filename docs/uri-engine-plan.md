@@ -388,6 +388,7 @@ the feature fails silently, and a silent failure is what makes the owner go back
 appearance, a badge (`Player: TV` / `Player: app`), and in the Info panel the human reason for a
 decline (Dolby Vision P7, ambiguous track, subtitle unobtainable, patch not detected). Same facts as
 the `uri:` log line, translated: five seconds to answer "URI or feed?" and five to answer "why not?".
+**Implemented:** badge in `appkit::player_hud::draw_engine_badge` (top-right chip, drawn inside `draw_hud` so it lives and leaves with the OSD, absent when `which()` is unknown) fed by `SHARED.dg_engine_kind` from `PlayerAdapter::which()`; Info reason line in `appkit::info_panel` from `player::engine_badge::tv_reason_line` (exhaustive `RuntimeReason`/`Decline` phrase tables, runtime reason copied from the diag T13 latch in the pump's handoff frame).
 
 **R2 — one switch, not one per format.** The benefit is a property of the file and the preflight knows
 it better than the viewer. In `Video & playback`, worded to name the audio and to promise the

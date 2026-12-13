@@ -268,6 +268,14 @@ impl InfoPanelState {
             crate::route::is_remux(ps),
             &crate::route::stream_vcodec(ps),
         );
+        // R1's second half (plan v4): when THIS playback was declined to the
+        // app's player — gate, unobtainable subtitle, or a runtime handoff —
+        // the human reason, in the same closed vocabularies as the `uri:` log
+        // lines. `None` (opt-in off, a live TV play, a preview) draws nothing:
+        // the card gains a row only where a decline actually happened. The
+        // decision and its tables live in `player::engine_badge`; this card
+        // only lays the resulting sentence out.
+        let tv_reason = crate::player::engine_badge::tv_reason_line(ps);
         // metadata line (genres · year · duration) + capability badges. Built and FIT here, before the
         // title/synopsis layout below, rather than inside its own draw block further down — see
         // `chips_that_fit`'s doc for issue #26 itself; the reason this part specifically has to happen
@@ -423,6 +431,19 @@ impl InfoPanelState {
         } else {
             syn_v.measure_h(tw)
         };
+        // The TV-decline line (R1): one caption line under the tag row when
+        // there is one. It is a row of the centred group (counted in `span`
+        // below like the tag row), NOT a chip on the fitted meta row — a
+        // droppable chip could be fit away by a long genre list, and the whole
+        // point of the line is that it answers "why not the TV?" in the five
+        // seconds this card is open. Capped at one line: an over-long
+        // translation ellipsizes inside the card rather than pushing the
+        // centred group out of it.
+        let reason_lh = theme::size::CAPTION as f32 + 5.0;
+        let reason_v = tv_reason
+            .as_deref()
+            .map(|t| TextView::new(t, theme::size::CAPTION, dim).leading(reason_lh).max_lines(1));
+        let reason_h = reason_v.as_ref().map_or(0.0, |v| v.measure_h(tw));
 
         // centre the [title + synopsis + tag row] group in the card (cap-top coordinates). The tag
         // row's contribution is gated on `n > 0` — whether the chip row ACTUALLY has something to draw
@@ -430,7 +451,8 @@ impl InfoPanelState {
         // different questions once a fit can drop every candidate.
         let span = title_h
             + if syn_h > 0.0 { gap_title + syn_h } else { 0.0 }
-            + if n > 0 { gap_tags + tag_h } else { 0.0 };
+            + if n > 0 { gap_tags + tag_h } else { 0.0 }
+            + if reason_h > 0.0 { gap_tags + reason_h } else { 0.0 };
         let mut ty = cyt + (ch - span) * 0.5;
         title_v.draw(p, Rect::new(tx, ty, tw, 0.0));
         ty += title_h;
@@ -478,6 +500,13 @@ impl InfoPanelState {
                 }
                 mx += chip.w;
             }
+        }
+        // The TV-decline line (R1), under the tag row — present only when this
+        // playback was declined to the app's player, and counted in `span`
+        // above so the centred group stays centred with it.
+        if let Some(reason_v) = &reason_v {
+            ty += gap_tags;
+            reason_v.draw(p, Rect::new(tx, ty, tw, 0.0));
         }
     }
 }
