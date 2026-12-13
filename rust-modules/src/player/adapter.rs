@@ -28,6 +28,20 @@ use super::engine::Engine;
 use super::uri_route::{UriGlue, UriPlayback, Which};
 use nj_base::task::MainThread;
 
+/// A torn-down URI session whose bus release has not confirmed yet. Parked by
+/// `engine::teardown_uri` (which polls it exactly once) and driven once a frame
+/// by `engine::poll_release_frame` until its settle destroys the window — the
+/// window is never destroyed before the release, and the main thread never
+/// sleeps waiting for it (the session's `RELEASE_ALLOWANCE_MS` bounds the
+/// settle itself). A start arriving meanwhile queues here instead of loading
+/// over the still-bound window.
+pub(crate) struct PendingUriRelease {
+    pub(crate) session: UriPlayback,
+    /// A start deferred behind this release; launched the frame the settle
+    /// completes (or aborted by a stop, exactly like the feed machine's queue).
+    pub(crate) queued_start: Option<crate::route::RouteStartTransaction>,
+}
+
 /// The one live native session, as a sum type (plan v5 D1): the type IS the state, so
 /// no `kind` flag can disagree with what is actually in the slot. The `Uri` arm carries
 /// the route attempt beside the session because the foreground/double-start guards
@@ -72,6 +86,10 @@ pub(crate) struct PlayerAdapter {
     /// wait had no bound). A `RefCell` because `take_finished_release` takes `&self`; the adapter is
     /// `!Send` (it holds the token), so the cell never crosses a thread.
     pending_release: std::cell::RefCell<Option<super::engine::PendingRelease>>,
+    /// A URI session stopped by teardown whose bus release is still owed (see
+    /// [`PendingUriRelease`]). Plain field, not a `RefCell`: every access is
+    /// `&mut self` on the main thread, unlike the feed release's `&self` peek.
+    pending_uri_release: Option<PendingUriRelease>,
     release: super::release::NativeRelease,
     /// A hero PREVIEW's start was queued behind the release: whether its slot counts as admitted
     /// once the Load actually launches (`None`: no preview start is queued). Admission is taken
@@ -88,6 +106,7 @@ impl PlayerAdapter {
             repair: None,
             abandoned_load: None,
             pending_release: std::cell::RefCell::new(None),
+            pending_uri_release: None,
             release: super::release::NativeRelease::new(),
             preview_admission: None,
         }
@@ -164,6 +183,57 @@ impl PlayerAdapter {
     /// (`engine::leak_parked_for_exit`), takes it that way.
     pub(super) fn take_pending_release_any(&self) -> Option<super::engine::PendingRelease> {
         self.pending_release.borrow_mut().take()
+    }
+
+    /// Park a URI session teardown stopped but could not yet release: at most
+    /// one exists, because no new session can start while the slot is full
+    /// (`engine::start_bufferfeed_for` queues behind it).
+    pub(crate) fn park_uri_release(&mut self, session: UriPlayback) {
+        debug_assert!(self.pending_uri_release.is_none(), "a second parked URI release cannot exist");
+        self.pending_uri_release = Some(PendingUriRelease {
+            session,
+            queued_start: None,
+        });
+    }
+
+    /// Is a URI release still owed its settle?
+    pub(crate) fn has_pending_uri_release(&self) -> bool {
+        self.pending_uri_release.is_some()
+    }
+
+    /// Poll the parked URI release exactly once. `true` when its settle has run
+    /// (or nothing is parked): the caller then takes and drops it.
+    pub(crate) fn poll_pending_uri_release_once(&mut self, now_ms: u64) -> bool {
+        let mt = &self.mt;
+        let Some(parked) = self.pending_uri_release.as_mut() else {
+            return true;
+        };
+        super::uri_route::poll_uri_release(&mut parked.session, mt, now_ms)
+    }
+
+    /// Queue `route_start` behind the parked release, returning the transaction
+    /// it superseded (the caller settles the old one, as the release machine
+    /// does for a superseded queued start).
+    pub(crate) fn queue_uri_release_start(
+        &mut self,
+        route_start: crate::route::RouteStartTransaction,
+    ) -> Option<crate::route::RouteStartTransaction> {
+        let parked = self.pending_uri_release.as_mut()?;
+        let superseded = parked.queued_start.replace(route_start);
+        superseded.filter(|old| *old != route_start)
+    }
+
+    /// The start queued behind the parked release, taken (a stop cancels it).
+    pub(crate) fn take_uri_queued_start(&mut self) -> Option<crate::route::RouteStartTransaction> {
+        self.pending_uri_release
+            .as_mut()
+            .and_then(|parked| parked.queued_start.take())
+    }
+
+    /// The parked URI release, taken once its settle has run (or by the exit,
+    /// which leaks it instead of dropping it under a live bus session).
+    pub(crate) fn take_pending_uri_release(&mut self) -> Option<PendingUriRelease> {
+        self.pending_uri_release.take()
     }
 
     /// UI-thread resource effect. The owner spends the attempt before the worker can run.

@@ -12,8 +12,10 @@
 //!   agreement); this glue never treats a send as a confirmation.
 //! * **One owner for the mediaId and the window.** The slot is a sum type — a
 //!   `UriSession` exists only while no `Engine` does — and the window is destroyed
-//!   only after the service release is confirmed (the session's settle does that;
-//!   [`drive_to_release`] only polls it there).
+//!   only after the service release is confirmed (the session's settle does that).
+//!   A release still pending at teardown parks the session in the adapter and
+//!   `engine::poll_release_frame` polls it once a frame ([`poll_uri_release`]) —
+//!   the main thread never sleeps waiting for it.
 //! * **Every wait has one deadline and one exit.** Load/play/seek timeouts live in
 //!   the session and end in the single handoff; this glue consumes that handoff
 //!   exactly once (`ps.uri_spent`) and never starts a second URI load.
@@ -53,7 +55,7 @@ use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
 use super::uri::cues::{self, CueError, CueSource, JfStream, SubtitleSelection};
 use super::uri::preflight::{self, DvFacts, PreflightInput};
-use super::uri::session::{SessionState, UriEffect, UriSession, RELEASE_ALLOWANCE_MS};
+use super::uri::session::{SessionState, UriEffect, UriSession};
 use super::uri::tracks::{self, ContainerTrack, TrackMapError};
 use super::{SHARED, TX};
 
@@ -782,26 +784,25 @@ pub(crate) fn run_handoff(
     let _ = super::engine::reload_at(ps, pa, pos_ns);
 }
 
-/// Poll a stopping session to its release on the calling (main) thread: unload →
-/// fence → destroy, driven by `poll`. Bounded by the session's own release
-/// allowance — past it the window is left alone (quarantined), never destroyed
-/// into a live bus session. Already-terminal sessions (a handoff's `HandedOff`)
-/// return at once.
-pub(crate) fn drive_to_release<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, mt: &MainThread) {
-    let start = uri_now_ms();
-    loop {
-        if matches!(
-            u.state(),
-            SessionState::Released | SessionState::HandedOff | SessionState::Ended | SessionState::Idle
-        ) {
-            return;
-        }
-        let _ = u.poll(uri_now_ms(), mt);
-        if uri_now_ms().saturating_sub(start) > RELEASE_ALLOWANCE_MS {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+/// One non-blocking poll of a stopping session toward its release: unload →
+/// fence → destroy, driven by `poll`, exactly once. `true` when the settle has
+/// run (the session is `Released`/`HandedOff`/`Ended`/`Idle` — the window was
+/// destroyed only inside that settle, after the confirmed release, or left
+/// alone quarantined when the session's own [`RELEASE_ALLOWANCE_MS`] lapsed).
+/// `false` means the release is still owed: the caller parks the session and
+/// the next frame polls again — this fn never sleeps on the main thread.
+///
+/// [`RELEASE_ALLOWANCE_MS`]: super::uri::session::RELEASE_ALLOWANCE_MS
+pub(crate) fn poll_uri_release<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    mt: &MainThread,
+    now_ms: u64,
+) -> bool {
+    let _ = u.poll(now_ms, mt);
+    matches!(
+        u.state(),
+        SessionState::Released | SessionState::HandedOff | SessionState::Ended | SessionState::Idle
+    )
 }
 
 /// Stop a live URI session's reporter and take its thread handle for the scrobble

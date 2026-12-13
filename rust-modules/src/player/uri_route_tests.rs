@@ -16,7 +16,7 @@ use super::shared::PlaybackState;
 use super::uri::session::{SessionState, UriSession, LOAD_TIMEOUT_MS, SEEK_TIMEOUT_MS};
 use super::uri::tracks::TrackMapError;
 use super::uri_route::{
-    choose_backend, drive_to_release, surface_bound, switch_audio_uri, uri_now_ms,
+    choose_backend, poll_uri_release, surface_bound, switch_audio_uri, uri_now_ms,
     uri_preflight_input, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
 };
 use super::{SHARED, TX};
@@ -25,7 +25,7 @@ use nj_platform::tv::uri::{
     ExportedWindow, Inbound, RequestId, SessionId, Shape, SinkExportedWindow, TransportError,
     UriMedia,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -47,6 +47,10 @@ struct FakeMedia {
     next_session: u64,
     fail_seek: bool,
     log: Option<Log>,
+    /// Release only after this many transport polls since close (0 = immediate).
+    release_after_polls: u32,
+    polls_since_close: Cell<u32>,
+    closed: Cell<bool>,
 }
 
 impl FakeMedia {
@@ -89,6 +93,10 @@ impl UriMedia for FakeMedia {
         Ok(())
     }
     fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+        if self.closed.get() {
+            self.polls_since_close
+                .set(self.polls_since_close.get().saturating_add(1));
+        }
         self.inbound
             .drain(..)
             .map(|(request, method, payload)| Inbound {
@@ -101,10 +109,16 @@ impl UriMedia for FakeMedia {
     }
     fn close(&mut self, session: SessionId) {
         self.note("close");
-        self.released_sessions.push(session.0);
+        if self.release_after_polls == 0 {
+            self.released_sessions.push(session.0);
+        } else {
+            self.closed.set(true);
+        }
     }
     fn released(&self, session: SessionId) -> bool {
         self.released_sessions.contains(&session.0)
+            || (self.release_after_polls > 0
+                && self.polls_since_close.get() >= self.release_after_polls)
     }
 }
 
@@ -321,7 +335,7 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
     let log = new_log();
     let base = uri_now_ms();
     let mut session = begun(90_000_000_000, Some(log.clone()));
-    // Rebase the session's clock onto the real monotonic the drive polls with.
+    // Rebase the session's clock onto the real monotonic the release poll uses.
     let _ = base;
     let token = mt();
     let _ = session.poll(10, &token);
@@ -332,7 +346,7 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
         .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
     let _ = session.poll(11, &token);
     session.stop(uri_now_ms());
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, uri_now_ms()), "immediate release settles in one poll");
     assert_eq!(session.state(), SessionState::Released);
     assert!(!session.window_live(), "window destroyed after release");
     let order = log.borrow().clone();
@@ -374,6 +388,79 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
     crate::player::stop_bufferfeed(&mut ps, &mut pa);
     assert!(!pa.is_live(), "the stop emptied the Uri slot");
     assert_eq!(pa.which(), None);
+}
+
+/// BACK must not sleep on the main thread for the bus release: the teardown
+/// path polls exactly once and returns while the release is still owed, the
+/// window stays live (never destroyed before the release), and a later frame's
+/// poll completes the settle — only then is the window destroyed.
+#[test]
+fn teardown_does_not_block_on_the_release() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let log = new_log();
+    let mut session = UriSession::new(
+        FakeMedia {
+            release_after_polls: 3,
+            log: Some(log.clone()),
+            ..FakeMedia::default()
+        },
+        FakeWindow {
+            log: Some(log.clone()),
+            ..FakeWindow::default()
+        },
+    );
+    session.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
+        "app",
+        None,
+        None,
+        90_000_000_000,
+        "mkv",
+        "hevc",
+        2,
+        0,
+        None,
+        0,
+    );
+    let token = mt();
+    let _ = session.poll(10, &token);
+    assert!(session.window_live(), "premise: window bound");
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    let _ = session.poll(11, &token);
+
+    session.stop(20);
+    // The one poll teardown makes: it returns (no loop, no sleep) with the
+    // release still owed, and the window is untouched.
+    assert!(
+        !poll_uri_release(&mut session, &token, 21),
+        "one poll is not blocked on the delayed release"
+    );
+    assert!(session.window_live(), "window never destroyed before the release");
+    assert!(
+        !log.borrow().iter().any(|l| l == "window-release"),
+        "no destroy while the release is pending: {:?}",
+        log.borrow()
+    );
+
+    // Later frames finish it; only the settle destroys the window, after close.
+    let mut done = false;
+    for now in 22..40 {
+        if poll_uri_release(&mut session, &token, now) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the release completes on a later frame's poll");
+    assert_eq!(session.state(), SessionState::Released);
+    assert!(!session.window_live(), "destroyed by the settle, after the release");
+    let order = log.borrow().clone();
+    let at = |what: &str| order.iter().position(|x| x == what).unwrap_or(usize::MAX);
+    assert!(at("close") < at("window-release"), "destroy only after release: {order:?}");
 }
 
 #[test]
@@ -743,7 +830,7 @@ fn uri_window_publishes_the_opaque_surface_bit() {
     assert!(session.window_live());
     assert!(surface_bound(&session), "window live: the bit publishes");
     session.stop(20);
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, 21));
     assert!(!surface_bound(&session), "released: the bit clears");
 }
 
@@ -848,7 +935,7 @@ fn uri_conformance_half() {
     // a no-op that still leaves nothing alive.
     let token = mt();
     session.stop(400);
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, 401));
     assert!(!session.window_live());
 }
 
