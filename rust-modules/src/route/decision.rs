@@ -9441,12 +9441,15 @@ pub(crate) fn dv_policy() -> DvPolicy {
         .dv_policy_for(&crate::catalog::session::current_profile_key())
 }
 
-/// Persist `value` under the profile active at this call (captured here, before the
-/// durable write, exactly as the subtitle-offset filing captures its user). Durable
-/// receipt or nothing: a failed write leaves the confirmed value intact.
-pub(crate) fn set_dv_policy(value: DvPolicy) -> bool {
-    let user = crate::catalog::session::current_profile_key();
-    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dv_policy_for(&user, value)))
+/// Persist `value` under `user`, the profile the picker commit named. The CALLER
+/// captures that key before submitting the write to the storage worker — exactly
+/// as [`persist_subtitle_offset`] captures its user on its caller and moves it
+/// into the queued closure — because a profile read here, inside the worker,
+/// would file the choice under whichever profile is active when the queued
+/// write finally runs. Durable receipt or nothing: a failed write leaves the
+/// confirmed value intact.
+pub(crate) fn set_dv_policy(value: DvPolicy, user: &str) -> bool {
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dv_policy_for(user, value)))
         .is_some_and(|write| matches!(write.classify(),
             crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
     if saved { nj_machine::idle::invalidate(); }
@@ -9613,7 +9616,11 @@ mod playback_navigation_settings_tests {
         assert!(!dv_frozen_tv_player(&idle));
         _session.watching("dv-alice");
         assert_eq!(dv_policy(), DvPolicy::AppPlayer, "no entry filed yet: the default");
-        assert!(set_dv_policy(DvPolicy::TvPlayer), "the choice persists durably");
+        // The profile is captured by the caller at the commit (M2): the setter
+        // files under the key it is handed, never under whoever is active when
+        // a queued write happens to run.
+        let alice = crate::catalog::session::current_profile_key();
+        assert!(set_dv_policy(DvPolicy::TvPlayer, &alice), "the choice persists durably");
         assert_eq!(dv_policy(), DvPolicy::TvPlayer);
         assert_eq!(dv_policy_at_resolve(), DvPolicy::TvPlayer, "the freeze is the resolve-time value");
         // Freeze it into a play, then hand the television to another profile: the
