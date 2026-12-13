@@ -1722,6 +1722,8 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
     };
     let stream_id = item.subs[i].id;
     let render_ordinal = crate::metadata::sub_render_ordinal(&item.subs, i);
+    let carried = (!item.subs[i].external)
+        .then(|| crate::route::CarriedSubtitle::from_stream(&item.subs[i]));
     app.scenarios.subtiming.tried = true;
     if crate::route::cur_sub_sid(&app.player.session) == stream_id {
         nj_base::eventlog::log(&format!("subtiming: already sid={stream_id} — opened without a commit"));
@@ -1737,6 +1739,7 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
             stream_id,
             sidecar_key: None,
             sidecar_codec: String::new(),
+            carried,
         },
     );
 }

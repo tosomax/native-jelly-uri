@@ -291,8 +291,10 @@ pub(crate) struct PlaybackSession {
     /// transport from the session alone (it cannot reach the metadata store), and a codec it
     /// had to guess would fetch the wrong track or none. `None` = no embedded facts were read
     /// (subs off, a sidecar, or a list never fetched); a mid-play pick CLEARS it rather than
-    /// letting it describe the new sid (see [`commit_subtitle_selection`]). Readers compare
-    /// `sid` against `cur_sub_sid` and fail closed on a mismatch.
+    /// letting it describe the new sid (see [`commit_subtitle_selection`]), and the committing
+    /// caller restores the new pick's own freshly frozen facts when it carries them
+    /// ([`set_carried_subtitle`]). Readers compare `sid` against `cur_sub_sid` and fail
+    /// closed on a mismatch.
     cur_sub: Option<CarriedSubtitle>,
     /// Opaque internal playback generation, regenerated on each play_movie/play_episode. It is
     /// also the first encoder's PMS session id. Adaptive replacements keep this app generation
@@ -4501,6 +4503,20 @@ pub(crate) fn cur_sub_sid(ps: &PlaybackSession) -> i64 {
 /// must fail closed rather than describe the new track).
 pub(crate) fn cur_sub(ps: &PlaybackSession) -> Option<CarriedSubtitle> {
     ps.cur_sub.clone()
+}
+/// Install the frozen facts of the subtitle pick just committed — the production twin of
+/// [`set_carried_subtitle_for_test`], fed by the track menu's own frozen snapshot
+/// (`TrackCommit::Subtitle.carried`, built off the very row drawn, exactly as audio's
+/// `CarriedAudio` is). `commit_subtitle_selection` clears [`PlaybackSession::cur_sub`] on a
+/// changed pick because IT cannot re-read the track list; the caller that froze the row
+/// restores the new pick's facts here, so a later URI start — or the URI lane's hot-switch
+/// reinstall (`player::uri_route`) — plans the track actually picked instead of declining
+/// on absent facts. A snapshot naming any other sid (or none) is refused: fail closed,
+/// never a guess at the new track's codec.
+pub(crate) fn set_carried_subtitle(ps: &mut PlaybackSession, carried: CarriedSubtitle) {
+    if carried.sid != 0 && carried.sid == ps.cur_sub_sid {
+        ps.cur_sub = Some(carried);
+    }
 }
 /// Test-only: select an embedded subtitle and freeze its facts, as an `apply_plan` over a
 /// fetched track list would (`sid` = the track id, `index` = its Jellyfin stream index).
@@ -9098,6 +9114,8 @@ pub(crate) fn commit_subtitle_selection(
         // The frozen embedded facts describe the OLD pick; this commit cannot re-read the
         // track list, so they are dropped rather than left to describe a track nobody read
         // (a later URI start then declines to the feed instead of fetching by a stale codec).
+        // The caller may immediately restore the NEW pick's facts when it froze them off the
+        // row it drew (`set_carried_subtitle`); without them this fail-closed drop stands.
         ps.cur_sub = None;
     }
     crate::player::request_subtitle(sub_idx);

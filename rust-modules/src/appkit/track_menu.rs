@@ -468,7 +468,13 @@ pub(crate) enum TrackCommit {
     /// (`render_ordinal` is -1), so the loop hands it to `player::sidecar` beside the unchanged
     /// route commit. `sidecar_codec` preserves ASS/SSA on download; a key need not have an
     /// extension. `None` — Off, or an embedded track — deselects any sidecar.
-    Subtitle { render_ordinal: c_int, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String },
+    /// `carried` is the frozen snapshot of an EMBEDDED pick, built via
+    /// `CarriedSubtitle::from_stream` from the exact row drawn (the subtitle twin of
+    /// `Audio`'s `CarriedAudio`): the loop installs it on the session right after the route
+    /// commit (whose own clear cannot re-read the track list), so the URI lane can later
+    /// plan/fetch THIS track. `None` for Off and for external picks (a sidecar's transport
+    /// is its key; a conversion's delivery is negotiated, not frozen here).
+    Subtitle { render_ordinal: c_int, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String, carried: Option<crate::route::CarriedSubtitle> },
     /// The caption's tone. Not a track at all, but it is picked in this panel and it is the
     /// loop that performs it (`player::set_subtitle_tone` writes the session), like the two above.
     SubtitleTone(SubtitleTone),
@@ -1750,6 +1756,7 @@ fn subtitle_commit(subs: &[metadata::Stream], index: Option<usize>) -> TrackComm
         stream_id: stream.map_or(0, |s| s.id),
         sidecar_key: sidecar.map(|s| s.key.clone()),
         sidecar_codec: sidecar.map(|s| s.codec.clone()).unwrap_or_default(),
+        carried: stream.filter(|s| !s.external).map(crate::route::CarriedSubtitle::from_stream),
     }
 }
 
@@ -2105,7 +2112,7 @@ mod tests {
         film.part = "/media/version".into();
         let mut target = crate::jf::subtitles::Target { sid: film.sid, rk: film.rk.clone(), part: film.part.clone() };
         assert_eq!(downloaded_subtitle_commit(&film, &target, 4, false), Some(TrackCommit::Subtitle {
-            render_ordinal: -1, stream_id: 4, sidecar_key: Some(key.into()), sidecar_codec: "srt".into(),
+            render_ordinal: -1, stream_id: 4, sidecar_key: Some(key.into()), sidecar_codec: "srt".into(), carried: None,
         }));
         assert!(downloaded_subtitle_commit(&film, &target, 2, false).is_none());
         assert!(downloaded_subtitle_commit(&film, &target, 5, false).is_none());
@@ -2477,6 +2484,7 @@ mod tests {
                     stream_id: 42,
                     sidecar_key: Some("/library/streams/42.srt".into()),
                     sidecar_codec: "srt".into(),
+                    carried: None,
                 },
                 keep_open: false,
             }

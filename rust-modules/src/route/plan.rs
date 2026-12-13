@@ -201,8 +201,9 @@ impl CarriedAudio {
 pub(crate) struct CarriedSubtitle {
     /// PMS `Stream.id` — the id the route selected (`cur_sub_sid`'s own space). A reader must
     /// check it still names the CURRENT pick before trusting the rest: a mid-play pick changes
-    /// the sid but cannot re-read the track list, so a stale snapshot is a mismatch, never a
-    /// guess at the new track's codec.
+    /// the sid and clears the snapshot, and only the pick's own freshly frozen facts (carried
+    /// on the commit, installed by `route::set_carried_subtitle`) may replace it — a stale
+    /// snapshot is a mismatch, never a guess at the new track's codec.
     pub(crate) sid: i64,
     /// The Jellyfin stream index (`metadata::Stream.index`) — what the server's subtitle
     /// endpoint (`/Videos/{id}/{source}/Subtitles/{index}/0/Stream.{fmt}`) names.

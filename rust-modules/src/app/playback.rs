@@ -518,11 +518,19 @@ pub(crate) fn commit_track(
     match commit {
         TrackCommit::Audio(audio) => crate::route::commit_audio_selection(ps, audio),
         TrackCommit::AudioEnhancement(a) => crate::player::request_audio_enhancement(ps, a),
-        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec } => {
+        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, carried } => {
             // What the client can draw itself — an embedded ordinal or an external sidecar — is
             // what an Original route (issue #266's candidate) can carry without a burn.
             let client_renderable = render_ordinal >= 0 || sidecar_key.is_some();
             crate::route::commit_subtitle_selection(ps, render_ordinal, stream_id, client_renderable);
+            // The menu froze THIS pick's embedded facts off the row it drew; the commit above
+            // just dropped the OLD pick's snapshot (it cannot re-read the track list), so put
+            // the new one back. Without it the URI lane has no facts for the new track and must
+            // decline/hot-switch-fail rather than fetch by a guessed codec. A snapshot naming
+            // another sid is refused inside the setter (fail closed).
+            if let Some(carried) = carried {
+                crate::route::set_carried_subtitle(ps, carried);
+            }
             // An EXTERNAL pick has no demuxer ordinal (`render_ordinal` is -1, so the embedded
             // renderer is off) — on direct play `player::sidecar` fetches and draws it instead.
             // While a conversion plays, the commit above re-negotiates it, and the landing points
@@ -1771,5 +1779,62 @@ mod context_line_tests {
         assert_eq!(movie_ctx(&channel("")), "Live TV");
         let film = PmsMovie { year: 2019, rating: "PG-13".into(), dur_ns: 8_100_000_000_000, ..Default::default() };
         assert!(movie_ctx(&film).starts_with("2019 \u{b7} PG-13 \u{b7} "), "{}", movie_ctx(&film));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_pick_carried_tests {
+    use super::commit_track;
+    use crate::appkit::track_menu::TrackCommit;
+
+    fn carried(sid: i64, index: i64, codec: &str) -> crate::route::CarriedSubtitle {
+        crate::route::CarriedSubtitle { sid, index, codec: codec.into(), lang: "eng".into() }
+    }
+
+    /// The route commit drops the OLD pick's frozen embedded facts (it cannot re-read the track
+    /// list); the loop must put the NEW pick's frozen snapshot back, or the URI lane has no
+    /// facts for the track actually picked and can only decline. A pick carrying no snapshot
+    /// (or one naming another sid) leaves the session fail-closed.
+    #[test]
+    fn an_embedded_pick_restores_its_frozen_facts_after_the_commit_clears_them() {
+        let _g = nj_base::testlock::serial();
+        crate::player::sidecar::reset();
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::set_carried_subtitle_for_test(&mut ps, 7, 2, "ass");
+
+        commit_track(&mut ps, TrackCommit::Subtitle {
+            render_ordinal: 1,
+            stream_id: 9,
+            sidecar_key: None,
+            sidecar_codec: String::new(),
+            carried: Some(carried(9, 4, "srt")),
+        });
+        assert_eq!(crate::route::cur_sub_sid(&ps), 9, "premise: the new pick is committed");
+        assert_eq!(
+            crate::route::cur_sub(&ps),
+            Some(carried(9, 4, "srt")),
+            "the new pick's facts, not the old pick's cleared snapshot"
+        );
+
+        // No snapshot on the commit: fail closed, exactly as before.
+        commit_track(&mut ps, TrackCommit::Subtitle {
+            render_ordinal: 0,
+            stream_id: 11,
+            sidecar_key: None,
+            sidecar_codec: String::new(),
+            carried: None,
+        });
+        assert_eq!(crate::route::cur_sub(&ps), None, "no facts carried, none invented");
+
+        // A snapshot naming another sid than the pick is refused.
+        commit_track(&mut ps, TrackCommit::Subtitle {
+            render_ordinal: 2,
+            stream_id: 13,
+            sidecar_key: None,
+            sidecar_codec: String::new(),
+            carried: Some(carried(999, 6, "ass")),
+        });
+        assert_eq!(crate::route::cur_sub(&ps), None, "a stale snapshot never describes the pick");
+        crate::player::sidecar::reset();
     }
 }
