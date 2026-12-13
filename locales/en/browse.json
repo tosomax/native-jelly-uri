@@ -1886,7 +1886,7 @@
   },
   "browse.diagnostics.dv_supported": {
     "value": "supported",
-    "description": "Diagnostics: the TV reports Dolby Vision support."
+    "description": "Diagnostics: the TV reports Dolby Vision support (capability, not a panel measurement)."
   },
   "browse.diagnostics.dv_unsupported": {
     "value": "unsupported",
@@ -1898,7 +1898,7 @@
   },
   "browse.diagnostics.dv_base_layer": {
     "value": "base-layer",
-    "description": "Diagnostics: a Dolby Vision file is played through its ordinary HDR base layer."
+    "description": "Diagnostics: a Dolby Vision file is played without a Dolby Vision declaration (HDR base layer requested)."
   },
   "browse.diagnostics.dv_declare": {
     "value": "declare",

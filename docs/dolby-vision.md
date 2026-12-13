@@ -21,9 +21,9 @@ still pending is `Unknown` and follows the unsupported column.
 
 | Source | Confirmed supported | Unsupported / unknown |
 |---|---|---|
-| **P8 single-layer, CCID 1/2/4** | declare + direct play | no node; direct-play the HDR10/SDR/HLG base |
+| **P8 single-layer, CCID 1/2/4** | declare + direct play (measured in feed on the 49SM9000, webOS 4.10.2; on the G5 in URI: to measure) | no node; direct-play the HDR10/SDR/HLG base |
 | **P5** | declare + direct play | refuse direct play and video copy; request a video re-encode |
-| **Eligible HEVC P7, EL present, CCID 6** | convert to 8.1; declare profile 8 single | convert; use HDR10 base only on an HDR10-capable panel |
+| **Eligible HEVC P7, EL present, CCID 6** | convert to 8.1; declare profile 8 single (conversion host-verified; DV picture measured in feed only, on the C1, webOS 6.5.3; acceptance in URI open) | convert; use HDR10 base only on an HDR10-capable panel |
 | **AV1 P10 single-layer** | declare profile 10 when an AV1 decoder is present; scoped P10.0 device check passed | no node; compatible base only |
 | **Other enhancement layer** | refuse → transcode | refuse → transcode |
 | **Non-DV / insufficient metadata** | existing behavior | existing behavior |
@@ -87,13 +87,14 @@ Build timing and ARM size must be assessed independently of this deterministic g
 **AV1 Profile 10 port — 2026-10-30:** the route and Load payload now allow Profile 10 on AV1,
 with a confirmed Dolby Vision capability and an AV1 decoder row. The codec remains `AV1`;
 existing AV1 framing preserves metadata OBUs. This follows upstream #838; a later scoped
-Native Jelly check on webOS 6.5.3 displayed a public P10.0 sample in Dolby Vision. Profile/codec pairing is enforced at planning, route installation and Load;
+Native Jelly check on webOS 6.5.3 displayed a public P10.0 sample in Dolby Vision (measured on 6.5.3, not on the G5). Profile/codec pairing is enforced at planning, route installation and Load;
 HEVC P7 conversion cannot apply to AV1. Jellyfin range-only AV1 metadata implies Profile 10,
 and video-copy conversions preserve the frozen declaration. Re-encoded output clears it.
 Jellyfin offers compatible HDR10/SDR/HLG bases only according to panel capabilities, with the
 non-compatible `DOVI` range requiring confirmed DV support. No AV1 enhancement-layer range is
 offered. Later device checks confirmed decoded pictures, Dolby Vision panel state and ordinary
-native seeks on the AV1-capable webOS 6.5.3 set. The initial pause/seek overlap needed a reload;
+native seeks on the AV1-capable webOS 6.5.3 set — not measured on the G5. The initial pause/seek
+overlap needed a reload;
 a later [watchdog and user-hold fix](verification/2026-10-30-paused-seek.md) passed 3-second
 and 6.5-second overlap holds with one Load and no reopen/reload. Real-server P10, P10.1 HDR10
 fallback, audio-only-copy and broader performance acceptance remain pending; see
@@ -538,3 +539,34 @@ decision regressions but remain high-value bypass points; and a stale forced-sup
 reproduce the original corruption, which is why its `forced` provenance is visible in diagnostics.
 Atmos remains independent of this policy: E-AC3 JOC fallback properties do not establish that
 LG's complete `immersive=ATMOS` path is harmless on every non-Atmos SKU.
+
+## What is measured on which set
+
+**Measured** (set and firmware per line):
+
+- P5 and P8 single-layer declare + direct play in feed, panel reading `dolbyHdr` /
+  `dolbyHdrCinemaBright` — 49SM9000PLA, webOS 4.10.2 (§6a table).
+- P7 refused under the pre-conversion policy landing on HDR10 (`hdr` / `hdrVivid`) —
+  49SM9000PLA, webOS 4.10.2 (§6a table, historical).
+- P7 → 8.1 conversion bytes against dovi_tool's mode-2 oracle — host fixtures, no set.
+  The resulting DV picture and panel-mode/native-seek checks — feed, C1, webOS 6.5.3
+  (2026-10-30).
+- P10.0 sample displayed in Dolby Vision, with decoded pictures, DV panel state and
+  native seeks — AV1-capable webOS 6.5.3 set (2026-10-30). Not measured on the G5.
+- Unforced configd query returning Supported for DV and HDR — connected webOS 6.5.3 set,
+  2026-10-30. A capability answer, not a panel measurement.
+
+**Deduced** (static reading, not measured on the set named):
+
+- A P7 admitted on URI would play as plain HDR10, silently losing the DV — static reading
+  of webOS 10.3. Not measured on the G5 (webOS 25); the missing proof is one P7 admitted
+  behind a trigger, with a photo of what the panel actually showed.
+- MKV Dolby Vision is carried only from webOS 10.3, where `matroskademux` first parses
+  the block additions — static reading behind the preflight gate.
+- IDR-only first-picture behaviour on webOS 5.5.0 and 6.5.3 — read out of the firmware
+  images (and observed upstream on a CX); the C1 hang itself was not measured here.
+
+**To measure** (LG G5, webOS 25):
+
+- P0a: P8 single-layer in URI on the G5 — panel state/photo.
+- P0b: P7 converted to 8.1 in URI on the G5 — panel state/photo.

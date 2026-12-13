@@ -57,12 +57,14 @@ pub struct PreflightInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DvFacts {
     /// Profile 7 with an enhancement layer and base-layer compatibility: the shape the
-    /// feed path converts to a single-layer 8.1. On URI the TV demuxer plays a P7 as
-    /// plain HDR10 — the DV is silently lost unless the play says so. That loss is the
-    /// viewer's to choose now ([`PreflightInput::dv_tv_player`], frozen at resolve): with
-    /// the TV-player policy the file is offered and the Info line names the HDR10
-    /// picture; with the app-player policy (the default) it declines to the feed,
-    /// which converts and shows the Dolby Vision.
+    /// feed path converts to a single-layer 8.1. Whether the TV demuxer then plays a P7
+    /// as plain HDR10 rests on a deduction, not a measurement: a static reading of webOS
+    /// 10.3 suggests it does. It is not yet measured on the G5 (webOS 25); the missing
+    /// proof is one P7 admitted behind a trigger, with a photo of what the panel showed.
+    /// The loss is the viewer's to choose ([`PreflightInput::dv_tv_player`], frozen at
+    /// resolve): with the TV-player policy the file is offered and the Info line names
+    /// the HDR10 picture; with the app-player policy (the default) it declines to the
+    /// feed, which converts and shows the Dolby Vision.
     pub profile7_convertible: bool,
 }
 
