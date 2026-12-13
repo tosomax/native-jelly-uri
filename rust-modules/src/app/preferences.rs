@@ -72,8 +72,14 @@ pub(super) fn execute(command: PreferenceCmd) {
             });
         }
         PreferenceCmd::DolbyVision { value, reply } => {
+            // Capture the profile HERE, at the picker commit on the calling
+            // thread, before the write queues: the storage worker may run it
+            // after a profile switch, and a read inside the closure would
+            // file this choice under the other profile — the same capture
+            // `route::persist_subtitle_offset` makes on its caller.
+            let user = crate::catalog::session::current_profile_key();
             let _ = nj_base::storage_worker::submit_retained(move || {
-                let _ = reply.send(crate::route::set_dv_policy(value));
+                let _ = reply.send(crate::route::set_dv_policy(value, &user));
                 nj_machine::idle::invalidate();
             });
         }
@@ -117,5 +123,64 @@ pub(super) fn execute(command: PreferenceCmd) {
         PreferenceCmd::SubtitlePosition { position, reply } => {
             crate::route::select_subtitle_position(position, Some(reply))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::session::DvPolicy;
+
+    /// **M2: the Dolby Vision choice is filed under the profile that made it,
+    /// even when the storage queue runs the write after a profile switch.**
+    ///
+    /// Mutants killed: (a) capturing `current_profile_key()` inside the
+    /// submitted closure (or inside `route::set_dv_policy`) — with the worker
+    /// held by the blocker below, that read happens after the switch to bob
+    /// and files alice's choice under bob; (b) the setter ignoring its `user`
+    /// argument and re-reading the active profile — same misfile. Either
+    /// mutant fails the alice assertion (and the bob one) here, while passing
+    /// every test that submits and drains under a single profile.
+    #[test]
+    fn a_queued_dv_choice_stays_under_the_profile_that_made_it() {
+        let _g = nj_base::testlock::serial();
+        nj_base::storage_worker::drain_for_test();
+        let session = crate::catalog::session::TempSession::new("dv-policy-capture");
+        crate::catalog::session::set_jellyfin_profile(None);
+        session.watching("dv-cap-alice");
+
+        // Occupy the storage worker so the preference write below cannot run
+        // until the test lets it: the profile switch then provably happens
+        // between the picker commit and the write's execution.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let _ = nj_base::storage_worker::submit(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().expect("the blocker reached the storage worker");
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        execute(PreferenceCmd::DolbyVision { value: DvPolicy::TvPlayer, reply: reply_tx });
+
+        // The switch the queued write must not follow.
+        session.watching("dv-cap-bob");
+        let _ = release_tx.send(());
+        nj_base::storage_worker::drain_for_test();
+        assert!(reply_rx.recv().expect("the choice reported its receipt"), "the choice persisted durably");
+
+        session.watching("dv-cap-alice");
+        assert_eq!(
+            crate::route::dv_policy(),
+            DvPolicy::TvPlayer,
+            "alice's choice is filed under alice, the profile that made it"
+        );
+        session.watching("dv-cap-bob");
+        assert_eq!(
+            crate::route::dv_policy(),
+            DvPolicy::AppPlayer,
+            "bob never chose: the queued write did not land on him"
+        );
+        crate::catalog::session::set_jellyfin_profile(None);
     }
 }
