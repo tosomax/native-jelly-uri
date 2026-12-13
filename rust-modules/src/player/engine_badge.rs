@@ -114,8 +114,6 @@ pub(crate) enum TvDecline {
 ///   token when the pump's copy is somehow absent — spent without a reason is
 ///   still a decline, and naming the generic class is not inventing a cause);
 /// * a gate decline other than not-opted-in → that gate;
-/// * a selected embedded subtitle with no cue source → the runtime subtitle
-///   reason (the feed is where the demuxer delivers those cues);
 /// * otherwise nothing: a passing gate on a feed play is a preview/reload the
 ///   choice never offered to the TV, and silence beats a guessed reason.
 pub(crate) fn decide(
@@ -123,7 +121,6 @@ pub(crate) fn decide(
     which: Option<Which>,
     spent: bool,
     gate: Option<Decline>,
-    subtitle_unobtainable: bool,
     runtime_wire: Option<&'static str>,
 ) -> Option<TvDecline> {
     if !frozen_on {
@@ -141,11 +138,6 @@ pub(crate) fn decide(
         if decline != Decline::NotOptedIn {
             return Some(TvDecline::Gate(decline));
         }
-    }
-    if subtitle_unobtainable {
-        return Some(TvDecline::Runtime(
-            RuntimeReason::SubtitleUnobtainable.wire(),
-        ));
     }
     None
 }
@@ -293,15 +285,11 @@ pub(crate) fn tv_reason_line(ps: &crate::route::PlaybackSession) -> Option<Strin
     } else {
         gate_decline(ps)
     };
-    let subtitle_unobtainable = !spent
-        && gate.is_none()
-        && super::uri_route::subtitle_unobtainable(ps);
     decide(
         true,
         which,
         spent,
         gate,
-        subtitle_unobtainable,
         if spent { last_runtime_wire() } else { None },
     )
     .map(line_for_decline)
@@ -405,45 +393,45 @@ mod tests {
         use Decline as D;
         // Opt-in off is silent whatever else is true — the pre-feature behaviour.
         assert_eq!(
-            decide(false, Some(Which::Feed), true, Some(D::Container), true, Some("load-timeout")),
+            decide(false, Some(Which::Feed), true, Some(D::Container), Some("load-timeout")),
             None
         );
         // A live TV play was not declined.
         assert_eq!(
-            decide(true, Some(Which::Uri), false, None, true, None),
+            decide(true, Some(Which::Uri), false, None, None),
             None,
             "a live URI play shows no reason"
         );
         // Spent handoff: the runtime token the pump copied.
         assert_eq!(
-            decide(true, Some(Which::Feed), true, None, false, Some("map-ambiguous")),
+            decide(true, Some(Which::Feed), true, None, Some("map-ambiguous")),
             Some(TvDecline::Runtime("map-ambiguous"))
         );
         // Spent with no copy: the generic class, still a decline.
         assert_eq!(
-            decide(true, Some(Which::Feed), true, None, false, None),
+            decide(true, Some(Which::Feed), true, None, None),
             Some(TvDecline::Runtime("service-error"))
         );
         // Gate declines name their gate; not-opted-in never surfaces.
         assert_eq!(
-            decide(true, Some(Which::Feed), false, Some(D::DolbyVision), false, None),
+            decide(true, Some(Which::Feed), false, Some(D::DolbyVision), None),
             Some(TvDecline::Gate(D::DolbyVision))
         );
         assert_eq!(
-            decide(true, Some(Which::Feed), false, Some(D::NotOptedIn), false, None),
+            decide(true, Some(Which::Feed), false, Some(D::NotOptedIn), None),
             None
         );
-        // The subtitle gate shares the runtime table's token.
+        // A subtitle decline is a runtime fact now: it arrives through the latch.
         assert_eq!(
-            decide(true, Some(Which::Feed), false, None, true, None),
+            decide(true, Some(Which::Feed), true, None, Some("subtitle-unobtainable")),
             Some(TvDecline::Runtime("subtitle-unobtainable"))
         );
         // A passing gate with nothing spent and no subtitle is not a decline.
-        assert_eq!(decide(true, Some(Which::Feed), false, None, false, None), None);
+        assert_eq!(decide(true, Some(Which::Feed), false, None, None), None);
         // An unknown engine mirror does not suppress a gate fact about this
         // session (the badge hides; the Info reason is about the session).
         assert_eq!(
-            decide(true, None, false, Some(D::Container), false, None),
+            decide(true, None, false, Some(D::Container), None),
             Some(TvDecline::Gate(D::Container))
         );
     }
