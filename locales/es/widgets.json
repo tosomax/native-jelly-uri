@@ -276,5 +276,6 @@
   "widgets.engine.gate.rate": "TV no disponible: solo velocidad normal",
   "widgets.engine.gate.audio_enhancement": "TV no disponible: mejora de audio activada",
   "widgets.engine.gate.video_codec": "TV no disponible: formato de video no compatible",
-  "widgets.engine.gate.dolby_vision": "TV no disponible: archivo Dolby Vision"
+  "widgets.engine.gate.dolby_vision": "Dolby Vision se reproduce en el reproductor de la aplicación; el reproductor del TV mostraría HDR10",
+  "widgets.engine.dv_tv_hdr10": "Reproductor del TV: la imagen es HDR10, no Dolby Vision"
 }

@@ -412,6 +412,12 @@ pub(crate) struct PlaybackSession {
     /// mid-play re-prices the NEXT play and never this one. `false` on every play the
     /// resolve did not freeze — the decline-to-feed path needs no other marker.
     uri_engine: bool,
+    /// **Which player a Dolby Vision Profile 7 file plays in, as frozen at resolve**
+    /// (the active profile's [`DvPolicy`], copied in [`apply_plan`] beside
+    /// `uri_engine`): flipping the setting mid-play re-prices the NEXT play and never
+    /// this one, so the backend choice and the Info line read the same answer for the
+    /// whole playback. The default every unfrozen session carries is the app's player.
+    dv_policy: DvPolicy,
     /// **This play's one URI-to-feed handoff is spent** (plan v5 D1: the permission is
     /// a linear token in the URI session; this is its route-side spent mark). Set once
     /// by the handoff, frozen `false` at every resolve, and read by the backend choice
@@ -512,6 +518,7 @@ impl PlaybackSession {
         preview: false,
         resolved_as_preview: false,
         uri_engine: false,
+        dv_policy: DvPolicy::AppPlayer,
         uri_spent: false,
         attempt_caps: None,
         open_recovery: super::open_recovery::OpenRecovery::NEW,
@@ -594,6 +601,7 @@ impl PlaybackSession {
             preview: _,
             resolved_as_preview,
             uri_engine,
+            dv_policy,
             uri_spent,
             attempt_caps,
             open_recovery,
@@ -658,6 +666,7 @@ impl PlaybackSession {
             preview: false,
             resolved_as_preview: *resolved_as_preview,
             uri_engine: *uri_engine,
+            dv_policy: *dv_policy,
             uri_spent: *uri_spent,
             attempt_caps: attempt_caps.clone(),
             open_recovery: open_recovery.clone(),
@@ -7359,6 +7368,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // Frozen at the resolve like the caps above: the preference as it stands
             // when this playback was planned, and a fresh handoff budget for it.
             uri_engine: uri_freeze_at_resolve().0,
+            dv_policy: dv_policy_at_resolve(),
             uri_spent: uri_freeze_at_resolve().1,
             attempt_caps: plan.caps,
             open_recovery: super::open_recovery::OpenRecovery::NEW,
@@ -9417,6 +9427,42 @@ fn uri_freeze_at_resolve() -> (bool, bool) { (uri_engine().is_on(), false) }
 
 /// The opt-in as frozen into THIS playback at its resolve (see the field).
 pub(crate) fn uri_frozen_on(ps: &PlaybackSession) -> bool { ps.uri_engine }
+
+/// The active profile's Dolby Vision player choice, read from the persisted session
+/// (`peek`, never a blocking read — the per-profile lists are all read this way). It
+/// is **not** held in an atomic restored at boot, because the answer is keyed on the
+/// profile seated *now*: a switch moves it with no second record to re-restore, and
+/// an unloaded cache answers the default, which is the safe direction. The value a
+/// playback actually plays under is the one [`apply_plan`] froze into it
+/// ([`dv_policy_at_resolve`]); this live read is for the settings surface and the
+/// freeze itself.
+pub(crate) fn dv_policy() -> DvPolicy {
+    crate::catalog::session::peek()
+        .dv_policy_for(&crate::catalog::session::current_profile_key())
+}
+
+/// Persist `value` under the profile active at this call (captured here, before the
+/// durable write, exactly as the subtitle-offset filing captures its user). Durable
+/// receipt or nothing: a failed write leaves the confirmed value intact.
+pub(crate) fn set_dv_policy(value: DvPolicy) -> bool {
+    let user = crate::catalog::session::current_profile_key();
+    let saved = crate::catalog::session::update_with_outcome(|s| Some(s.with_dv_policy_for(&user, value)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::catalog::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { nj_machine::idle::invalidate(); }
+    saved
+}
+
+/// The Dolby Vision policy [`apply_plan`] freezes into a fresh playback session: the
+/// active profile's choice as it stands at the resolve.
+fn dv_policy_at_resolve() -> DvPolicy { dv_policy() }
+
+/// Whether this playback's frozen Dolby Vision policy (see the field) sends
+/// Profile 7 files to the TV's player.
+pub(crate) fn dv_frozen_tv_player(ps: &PlaybackSession) -> bool { ps.dv_policy.is_tv_player() }
+/// Test-only: freeze the policy into a session the way `apply_plan` does.
+#[cfg(test)]
+pub(crate) fn set_dv_policy_frozen_for_test(ps: &mut PlaybackSession, value: DvPolicy) { ps.dv_policy = value; }
 /// Whether this playback's one URI-to-feed handoff is already spent.
 pub(crate) fn uri_spent(ps: &PlaybackSession) -> bool { ps.uri_spent }
 /// Test-only: freeze the opt-in into a session the way `apply_plan` does (the field
@@ -9551,6 +9597,35 @@ mod playback_navigation_settings_tests {
         let shown = ps.publication();
         assert!(shown.uri_engine && shown.uri_spent, "the screen copy carries the freeze");
         assert!(uri_frozen_on(&ps) && uri_spent(&ps));
+    }
+
+    #[test]
+    fn dv_policy_defaults_to_app_player_and_freezes_at_resolve() {
+        let _g = nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("dv-policy-freeze");
+        // No Jellyfin user is seated by the fixture, so the key is the watched
+        // profile's — the same isolation the pin tests rely on.
+        crate::catalog::session::set_jellyfin_profile(None);
+        // The idle session and a fresh resolve both answer the default: the app's
+        // player, which is what every Profile 7 play did before the setting existed.
+        let idle = PlaybackSession::IDLE;
+        assert_eq!(idle.dv_policy, DvPolicy::AppPlayer);
+        assert!(!dv_frozen_tv_player(&idle));
+        _session.watching("dv-alice");
+        assert_eq!(dv_policy(), DvPolicy::AppPlayer, "no entry filed yet: the default");
+        assert!(set_dv_policy(DvPolicy::TvPlayer), "the choice persists durably");
+        assert_eq!(dv_policy(), DvPolicy::TvPlayer);
+        assert_eq!(dv_policy_at_resolve(), DvPolicy::TvPlayer, "the freeze is the resolve-time value");
+        // Freeze it into a play, then hand the television to another profile: the
+        // play keeps what it froze, the next resolve reads the new profile's answer.
+        let mut ps = PlaybackSession::IDLE;
+        ps.dv_policy = dv_policy_at_resolve();
+        assert_eq!(ps.publication().dv_policy, DvPolicy::TvPlayer, "the screen copy carries the freeze");
+        _session.watching("dv-bob");
+        assert_eq!(dv_policy(), DvPolicy::AppPlayer, "bob never chose: per-profile default");
+        assert_eq!(ps.dv_policy, DvPolicy::TvPlayer, "a frozen play never re-reads the live value");
+        assert!(dv_frozen_tv_player(&ps));
+        crate::catalog::session::set_jellyfin_profile(None);
     }
     #[test]
     fn independent_settings_publish_only_after_a_durable_write() {

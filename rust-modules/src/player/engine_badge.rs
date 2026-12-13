@@ -14,7 +14,11 @@
 //!   names the reason; a sidecar subtitle fetch that fails *during* a
 //!   TV-player play reaches the line that way, as a subtitle-unobtainable
 //!   runtime handoff) — and only while the TV-player opt-in frozen at this
-//!   play's resolve is on. A selected subtitle that is already unobtainable
+//!   play's resolve is on. The one line that is not a decline rides the same
+//!   surface: a live TV play of a Profile 7 file the viewer's Dolby Vision
+//!   policy sent to the TV's player names the HDR10 picture it shows
+//!   ([`dv_hdr10_line_for`]), because the badge alone ("Player: TV") would
+//!   let the Dolby Vision loss pass silently. A selected subtitle that is already unobtainable
 //!   *before* the play starts declines to the feed at the choice point
 //!   (`prepare_uri_subtitles`) with no spent mark and no gate failure, so it
 //!   shows NO line. Opt-in off stays silent, exactly as a play behaved
@@ -236,6 +240,17 @@ pub(crate) fn line_for_wire(wire: &str) -> String {
     }
 }
 
+/// PURE: the Info line for a LIVE TV-player play of a Profile 7 file the viewer's
+/// frozen Dolby Vision policy sent to the TV's player — the picture there is the
+/// file's HDR10 base layer, and saying so is the other half of the honest choice
+/// (the gate line names the same loss from the feed side). `None` for every other
+/// play: the app-player policy never reaches a live TV play with such a file, and
+/// a Profile 8 file on the TV's player shows Dolby Vision, not this note.
+pub(crate) fn dv_hdr10_line_for(tv_policy: bool, profile7_convertible: bool) -> Option<&'static str> {
+    (tv_policy && profile7_convertible)
+        .then(nj_platform::i18n::msg::widgets_engine_dv_tv_hdr10)
+}
+
 /// The Info line for a decided decline.
 pub(crate) fn line_for_decline(decline: TvDecline) -> String {
     match decline {
@@ -267,8 +282,9 @@ fn gate_decline(ps: &crate::route::PlaybackSession) -> Option<Decline> {
 }
 
 /// The Info panel's TV-player line for this playback, or `None` when there is
-/// no decline to name (opt-in off, a live TV play, a preview, Live TV, or a
-/// feed play the choice never offered to the TV). See [`decide`] for the rules
+/// nothing to name (opt-in off, a live TV play that is not a policy-chosen
+/// Profile 7 file, a preview, Live TV, or a feed play the choice never offered
+/// to the TV). See [`decide`] and [`dv_hdr10_line_for`] for the rules
 /// and the module doc for where each input comes from. Reads cached route
 /// facts only; the one allocation is the gate re-derivation's URL clone, and
 /// only on the path that can produce a line.
@@ -282,6 +298,18 @@ pub(crate) fn tv_reason_line(ps: &crate::route::PlaybackSession) -> Option<Strin
         return None;
     }
     let which = live_which();
+    // A live TV play the viewer's DV policy chose: not a decline, but the picture
+    // is HDR10 and the badge alone would not say so — name it on this line instead.
+    // (A handoff back to the feed renames it correctly by itself: spent answers
+    // below, and the feed shows the Dolby Vision again.)
+    if which == Some(Which::Uri) {
+        if let Some(line) = dv_hdr10_line_for(
+            crate::route::dv_frozen_tv_player(ps),
+            crate::route::stream_dovi(ps).converts_to_p81(),
+        ) {
+            return Some(line.to_string());
+        }
+    }
     let spent = crate::route::uri_spent(ps);
     // The gate is re-derived only where it can be the answer: not spent (the
     // runtime latch answers then) and not on a live TV play (`decide`'s own
@@ -456,6 +484,28 @@ mod tests {
         assert!(last_runtime_wire().is_some());
         // Restore: the store is process state other tests share.
         *LAST_RUNTIME_WIRE.lock().unwrap_or_else(|p| p.into_inner()) = previous;
+    }
+
+    #[test]
+    fn the_dolby_vision_lines_say_what_is_lost_in_which_direction() {
+        // The decline side: the file stays in the app's player FOR Dolby Vision, and
+        // the sentence says the TV player would show HDR10 — the loss named in the
+        // direction it would have happened, never a bare "Dolby Vision file".
+        let decline = gate_reason_phrase(Decline::DolbyVision);
+        assert!(
+            decline.contains("app's player") && decline.contains("HDR10"),
+            "the gate line names both players and the HDR10 loss: {decline}"
+        );
+        // The live-TV side: only the policy-chosen Profile 7 play carries the note,
+        // and it names the HDR10 picture the badge alone would hide.
+        let note = dv_hdr10_line_for(true, true).expect("TV policy + Profile 7 carries the note");
+        assert!(note.contains("HDR10"), "the live line names the picture: {note}");
+        assert_eq!(dv_hdr10_line_for(true, false), None, "Profile 8 on the TV shows Dolby Vision: no note");
+        assert_eq!(dv_hdr10_line_for(false, true), None, "the app policy never reaches a live TV play with this file");
+        assert_eq!(dv_hdr10_line_for(false, false), None);
+        // The two sides must not collapse into one sentence: the decline explains a
+        // feed play, the note explains a TV play.
+        assert_ne!(decline, note);
     }
 
     #[test]

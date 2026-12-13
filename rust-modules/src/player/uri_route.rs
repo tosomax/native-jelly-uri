@@ -413,6 +413,9 @@ pub(crate) fn uri_preflight_input(
         dolby_vision: dv.present.then_some(DvFacts {
             profile7_convertible: dv.converts_to_p81(),
         }),
+        // The frozen DV policy (see `route::dv_frozen_tv_player`): the one choice that
+        // turns the Profile 7 arm of the DV gate from a wall into a policy.
+        dv_tv_player: crate::route::dv_frozen_tv_player(ps),
         os_major,
         os_minor,
     }
@@ -421,8 +424,24 @@ pub(crate) fn uri_preflight_input(
 /// The single choice point: called from `start_bufferfeed_inner` after URL
 /// resolution and before any payload exists, so every load (play, reload,
 /// handoff reload, audio switch) passes it exactly once. A spent handoff, a
-/// preview, or any preflight decline goes to the feed.
+/// preview, or any preflight decline goes to the feed. The Dolby Vision gate
+/// inside preflight is a policy here, not a wall: a Profile 7 file declines to
+/// the feed under the frozen app-player policy and is offered to the TV's
+/// player (as HDR10, named on the Info line) under the TV-player one.
 pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoice {
+    let (os_major, os_minor) = os_version();
+    choose_backend_at_os(ps, os_major, os_minor)
+}
+
+/// [`choose_backend`] over a stated OS version — the composition's other facts are
+/// already parameters ([`uri_preflight_input`]), so the choice is gradeable without
+/// a television; the production caller passes the boot probe's answer via
+/// [`os_version`].
+pub(crate) fn choose_backend_at_os(
+    ps: &crate::route::PlaybackSession,
+    os_major: u32,
+    os_minor: u32,
+) -> BackendChoice {
     if super::uri::session::uri_quarantined() {
         // Sealed for the process (a bus release never proved itself): the
         // session would refuse at `begin`, but installing it first would
@@ -444,7 +463,6 @@ pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoic
     if url.is_empty() {
         return BackendChoice::Feed;
     }
-    let (os_major, os_minor) = os_version();
     let input = uri_preflight_input(ps, &url, os_major, os_minor);
     match preflight::check(&input) {
         Err(decline) => {

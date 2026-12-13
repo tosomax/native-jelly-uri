@@ -71,6 +71,12 @@ pub(super) fn execute(command: PreferenceCmd) {
                 nj_machine::idle::invalidate();
             });
         }
+        PreferenceCmd::DolbyVision { value, reply } => {
+            let _ = nj_base::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_dv_policy(value));
+                nj_machine::idle::invalidate();
+            });
+        }
         PreferenceCmd::TruehdPassthrough { value, reply } => {
             let _ = nj_base::storage_worker::submit_retained(move || {
                 let _ = reply.send(crate::route::set_truehd_passthrough(value));

@@ -44,6 +44,10 @@ pub struct PreflightInput {
     pub dts_support: DtsSupport,
     /// Dolby Vision facts, when the file carries DV.
     pub dolby_vision: Option<DvFacts>,
+    /// The viewer's Dolby Vision policy, frozen at this play's resolve: `true` when
+    /// Profile 7 files go to the TV's player. It changes ONLY the Profile 7
+    /// convertible arm below — every other DV shape is gated exactly as before.
+    pub dv_tv_player: bool,
     /// The set's webOS version.
     pub os_major: u32,
     pub os_minor: u32,
@@ -53,9 +57,12 @@ pub struct PreflightInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DvFacts {
     /// Profile 7 with an enhancement layer and base-layer compatibility: the shape the
-    /// feed path converts to a single-layer 8.1. On URI it is excluded always — even on
-    /// new firmware the TV demuxer plays a P7 as plain HDR10, silently losing the DV the
-    /// feed path would have shown.
+    /// feed path converts to a single-layer 8.1. On URI the TV demuxer plays a P7 as
+    /// plain HDR10 — the DV is silently lost unless the play says so. That loss is the
+    /// viewer's to choose now ([`PreflightInput::dv_tv_player`], frozen at resolve): with
+    /// the TV-player policy the file is offered and the Info line names the HDR10
+    /// picture; with the app-player policy (the default) it declines to the feed,
+    /// which converts and shows the Dolby Vision.
     pub profile7_convertible: bool,
 }
 
@@ -179,7 +186,10 @@ fn pipeline_carries_dolby_vision(input: &PreflightInput, ext: &str) -> bool {
         return true;
     };
     if dv.profile7_convertible {
-        return false;
+        // The one arm the DV policy owns: the TV shows this file's HDR10 base, so the
+        // play is offered only when the viewer chose the TV's player for DV files
+        // (and the Info line on that play says the picture is HDR10).
+        return input.dv_tv_player;
     }
     if ext != "mkv" {
         return true;
@@ -236,6 +246,7 @@ mod tests {
             origin_tv_trusted: true,
             dts_support: DtsSupport::Confirmed,
             dolby_vision: None,
+            dv_tv_player: false,
             os_major: 10,
             os_minor: 3,
         }
@@ -323,13 +334,31 @@ mod tests {
         input.os_major = 5;
         input.os_minor = 0;
         assert_eq!(check(&input), Ok(()));
-        // Profile 7 convertible: never on URI, the feed path converts and shows it.
+        // Profile 7 convertible: never on URI under the default (app-player) policy —
+        // the feed path converts and shows it. Under the TV-player policy the same file
+        // is offered on either container: the TV shows its HDR10 base, which the Info
+        // line on that play names.
         let mut input = permit();
         input.dolby_vision = dv(true);
         assert_eq!(check(&input), Err(Decline::DolbyVision));
         let mut input = permit();
         input.container = "movie.mp4".into();
         input.dolby_vision = dv(true);
+        assert_eq!(check(&input), Err(Decline::DolbyVision));
+        for container in ["movie.mkv", "movie.mp4"] {
+            let mut input = permit();
+            input.container = container.into();
+            input.dolby_vision = dv(true);
+            input.dv_tv_player = true;
+            assert_eq!(check(&input), Ok(()), "{container} under the TV-player DV policy");
+        }
+        // And the policy moves nothing else: a Profile 8 MKV before webOS 10.3 still
+        // declines under it — the TV demuxer carrying the DV is a firmware fact, not a
+        // preference.
+        let mut input = permit();
+        input.dolby_vision = dv(false);
+        input.dv_tv_player = true;
+        input.os_minor = 2;
         assert_eq!(check(&input), Err(Decline::DolbyVision));
     }
 

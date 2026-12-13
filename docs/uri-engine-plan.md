@@ -216,6 +216,31 @@ the TV's own player simply answers what it always answered, and the play looks e
 play with a possibly silent track — which is why the switch carries the same caution text `Direct
 Play` uses when forced.
 
+### Dolby Vision Profile 7: a choice, not a wall
+
+A Profile 7 file (dual layer, convertible) cannot give both its picture and its sound on either
+lane, so the gate below is a **policy the viewer chooses**, behind the TV-player opt-in:
+
+- **Profile 8 converted in the library** (single-layer 8.1, an HDR10 base carrying Dolby Vision):
+  both. The TV's demuxer carries the DV (the container/firmware evidence in the gates is
+  unchanged by this policy), and the TV's player can pass DTS:X — Dolby Vision *and* DTS:X in one
+  play. This is the way to have both, and it is a property of the file in the library, not of a
+  setting here.
+- **Profile 7, as the file stands in the library**: choose one. The app's player (the default,
+  today's behaviour) converts it to 8.1 and shows Dolby Vision, but the sound a receiver gets
+  there is the file's DTS core only — no DTS:X. The TV's player shows the HDR10 base layer
+  instead, and can pass DTS:X to a receiver.
+- The choice is per profile (`Settings → Playback → Dolby Vision: app player | TV player`),
+  persisted like the other preferences, and **frozen at the resolve** beside the TV-player
+  opt-in: flipping it mid-play re-prices the next play, never this one.
+- Both directions are told on the Info line: a declined Profile 7 play names the app's player
+  keeping Dolby Vision ("the TV player would show HDR10"), and a live TV play chosen by the
+  policy names its HDR10 picture. The decline log line stays in the closed vocabulary
+  (`uri: declined (dolby-vision)`).
+
+This supersedes the "a Profile 7 file stays on feed" rule in the v2 corrections (§5) for a viewer
+who chose the TV's player; for the default (app player) nothing changed.
+
 ## Handoff
 
 At most one handoff per play, from URI to feed, at the current position, after the service is
@@ -444,7 +469,7 @@ explained in Settings, not as a per-play error.
 | S2 | Series with subtitles: long pause, BACK, resume next day, next episode | subtitles in sync, correct resume, episode 2 with no extra taps | burnt progress, a 30 s spinner, silently lost subtitles |
 | S3 | Skip intro, three seeks, language switch while playing | landing ±1.5 s, bar never backwards, ≤2 s of silence at the switch, position kept | restart from 0, a "verified" wrong track, a jumping bar |
 | S4 | LAN unplugged 5 s / server down | one `handed off`, feed resumes ~2 s back, badge plus reason | double audio, URI↔feed bouncing, black silent screen |
-| S5 | Patch off, or Dolby Vision P7 file | DV P7: normal feed play, truthful Info gate line. Patch off alone: the player still follows the gates (the patch is not a gate) and DTS may play silently — the switch copy warns; the TV-player picker detail shows bare `audio: dts_restore detected=no` and no explanatory sentence (R3 TODO) | a lying badge, a crash, believing passthrough is there |
+| S5 | Patch off, or Dolby Vision P7 file | DV P7: the frozen DV policy decides — app player (default): normal feed play, truthful Info gate line naming the HDR10 the TV would have shown; TV player: TV play with the HDR10 Info note. Patch off alone: the player still follows the gates (the patch is not a gate) and DTS may play silently — the switch copy warns; the TV-player picker detail shows bare `audio: dts_restore detected=no` and no explanatory sentence (R3 TODO) | a lying badge, a crash, believing passthrough is there |
 
 **Three defects that would make the owner abandon the feature**: (1) a failure not diagnosable in
 five seconds on screen; (2) having to reason per file because preflight refuses the obvious; (3)

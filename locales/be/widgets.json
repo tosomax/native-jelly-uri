@@ -280,5 +280,6 @@
   "widgets.engine.gate.rate": "Плэер тэлебачання недаступны: падтрымліваецца толькі звычайная хуткасць",
   "widgets.engine.gate.audio_enhancement": "Плэер тэлебачання недаступны: уключана паляпшэнне гуку",
   "widgets.engine.gate.video_codec": "Плэер тэлебачання недаступны: непрыдатны фармат відэа",
-  "widgets.engine.gate.dolby_vision": "Плэер тэлебачання недаступны: файл Dolby Vision"
+  "widgets.engine.gate.dolby_vision": "Dolby Vision прайграваецца ў плэеры дадатку; плэер тэлебачання паказаў бы HDR10",
+  "widgets.engine.dv_tv_hdr10": "Плэер тэлебачання: выява HDR10, а не Dolby Vision"
 }
