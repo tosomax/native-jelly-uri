@@ -9457,9 +9457,8 @@ pub(crate) fn set_dv_policy(value: DvPolicy) -> bool {
 /// active profile's choice as it stands at the resolve.
 fn dv_policy_at_resolve() -> DvPolicy { dv_policy() }
 
-/// The Dolby Vision policy as frozen into THIS playback at its resolve (see the field).
-pub(crate) fn dv_frozen_policy(ps: &PlaybackSession) -> DvPolicy { ps.dv_policy }
-/// Whether this playback's frozen policy sends Profile 7 files to the TV's player.
+/// Whether this playback's frozen Dolby Vision policy (see the field) sends
+/// Profile 7 files to the TV's player.
 pub(crate) fn dv_frozen_tv_player(ps: &PlaybackSession) -> bool { ps.dv_policy.is_tv_player() }
 /// Test-only: freeze the policy into a session the way `apply_plan` does.
 #[cfg(test)]
@@ -9611,7 +9610,6 @@ mod playback_navigation_settings_tests {
         // player, which is what every Profile 7 play did before the setting existed.
         let idle = PlaybackSession::IDLE;
         assert_eq!(idle.dv_policy, DvPolicy::AppPlayer);
-        assert_eq!(dv_frozen_policy(&idle), DvPolicy::AppPlayer);
         assert!(!dv_frozen_tv_player(&idle));
         _session.watching("dv-alice");
         assert_eq!(dv_policy(), DvPolicy::AppPlayer, "no entry filed yet: the default");
@@ -9625,7 +9623,7 @@ mod playback_navigation_settings_tests {
         assert_eq!(ps.publication().dv_policy, DvPolicy::TvPlayer, "the screen copy carries the freeze");
         _session.watching("dv-bob");
         assert_eq!(dv_policy(), DvPolicy::AppPlayer, "bob never chose: per-profile default");
-        assert_eq!(dv_frozen_policy(&ps), DvPolicy::TvPlayer, "a frozen play never re-reads the live value");
+        assert_eq!(ps.dv_policy, DvPolicy::TvPlayer, "a frozen play never re-reads the live value");
         assert!(dv_frozen_tv_player(&ps));
         crate::catalog::session::set_jellyfin_profile(None);
     }
