@@ -526,6 +526,32 @@ fn no_second_uri_offer_after_a_handoff() {
     );
 }
 
+#[test]
+fn a_quarantined_engine_never_starts_uri() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::uri::session::reset_quarantine_for_test();
+    super::uri::session::seal_quarantine_for_test();
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv?static=true");
+    crate::route::set_uri_frozen_for_test(&mut ps, true);
+    let before = eventlog_len();
+    let choice = choose_backend(&ps);
+    // Unseal before asserting (and before any other test can run): the seal
+    // is process-wide and must not leak out of this test.
+    super::uri::session::reset_quarantine_for_test();
+    assert_eq!(
+        choice,
+        BackendChoice::Feed,
+        "a quarantined engine is never offered URI: the feed plays directly"
+    );
+    let tail = eventlog_tail_from(before);
+    assert!(
+        tail.contains("uri: declined (quarantined)"),
+        "the T1 decline line names the quarantine: {tail:?}"
+    );
+}
+
 const SUB_ITEM: &str = "0123456789abcdef0123456789abcdef";
 const SUB_SOURCE: &str = "fedcba9876543210fedcba9876543210";
 

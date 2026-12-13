@@ -114,8 +114,13 @@ fn seal_quarantine() {
 }
 
 #[cfg(test)]
-fn reset_quarantine_for_test() {
+pub(crate) fn reset_quarantine_for_test() {
     URI_QUARANTINED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn seal_quarantine_for_test() {
+    seal_quarantine();
 }
 
 /// The one handoff permission of a play, as a linear token (v5 D1): minted by

@@ -56,6 +56,9 @@ pub enum GateReason {
     PipelineDropsDts,
     DtsSupportUnknown,
     VideoCodec,
+    /// A bus release never proved itself, so URI is quarantined for the
+    /// process and every later play goes straight to the feed.
+    Quarantined,
 }
 
 impl GateReason {
@@ -73,6 +76,7 @@ impl GateReason {
             GateReason::PipelineDropsDts => "pipeline-drops-dts",
             GateReason::DtsSupportUnknown => "dts-support-unknown",
             GateReason::VideoCodec => "video-codec",
+            GateReason::Quarantined => "quarantined",
         }
     }
 }

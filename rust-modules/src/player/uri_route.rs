@@ -387,6 +387,20 @@ pub(crate) fn uri_preflight_input(
 /// handoff reload, audio switch) passes it exactly once. A spent handoff, a
 /// preview, or any preflight decline goes to the feed.
 pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoice {
+    if super::uri::session::uri_quarantined() {
+        // Sealed for the process (a bus release never proved itself): the
+        // session would refuse at `begin`, but installing it first would
+        // start a reporter and a spurious handoff around a dead play. The
+        // choice point is where quarantine is honoured — straight to feed,
+        // with the T1 decline line.
+        super::log(
+            &nj_platform::tv::uri::diag::UriDiag::Declined {
+                reason: nj_platform::tv::uri::diag::GateReason::Quarantined,
+            }
+            .serialize(),
+        );
+        return BackendChoice::Feed;
+    }
     if crate::route::preview_request(ps) || crate::route::uri_spent(ps) {
         return BackendChoice::Feed;
     }
