@@ -1163,7 +1163,7 @@ fn embedded_hot_switch_failure_hands_off() {
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     match outcome {
         UriPumpOutcome::HandedOff { position_ms, reason } => {
-            assert_eq!(reason, "subtitle-unobtainable");
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
             assert_eq!(
                 position_ms,
                 Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
@@ -1193,7 +1193,7 @@ fn embedded_hot_switch_failure_hands_off() {
     assert!(calls.borrow().is_empty(), "no facts, no fetch: nothing is guessed");
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     assert!(
-        matches!(outcome, UriPumpOutcome::HandedOff { reason: "subtitle-unobtainable", .. }),
+        matches!(outcome, UriPumpOutcome::HandedOff { reason: RuntimeReason::SubtitleUnobtainable, .. }),
         "a fact-less hot switch still hands off, never vanishes"
     );
     super::sidecar::reset();

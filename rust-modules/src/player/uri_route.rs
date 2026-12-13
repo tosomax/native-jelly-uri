@@ -889,7 +889,7 @@ pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: 
         Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
         Err(decline) => {
             super::log(&decline.log_line());
-            glue.handoff_reason = Some("subtitle-unobtainable");
+            glue.handoff_reason = Some(RuntimeReason::SubtitleUnobtainable);
             u.stop(now_ms);
         }
     }
