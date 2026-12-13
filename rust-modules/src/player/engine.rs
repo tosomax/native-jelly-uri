@@ -555,7 +555,50 @@ pub(crate) fn poll_release(
 
 /// [`poll_release`] at the wall clock: the per-frame entry `app::run` calls.
 pub(crate) fn poll_release_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter) -> bool {
-    poll_release(ps, pa, std::time::Instant::now())
+    // A URI release parks the same way `PendingRelease` does: one poll a
+    // frame, no sleeping on the main thread, until its settle completes.
+    let uri_tail = drive_pending_uri_release(ps, pa, true);
+    poll_release(ps, pa, std::time::Instant::now()) || uri_tail
+}
+
+/// Drive a parked URI release by one poll. When the settle has run, the parked
+/// session is taken and dropped (its window was destroyed inside the settle —
+/// after the confirmed release, or left quarantined at the allowance lapse)
+/// and a start queued behind it launches now, exactly as the feed machine
+/// launches its queued start after the tail. `may_start=false` is the exit's
+/// shape: the queued start is aborted instead. `true` when a settle completed.
+fn drive_pending_uri_release(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut super::adapter::PlayerAdapter,
+    may_start: bool,
+) -> bool {
+    if !pa.has_pending_uri_release() {
+        return false;
+    }
+    if !pa.poll_pending_uri_release_once(super::uri_route::uri_now_ms()) {
+        return false;
+    }
+    let Some(parked) = pa.take_pending_uri_release() else {
+        return true;
+    };
+    let queued = parked.queued_start;
+    drop(parked);
+    if let Some(route_start) = queued {
+        if may_start {
+            let launched = matches!(
+                start_bufferfeed_for(ps, pa, route_start),
+                BufferfeedStartOutcome::Launched(_)
+            );
+            pa.settle_preview_admission(launched, true);
+        } else {
+            pa.settle_preview_admission(false, false);
+            let _ = crate::route::abort_route_start(
+                route_start,
+                crate::route::RouteStartResult::StartFailed,
+            );
+        }
+    }
+    true
 }
 
 /// What one pass of the effects did.
@@ -638,6 +681,15 @@ pub(crate) fn cancel_queued_start(ps: &mut crate::route::PlaybackSession, pa: &m
     let mut fx = Vec::new();
     pa.release_step(&super::release::ReleaseEvent::CancelQueued, &mut fx);
     let _ = run_release_effects(ps, pa, fx, None, false);
+    // A start queued behind a parked URI release is cancelled the same way: a
+    // stop always cancels a queued start, whichever lane it queued behind.
+    if let Some(route_start) = pa.take_uri_queued_start() {
+        pa.settle_preview_admission(false, false);
+        let _ = crate::route::abort_route_start(
+            route_start,
+            crate::route::RouteStartResult::StartFailed,
+        );
+    }
 }
 
 /// The deadline passed over a start: settle its transaction as failed and record where
@@ -688,6 +740,16 @@ fn exit_native_with(
     }
     let mut ps = crate::route::PlaybackSession::IDLE;
     loop {
+        // A parked URI release settles on the same terms: poll it here (its
+        // allowance bounds the wait) and never report a clean exit over a bus
+        // session — and its window — still closing.
+        if pa.has_pending_uri_release() {
+            let _ = drive_pending_uri_release(&mut ps, pa, false);
+            if pa.has_pending_uri_release() {
+                idle();
+                continue;
+            }
+        }
         let now = clock();
         let (fx, joined) = drive_release(pa, now, Some(now));
         match run_release_effects(&mut ps, pa, fx, joined, false).exit {
@@ -711,6 +773,9 @@ fn exit_native_with(
 /// (`release.rs`: the `_exit` that follows skips their destructors). Only `exit_native` calls this, and only on that outcome.
 fn leak_parked_for_exit(pa: &mut super::adapter::PlayerAdapter) {
     if let Some(p) = pa.take_pending_release_any() {
+        std::mem::forget(p);
+    }
+    if let Some(p) = pa.take_pending_uri_release() {
         std::mem::forget(p);
     }
     if let Some(l) = pa.take_abandoned_load() {
@@ -1503,6 +1568,22 @@ fn start_bufferfeed_for(
     pa: &mut super::adapter::PlayerAdapter,
     route_start: crate::route::RouteStartTransaction,
 ) -> BufferfeedStartOutcome {
+    // A parked URI release still owns the exported window: queue this start behind
+    // it (answered `Deferred`, launched the frame the settle completes) rather than
+    // loading a second session over a bus session that is still closing. The settle
+    // itself is `poll_release_frame`'s job on every frame: driving it here could
+    // complete the settle, launch an earlier queued start, and then fall through to
+    // start this one over it (`start_bufferfeed_inner` has no live-slot guard).
+    if pa.has_pending_uri_release() {
+        if let Some(superseded) = pa.queue_uri_release_start(route_start) {
+            let _ = crate::route::abort_route_start(
+                superseded,
+                crate::route::RouteStartResult::StartFailed,
+            );
+        }
+        log("start_bufferfeed: a TV-player release is still running; start deferred");
+        return BufferfeedStartOutcome::Deferred;
+    }
     // The last real stop's object may still be inside its off-frame `Unload`. A tail that is ready
     // runs now; one that is not defers this start into the release machine (never a blocking join:
     // a firmware Unload that does not return would freeze the UI), which starts it the frame the
@@ -2433,18 +2514,44 @@ pub(crate) fn suspend_bufferfeed_if_attempt(
 
 /// Teardown of a live URI (TV-player) session — the exhaustive match's second arm.
 ///
-/// `stop()` (unload → fence → window destroy, driven to its release) runs FIRST, on
-/// every path: there is no return from here that leaves the system pipeline or the
-/// exported window alive. A reload keeps the session (URL, duration) and applies
-/// the reload reset; a real stop runs the same reporting tail as the feed's, with
-/// the reporter stopped and its thread handed to the scrobble worker.
+/// `stop()` runs FIRST, on every path: there is no return from here that leaves
+/// the system pipeline un-stopped. The release itself is then polled exactly
+/// once (`poll_uri_release`): if it has not confirmed, the session parks in the
+/// adapter and `poll_release_frame` drives it on the following frames — BACK
+/// no longer sleeps on the main thread for the bus release (~300 ms typical,
+/// up to the session's 8 s allowance), and the window is still destroyed only
+/// inside the settle, after the confirmed release. A reload keeps the session
+/// (URL, duration) and applies the reload reset; a real stop runs the same
+/// reporting tail as the feed's, with the reporter stopped and its thread
+/// handed to the scrobble worker.
 fn teardown_uri(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, for_reload: bool) {
     let Some(super::adapter::Session::Uri { mut session, mut glue, .. }) = pa.take_session() else {
         return;
     };
-    session.stop(super::uri_route::uri_now_ms());
-    super::uri_route::drive_to_release(&mut session, pa.mt());
+    let now_ms = super::uri_route::uri_now_ms();
+    session.stop(now_ms);
+    // Capture the final report BEFORE the one poll below: its settle may
+    // complete the release and clear `seen_frame` with the window, and the
+    // reset at the tail of a real stop clears the clocks — the feed teardown
+    // reads both facts at the same point.
+    let presented = SHARED.seen_frame.load(Ordering::Relaxed);
+    // The scrobble reports the confirmed sample, never the interpolated
+    // display (which runs ahead between samples and freezes at stale spots);
+    // with no sample yet the display is the only answer there is.
+    let report_pos_ns = SHARED.report_pos_ns.load(Ordering::Relaxed);
+    let final_pos_ns = if report_pos_ns > 0 {
+        report_pos_ns
+    } else {
+        SHARED.playpos_ns.load(Ordering::Relaxed)
+    };
+    let dur = SHARED.duration_ns.load(Ordering::Relaxed);
+    let released = super::uri_route::poll_uri_release(&mut session, pa.mt(), now_ms);
     let report_th = super::uri_route::take_reporter(&mut glue);
+    if !released {
+        // Parked, not dropped: the settle (and the only lawful window destroy)
+        // runs on a later frame under `poll_release_frame`.
+        pa.park_uri_release(session);
+    }
     if for_reload {
         crate::route::begin_engine_teardown(true);
         SHARED.reset_session_for_reload();
@@ -2452,16 +2559,10 @@ fn teardown_uri(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter:
         return;
     }
     crate::route::begin_engine_teardown(false);
-    crate::player::report::ended(
-        ps,
-        SHARED.playpos_ns.load(Ordering::Relaxed),
-        SHARED.duration_ns.load(Ordering::Relaxed),
-    );
-    let presented = SHARED.seen_frame.load(Ordering::Relaxed);
-    let dur = SHARED.duration_ns.load(Ordering::Relaxed);
+    crate::player::report::ended(ps, final_pos_ns, dur);
     let rk = crate::route::cur_rk(ps);
     let final_report = (!rk.is_empty() && dur > 0)
-        .then(|| (rk, SHARED.playpos_ns.load(Ordering::Relaxed) / 1_000_000, dur / 1_000_000));
+        .then(|| (rk, final_pos_ns / 1_000_000, dur / 1_000_000));
     crate::route::scrobble_stop(ps, final_report, report_th, presented);
     crate::route::drop_original_recovery(ps);
     crate::route::clear_url(ps);

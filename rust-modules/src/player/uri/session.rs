@@ -39,7 +39,9 @@
 //!   *confirmed* sample is what Jellyfin is reported — v3);
 //! * duration comes from the route runtime, passed to [`begin`](Session::begin) and
 //!   written to `SHARED.duration_ns` (never derived from `currentTime`);
-//! * the first `VideoInfo` sets `SHARED.seen_frame`;
+//! * the first accepted `CurrentTime` sample while `Playing` sets
+//!   `SHARED.seen_frame` — a window place binds the plane and a `VideoInfo`
+//!   proves size, but neither is a picture, so neither sets it;
 //! * `EndOfStream` sets `SHARED.ended`;
 //! * seeks raise/clear `SHARED.seeking`;
 //! * the caller starts the normal `timeline_thread` with the same lease as a feed play
@@ -230,7 +232,8 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     pending_select: Option<PendingSelect>,
     terminal: Option<Terminal>,
     terminal_since_ms: u64,
-    handoff_position_ms: Option<u64>,
+    /// The feed resume position latched at the failure (see [`Self::handoff_position_ms`]).
+    handoff_at_ms: Option<u64>,
     queued_effects: Vec<UriEffect>,
     attempt: u64,
     expectation: Option<ExpectationBasis>,
@@ -272,7 +275,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             pending_select: None,
             terminal: None,
             terminal_since_ms: 0,
-            handoff_position_ms: None,
+            handoff_at_ms: None,
             queued_effects: Vec::new(),
             attempt: 0,
             expectation: None,
@@ -287,6 +290,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
 
     pub fn state(&self) -> SessionState {
         self.state
+    }
+
+    /// The attempt number the closed diag vocabulary stamps this play with.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
     }
 
     pub fn is_paused(&self) -> bool {
@@ -323,6 +331,31 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// Whether this play's one handoff is still unused (the token not yet consumed).
     pub fn handoff_available(&self) -> bool {
         self.handoff_token.is_some()
+    }
+
+    /// The position a handoff to the feed resumes from — the one resume answer
+    /// every caller (the failure latch, the `HandedOff`/`PrepareFeed` effects and
+    /// the route glue's stop-shaped handoffs) reads, so they cannot disagree.
+    ///
+    /// With an accepted sample it is that sample backdated by
+    /// [`PREPARE_FEED_BACKOFF_MS`] (the feed's keyframe-backed landing must not
+    /// re-hear seconds twice), never the interpolated display and never a seek
+    /// target still in flight. With **no sample yet** it is the pending seek's
+    /// target, or the not-yet-sent startup (resume) seek's target: a pre-play
+    /// refusal (register, window, load, audio-info deadline, track map) happens
+    /// before any sample exists, and answering `None` there handed the feed off
+    /// at 0:00 — discarding the resume the viewer armed and letting the feed's
+    /// first `/Progress` rewrite the server's resume point to ~0. `None` means
+    /// genuinely no position (a play with no resume and no sample), which the
+    /// feed correctly starts at 0.
+    pub fn handoff_position_ms(&self) -> Option<u64> {
+        if let Some(confirmed) = self.clock.confirmed_ms() {
+            return Some(confirmed.saturating_sub(PREPARE_FEED_BACKOFF_MS));
+        }
+        if let Some(seek) = &self.seek {
+            return Some(seek.target_ms);
+        }
+        self.resume_ms
     }
 
     /// Whether this session created a window that has not been released yet.
@@ -396,7 +429,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.queued_seek = None;
         self.pending_select = None;
         self.terminal = None;
-        self.handoff_position_ms = None;
+        self.handoff_at_ms = None;
         self.queued_effects.clear();
         self.expectation = expectation;
         self.expectation_sent = false;
@@ -655,6 +688,14 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     .emit();
                 }
                 self.on_current_time_after_seek(now_ms);
+                // First-picture evidence is an accepted sample in `Playing` —
+                // never the window place (a bound plane showing nothing) and
+                // never `VideoInfo` (size only). A sample that lands a runtime
+                // seek counts here too: `on_current_time_after_seek` has just
+                // returned the session to `Playing`.
+                if self.state == SessionState::Playing {
+                    crate::player::SHARED.seen_frame.store(true, Relaxed);
+                }
             }
             UriEvent::SeekDone { .. } => {
                 if self.seek.is_some() {
@@ -817,7 +858,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_place_retried = false;
             if !self.plane_bound {
                 self.plane_bound = true;
-                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                // Plane bound, not a picture: `seen_frame` waits for the first
+                // accepted sample in `Playing`.
                 self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
@@ -841,7 +883,6 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_place_retried = false;
             if !self.plane_bound {
                 self.plane_bound = true;
-                crate::player::SHARED.seen_frame.store(true, Relaxed);
                 self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
@@ -1207,15 +1248,18 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.terminal.is_some() {
             return;
         }
-        self.handoff_position_ms = self.clock.now_ms(now_ms);
+        // Latch the feed resume position BEFORE the clock freezes: the display
+        // clock's answer here is 0/None pre-play (no anchor yet), where the
+        // resume/seek target is the position that must survive — see
+        // `handoff_position_ms`.
+        self.handoff_at_ms = self.handoff_position_ms();
         self.clock.on_handoff(now_ms);
         // Prepared handoff (v3), gated by the linear token (v5 D1): consumed here,
-        // exactly once; without it there is nothing to prepare.
+        // exactly once; without it there is nothing to prepare. The prepare
+        // position is the same latched resume position: confirmed − backoff with
+        // a sample, the exact target without one.
         if self.handoff_token.take().is_some() {
-            let prepare = self
-                .clock
-                .confirmed_ms()
-                .map(|confirmed| confirmed.saturating_sub(PREPARE_FEED_BACKOFF_MS));
+            let prepare = self.handoff_at_ms;
             self.queued_effects.push(UriEffect::PrepareFeed {
                 position_ms: prepare,
             });
@@ -1272,13 +1316,13 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 UriDiag::HandedOff {
                     attempt: self.attempt,
                     reason: nj_platform::tv::uri::diag::handoff_reason(reason),
-                    pos_ms: self.handoff_position_ms.unwrap_or(0),
+                    pos_ms: self.handoff_at_ms.unwrap_or(0),
                     waited_ms: now_ms.saturating_sub(self.begin_ms),
                     window: if released { "released" } else { "quarantined" },
                 }
                 .emit();
                 effects.push(UriEffect::HandedOff {
-                    position_ms: self.handoff_position_ms,
+                    position_ms: self.handoff_at_ms,
                     reason,
                 });
             }
@@ -1775,6 +1819,35 @@ mod tests {
         assert_eq!(session.state(), SessionState::HandedOff);
     }
 
+    /// A refusal before the first sample (here: the load never completes) must
+    /// hand off at the armed resume target, not at 0: the feed's first
+    /// `/Progress` would otherwise rewrite the server's resume point to ~0.
+    /// With no resume armed there is genuinely no position (`None` → feed at 0).
+    #[test]
+    fn pre_sample_failure_hands_off_at_the_resume_target() {
+        let _serial = nj_base::testlock::serial();
+        let mut session = begun(None, Some(42_000));
+        tick(&mut session, 1);
+        assert_eq!(session.state(), SessionState::WindowReady, "load sent, no sample yet");
+        assert_eq!(session.clock().confirmed_ms(), None);
+        assert_eq!(session.handoff_position_ms(), Some(42_000));
+        let effects = tick(&mut session, 1 + LOAD_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(42_000), reason, .. } if *reason == "load-timeout")),
+            "the resume target survives the pre-play refusal: {effects:?}"
+        );
+        assert_eq!(session.handoff_position_ms(), Some(42_000), "still readable after the failure latched it");
+
+        let mut bare = begun(None, None);
+        tick(&mut bare, 1);
+        assert_eq!(bare.handoff_position_ms(), None, "no resume, no sample: no position");
+        let effects = tick(&mut bare, 1 + LOAD_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: None, reason, .. } if *reason == "load-timeout")),
+            "a play without a resume hands off at 0 (None): {effects:?}"
+        );
+    }
+
     #[test]
     fn unsolicited_playing_fails_the_play() {
         let _serial = nj_base::testlock::serial();
@@ -1867,12 +1940,41 @@ mod tests {
         session.seek(60_000, 100).unwrap();
         let effects = tick(&mut session, 100 + SEEK_TIMEOUT_MS + 1);
         assert!(
-            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(5_078), .. })),
-            "the display froze at the send-time value, never the target: {effects:?}"
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(4_000), .. })),
+            "confirmed 5000 minus the prepare backoff — not the frozen display (5_078) and never the in-flight target: {effects:?}"
         );
         assert!(
             effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { position_ms: Some(4_000) })),
             "prepare targets confirmed (5000) minus PRE_ROLL (1000): {effects:?}"
+        );
+    }
+
+    /// T15 is emitted once per play, immediately after the audio selection
+    /// confirms — the expectation line a track decline is diagnosed against.
+    #[test]
+    fn expectation_is_emitted_at_the_first_confirmed_selection() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(3), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":3,"codec":"DTS","channels":6,"mediaId":"m1"}}"#,
+        );
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        tick(&mut session, 100);
+        assert_eq!(session.selected_audio(), Some(3), "premise: selection confirmed");
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("expectation audio=dts basis=patch=y,edid=n,out=earc"),
+            "the T15 line missing from the log tail: {tail:?}"
         );
     }
 
@@ -1936,10 +2038,13 @@ mod tests {
         let prepare_at = effects.iter().position(|e| matches!(e, UriEffect::PrepareFeed { .. }));
         let handoff_at = effects.iter().position(|e| matches!(e, UriEffect::HandedOff { .. }));
         assert!(prepare_at.is_some() && handoff_at.is_some() && prepare_at < handoff_at, "{effects:?}");
-        assert!(matches!(
-            &effects[handoff_at.unwrap()],
-            UriEffect::HandedOff { position_ms: Some(p), .. } if *p > 5_000
-        ));
+        assert!(
+            matches!(
+                &effects[handoff_at.unwrap()],
+                UriEffect::HandedOff { position_ms: Some(4_000), .. }
+            ),
+            "the handoff resumes at confirmed 5000 minus the backoff, not the interpolated display: {effects:?}"
+        );
         assert!(!session.window_live(), "the old window is destroyed before the handoff");
         assert!(tick(&mut session, 2_000).is_empty(), "exactly once");
     }
@@ -1992,7 +2097,24 @@ mod tests {
         );
         assert_eq!(crate::player::SHARED.duration_ns.load(Relaxed), 3_600_000_000_000);
         loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
         let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"playing":true,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "placed and playing, but no accepted sample yet: no picture evidence"
+        );
         session.client_mut().transport().queue(
             sub,
             "subscribe",
@@ -2000,7 +2122,65 @@ mod tests {
         );
         tick(&mut session, 100);
         assert_eq!(crate::player::SHARED.playpos_ns.load(Relaxed), 12_345_000_000);
-        assert!(crate::player::SHARED.seen_frame.load(Relaxed), "first VideoInfo presents");
+        assert!(
+            crate::player::SHARED.seen_frame.load(Relaxed),
+            "the first accepted sample in Playing presents"
+        );
+        crate::player::SHARED.reset_session();
+    }
+
+    /// `seen_frame` is picture evidence: neither the window place (plane bound)
+    /// nor a `VideoInfo` (size) nor the `playing` event alone may set it — only
+    /// the first accepted `CurrentTime` sample in `Playing` does.
+    #[test]
+    fn seen_frame_waits_for_the_first_accepted_sample() {
+        let _serial = nj_base::testlock::serial();
+        crate::player::SHARED.reset_session();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "window placed: the plane is bound, not a picture"
+        );
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"playing":true,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "playing event alone: still no sample, no picture"
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"videoInfo":{"width":1920,"height":1040},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 22);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "VideoInfo is size evidence, never a presented frame"
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"currentTime":5000,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 23);
+        assert_eq!(session.clock().confirmed_ms(), Some(5_000));
+        assert!(
+            crate::player::SHARED.seen_frame.load(Relaxed),
+            "the first accepted sample in Playing presents"
+        );
         crate::player::SHARED.reset_session();
     }
 

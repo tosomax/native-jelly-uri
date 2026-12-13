@@ -13,10 +13,10 @@
 
 use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
-use super::uri::session::{SessionState, UriSession, SEEK_TIMEOUT_MS};
+use super::uri::session::{SessionState, UriSession, LOAD_TIMEOUT_MS, SEEK_TIMEOUT_MS};
 use super::uri::tracks::TrackMapError;
 use super::uri_route::{
-    choose_backend, drive_to_release, surface_bound, switch_audio_uri, uri_now_ms,
+    choose_backend, poll_uri_release, surface_bound, switch_audio_uri, uri_now_ms,
     uri_preflight_input, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
 };
 use super::{SHARED, TX};
@@ -25,7 +25,7 @@ use nj_platform::tv::uri::{
     ExportedWindow, Inbound, RequestId, SessionId, Shape, SinkExportedWindow, TransportError,
     UriMedia,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -47,6 +47,10 @@ struct FakeMedia {
     next_session: u64,
     fail_seek: bool,
     log: Option<Log>,
+    /// Release only after this many transport polls since close (0 = immediate).
+    release_after_polls: u32,
+    polls_since_close: Cell<u32>,
+    closed: Cell<bool>,
 }
 
 impl FakeMedia {
@@ -89,6 +93,10 @@ impl UriMedia for FakeMedia {
         Ok(())
     }
     fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
+        if self.closed.get() {
+            self.polls_since_close
+                .set(self.polls_since_close.get().saturating_add(1));
+        }
         self.inbound
             .drain(..)
             .map(|(request, method, payload)| Inbound {
@@ -101,10 +109,16 @@ impl UriMedia for FakeMedia {
     }
     fn close(&mut self, session: SessionId) {
         self.note("close");
-        self.released_sessions.push(session.0);
+        if self.release_after_polls == 0 {
+            self.released_sessions.push(session.0);
+        } else {
+            self.closed.set(true);
+        }
     }
     fn released(&self, session: SessionId) -> bool {
         self.released_sessions.contains(&session.0)
+            || (self.release_after_polls > 0
+                && self.polls_since_close.get() >= self.release_after_polls)
     }
 }
 
@@ -154,7 +168,27 @@ fn reset_shared() {
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
+/// The event-log length now, so a test can read only the lines it emits (the
+/// pattern the auth discovery tests use; tests hold the serial lock).
+fn eventlog_len() -> u64 {
+    std::fs::metadata(nj_base::eventlog::events_log())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn eventlog_tail_from(before: u64) -> String {
+    std::fs::read(nj_base::eventlog::events_log())
+        .ok()
+        .filter(|b| b.len() as u64 >= before)
+        .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+        .unwrap_or_default()
+}
+
 fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
+    begun_with_resume(duration_ns, None, log)
+}
+
+fn begun_with_resume(duration_ns: i64, resume_ms: Option<u64>, log: Option<Log>) -> TestSession {
     let mut session = UriSession::new(
         FakeMedia {
             log: log.clone(),
@@ -169,7 +203,7 @@ fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
         "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
         "app",
         None,
-        None,
+        resume_ms,
         duration_ns,
         "mkv",
         "hevc",
@@ -243,10 +277,10 @@ fn uri_play_publishes_the_shared_clock() {
     assert_eq!(SHARED.duration_ns.load(Relaxed), 90_000_000_000);
     assert!(!SHARED.seen_frame.load(Relaxed), "no plane bound yet");
     pump(&mut ps, &mut session, &mut glue, 10);
-    // The merged core publishes picture evidence on a successful window place
-    // (the binding proof), not on VideoInfo — VideoInfo is size evidence only
-    // and its own core test pins that a refused place there presents nothing.
-    assert!(SHARED.seen_frame.load(Relaxed), "window placed: the plane is bound");
+    // A successful window place binds the plane — it is not a picture. Picture
+    // evidence (`seen_frame`) waits for the first accepted sample in Playing;
+    // VideoInfo is size evidence only (the core's own test pins both).
+    assert!(!SHARED.seen_frame.load(Relaxed), "window placed: plane bound, no picture yet");
     let load = session.client_mut().transport().request_of("load");
     session
         .client_mut()
@@ -269,12 +303,19 @@ fn uri_play_publishes_the_shared_clock() {
         .transport()
         .queue(sub, "subscribe", r#"{"videoInfo":{"width":1920,"height":1080}}"#);
     pump(&mut ps, &mut session, &mut glue, 21);
-    assert!(SHARED.seen_frame.load(Relaxed), "plane-bound evidence stands; VideoInfo added only size");
+    assert!(
+        !SHARED.seen_frame.load(Relaxed),
+        "playing + VideoInfo, still no accepted sample: no picture evidence"
+    );
     session
         .client_mut()
         .transport()
         .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 22);
+    assert!(
+        SHARED.seen_frame.load(Relaxed),
+        "the first accepted sample in Playing presents"
+    );
     assert_eq!(SHARED.playpos_ns.load(Relaxed), 5_000_000_000);
     assert_eq!(
         SHARED.pb_state.load(Relaxed),
@@ -310,7 +351,7 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
     let log = new_log();
     let base = uri_now_ms();
     let mut session = begun(90_000_000_000, Some(log.clone()));
-    // Rebase the session's clock onto the real monotonic the drive polls with.
+    // Rebase the session's clock onto the real monotonic the release poll uses.
     let _ = base;
     let token = mt();
     let _ = session.poll(10, &token);
@@ -321,7 +362,7 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
         .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
     let _ = session.poll(11, &token);
     session.stop(uri_now_ms());
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, uri_now_ms()), "immediate release settles in one poll");
     assert_eq!(session.state(), SessionState::Released);
     assert!(!session.window_live(), "window destroyed after release");
     let order = log.borrow().clone();
@@ -363,6 +404,79 @@ fn teardown_unloads_a_live_uri_session_on_every_return() {
     crate::player::stop_bufferfeed(&mut ps, &mut pa);
     assert!(!pa.is_live(), "the stop emptied the Uri slot");
     assert_eq!(pa.which(), None);
+}
+
+/// BACK must not sleep on the main thread for the bus release: the teardown
+/// path polls exactly once and returns while the release is still owed, the
+/// window stays live (never destroyed before the release), and a later frame's
+/// poll completes the settle — only then is the window destroyed.
+#[test]
+fn teardown_does_not_block_on_the_release() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let log = new_log();
+    let mut session = UriSession::new(
+        FakeMedia {
+            release_after_polls: 3,
+            log: Some(log.clone()),
+            ..FakeMedia::default()
+        },
+        FakeWindow {
+            log: Some(log.clone()),
+            ..FakeWindow::default()
+        },
+    );
+    session.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
+        "app",
+        None,
+        None,
+        90_000_000_000,
+        "mkv",
+        "hevc",
+        2,
+        0,
+        None,
+        0,
+    );
+    let token = mt();
+    let _ = session.poll(10, &token);
+    assert!(session.window_live(), "premise: window bound");
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    let _ = session.poll(11, &token);
+
+    session.stop(20);
+    // The one poll teardown makes: it returns (no loop, no sleep) with the
+    // release still owed, and the window is untouched.
+    assert!(
+        !poll_uri_release(&mut session, &token, 21),
+        "one poll is not blocked on the delayed release"
+    );
+    assert!(session.window_live(), "window never destroyed before the release");
+    assert!(
+        !log.borrow().iter().any(|l| l == "window-release"),
+        "no destroy while the release is pending: {:?}",
+        log.borrow()
+    );
+
+    // Later frames finish it; only the settle destroys the window, after close.
+    let mut done = false;
+    for now in 22..40 {
+        if poll_uri_release(&mut session, &token, now) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the release completes on a later frame's poll");
+    assert_eq!(session.state(), SessionState::Released);
+    assert!(!session.window_live(), "destroyed by the settle, after the release");
+    let order = log.borrow().clone();
+    let at = |what: &str| order.iter().position(|x| x == what).unwrap_or(usize::MAX);
+    assert!(at("close") < at("window-release"), "destroy only after release: {order:?}");
 }
 
 #[test]
@@ -509,8 +623,11 @@ fn unsupported_bitmap_subtitle_still_declines() {
     );
 }
 
-/// A sidecar keeps its existing behaviour exactly: the preparer touches nothing
-/// (the sidecar's own async fetch and renderer are the feed path's, unchanged).
+/// A sidecar whose fetch has not failed keeps its existing behaviour exactly:
+/// the preparer touches nothing (the sidecar's own async fetch and renderer
+/// are the feed path's, unchanged). A failed fetch is the one exception — it
+/// declines/hands off instead of vanishing (see
+/// `sidecar_fetch_failure_hands_off_to_the_feed`).
 #[test]
 fn sidecar_unchanged() {
     let _serial = nj_base::testlock::serial();
@@ -525,7 +642,7 @@ fn sidecar_unchanged() {
         &ps,
         recording_fetch(calls.clone(), None),
     );
-    assert_eq!(prepared, Ok(()), "a sidecar never declines this lane");
+    assert_eq!(prepared, Ok(()), "a sidecar with no failed fetch never declines this lane");
     assert!(calls.borrow().is_empty(), "and never fetches on the embedded path");
     super::sidecar::reset();
 }
@@ -621,6 +738,41 @@ fn handoff_resumes_from_confirmed_minus_backoff() {
     assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
 }
 
+/// A pre-play refusal (here the load never completes, before any sample) hands
+/// off at the armed resume position — not 0:00, which would lose the resume and
+/// let the feed's first `/Progress` rewrite the server's resume point to ~0. A
+/// play with no resume armed hands off at 0 (`None` → `run_handoff`'s 0).
+#[test]
+fn pre_play_refusal_hands_off_at_the_resume_position() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun_with_resume(90_000_000_000, Some(42_000), None);
+    let mut glue = UriGlue::default();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 10);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "load sent, still starting");
+    assert_eq!(session.clock().confirmed_ms(), None, "pre-play: no sample exists yet");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 10 + LOAD_TIMEOUT_MS + 1);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, .. } => {
+            assert_eq!(position_ms, Some(42_000), "the armed resume, not 0");
+        }
+        _ => panic!("expected the one handoff"),
+    }
+
+    let mut bare = begun_with_resume(90_000_000_000, None, None);
+    let mut glue = UriGlue::default();
+    let outcome = pump(&mut ps, &mut bare, &mut glue, 10);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    let outcome = pump(&mut ps, &mut bare, &mut glue, 10 + LOAD_TIMEOUT_MS + 1);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, .. } => {
+            assert_eq!(position_ms, None, "no resume armed: the feed starts at 0");
+        }
+        _ => panic!("expected the one handoff"),
+    }
+}
+
 #[test]
 fn audio_switch_waits_for_audioinfo_agreement() {
     let _serial = nj_base::testlock::serial();
@@ -684,6 +836,129 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     );
 }
 
+/// A mapping refusal speaks in the closed T6 vocabulary on the event log —
+/// `map declined reason=…` is how a track-pick decline is diagnosable without
+/// reading the code (it was previously never emitted at all).
+#[test]
+fn a_map_refusal_emits_t6() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut dup, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut dup,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut dup, &mut glue, 30);
+    let attempt = dup.attempt();
+    let before = eventlog_len();
+    assert_eq!(switch_audio_uri(&ps, &mut dup, 1, 100), Err(TrackMapError::Ambiguous));
+    let tail = eventlog_tail_from(before);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=ambiguous")),
+        "the T6 line missing from the log tail: {tail:?}"
+    );
+}
+
+/// The T15 basis is gathered from measured facts only: the patch marker and
+/// the sound output's class. EDID stays unclaimed (`edid=n`) until a measured
+/// signal exists — the serializer refuses to print otherwise.
+#[test]
+fn expectation_basis_reads_patch_and_sound_output() {
+    use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut, UriDiag};
+    let basis = |label: &str, patch: bool| super::uri_route::expectation_basis_for(label, patch);
+    assert_eq!(
+        basis("external_arc_sound_alive", true),
+        ExpectationBasis { patch: true, edid_dts: false, out: SoundOut::Earc }
+    );
+    assert_eq!(
+        basis("external_optical", false),
+        ExpectationBasis { patch: false, edid_dts: false, out: SoundOut::Optical }
+    );
+    assert_eq!(basis("tv_speaker", false).out, SoundOut::Tv);
+    assert_eq!(basis("unknown", false).out, SoundOut::Unknown);
+    assert_eq!(basis("", false).out, SoundOut::Unknown);
+    let line = UriDiag::Expectation {
+        attempt: 1,
+        audio: "dts",
+        basis: basis("external_arc", true),
+    }
+    .serialize();
+    assert_eq!(line, "uri#1: expectation audio=dts basis=patch=y,edid=n,out=earc");
+}
+
+/// A selected sidecar whose fetch fails during a URI play must not vanish
+/// silently: the play hands off to the feed at the confirmed position. A
+/// failure already known before the play declines it at the choice point.
+#[test]
+fn sidecar_fetch_failure_hands_off_to_the_feed() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+
+    // Known before the play: the preparer declines, the feed arm takes it.
+    let mut pre = embedded_sub_session(4, "srt");
+    crate::route::commit_subtitle_selection(&mut pre, -1, 9, false);
+    assert!(crate::route::subtitle_is_sidecar(&pre), "premise: the pick is a sidecar");
+    super::sidecar::fail_selection_for_test(9);
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_with(
+            &pre,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), None),
+        ),
+        Err(super::uri_route::SubtitleDecline::FetchFailed),
+        "a known-failed sidecar fetch declines the URI play before it starts"
+    );
+
+    // Fails during the play: the pump stops the play into its one handoff.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::commit_subtitle_selection(&mut ps, -1, 9, false);
+    assert!(crate::route::subtitle_is_sidecar(&ps));
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the stop is sent this frame");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, "subtitle-unobtainable");
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+        }
+        _ => panic!("expected the handoff to the feed"),
+    }
+    super::sidecar::reset();
+}
+
+/// The URI seek landing commits the route's user-seek epoch (F7): afterwards
+/// there is nothing left for a post-handoff claim to adopt as a stale target.
+#[test]
+fn uri_seek_landing_commits_the_user_seek() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::player::request_seek(30_000_000_000);
+    pump(&mut ps, &mut session, &mut glue, 100);
+    assert_eq!(session.state(), SessionState::Seeking, "premise: seek in flight");
+    let seek = session.client_mut().transport().request_of("seek");
+    session
+        .client_mut()
+        .transport()
+        .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":29500}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.state(), SessionState::Playing, "seek landed");
+    assert!(
+        !crate::route::commit_user_seek(),
+        "the landing already committed the seek: no stale pending target remains"
+    );
+}
+
 /// Plan v6 E1: the opaque-surface bit follows the URI window — off before it
 /// exists, on once created, off again after the release.
 #[test]
@@ -697,7 +972,7 @@ fn uri_window_publishes_the_opaque_surface_bit() {
     assert!(session.window_live());
     assert!(surface_bound(&session), "window live: the bit publishes");
     session.stop(20);
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, 21));
     assert!(!surface_bound(&session), "released: the bit clears");
 }
 
@@ -802,7 +1077,7 @@ fn uri_conformance_half() {
     // a no-op that still leaves nothing alive.
     let token = mt();
     session.stop(400);
-    drive_to_release(&mut session, &token);
+    assert!(poll_uri_release(&mut session, &token, 401));
     assert!(!session.window_live());
 }
 
