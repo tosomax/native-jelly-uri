@@ -448,6 +448,27 @@ fn expectation_basis() -> ExpectationBasis {
     )
 }
 
+/// Publish the coded raster this URI play's subtitle renderer needs, from the facts the
+/// route actually measured ([`crate::route::source_raster`]): a URI play is direct play
+/// of the source file, so that raster is the one the feed demuxer would have published
+/// (`ff.rs` is the only other publisher, and a URI play has no demuxer). Called at play
+/// start ([`start_uri_inner`]), before any authored-ASS cue is placed: without it the
+/// raster stayed (0, 0) and the ASS surface degraded its viewport to full-frame 16:9, so
+/// on a 2.39:1 film every cue landed outside the picture, in the black band.
+///
+/// When the route measured no raster this publishes NOTHING — (0, 0) stands and that
+/// degradation remains; inventing a size would be worse.
+/// TODO(uri-raster): the fact that covers the (0, 0)-route case is the service's
+/// `videoInfo` {width, height} event, which the session core already receives (it places
+/// the window from it) but does not surface to this glue; forwarding it to
+/// `SHARED.publish_video_raster` is the follow-up for such plays.
+pub(crate) fn publish_uri_video_raster(ps: &crate::route::PlaybackSession) {
+    let (w, h) = crate::route::source_raster(ps);
+    if w > 0 && h > 0 {
+        SHARED.publish_video_raster(w, h);
+    }
+}
+
 /// Start a URI play in place of the feed load. The caller (`start_bufferfeed_inner`)
 /// has already prepared the route transaction; this claims the attempt exactly as
 /// the feed arm does, consumes a resume armed by `resume_at` as the startup seek,
@@ -509,6 +530,10 @@ pub(crate) fn start_uri_inner(
         Some(expectation_basis()),
         uri_now_ms(),
     );
+    // The coded raster for this play's subtitle placement, from the route's measured
+    // source raster (see `publish_uri_video_raster`); published before the session is
+    // installed so no cue can be placed against the (0, 0) fallback.
+    publish_uri_video_raster(ps);
     let mut glue = UriGlue::default();
     if let Some(lease) = crate::route::begin_timeline_reporting(ps) {
         let stop = super::threads::ReportStop::new();

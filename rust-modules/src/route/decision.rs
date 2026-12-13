@@ -4839,6 +4839,17 @@ pub(crate) fn sink_max_raster(ps: &PlaybackSession) -> (u16, u16) {
     }
 }
 
+/// The SOURCE file's coded raster as this resolve measured it, `(0, 0)` when nobody said
+/// (no track list fetched, a synthetic play). The URI lane publishes it as the play's video
+/// raster at start (`player::uri_route::publish_uri_video_raster`): a URI play is a direct
+/// play of this same file, so the source raster IS the coded raster the feed demuxer would
+/// have published. An axis nobody measured reads 0, and the caller must not publish a
+/// half-raster from it.
+pub(crate) fn source_raster(ps: &PlaybackSession) -> (i32, i32) {
+    let dim = |v: i64| if v <= 0 { 0 } else { i32::try_from(v).unwrap_or(i32::MAX) };
+    (dim(ps.cur_src.1), dim(ps.cur_src.2))
+}
+
 /// The SOURCE raster for a stream the app did not select — the pipeline tier's
 /// `nativejelly-playurl` carries it as `source_raster`, the same field its Auto fixtures already
 /// used to size the actuator catalog. One fact, one field: [`sink_max_raster`] reads it from the

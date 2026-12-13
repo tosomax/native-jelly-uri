@@ -931,6 +931,30 @@ fn sidecar_fetch_failure_hands_off_to_the_feed() {
     super::sidecar::reset();
 }
 
+/// A URI play publishes the coded raster the route measured, at play start (the very call
+/// `start_uri_inner` makes), so the ASS surface places cues inside the picture: on a
+/// 2.39:1 film the viewport letterboxes instead of degrading to full-frame 16:9. A route
+/// that measured nothing publishes nothing — (0, 0) stands, nothing is invented.
+#[test]
+fn uri_play_publishes_the_video_raster() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    assert_eq!(SHARED.video_raster(), (0, 0), "premise: a fresh session knows no raster");
+
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_stream_source_raster(&mut ps, 3840, 1608);
+    super::uri_route::publish_uri_video_raster(&ps);
+    assert_eq!(super::video_raster(), (3840, 1608), "the route's measured raster, published");
+    let vp = super::video_viewport(1920, 1080);
+    assert_eq!((vp.width, vp.height), (1920, 804), "letterboxed to the coded aspect");
+    assert!(vp.height < 1080 && vp.y > 0, "cues land in the picture, not the black band");
+
+    reset_shared();
+    let bare = crate::route::PlaybackSession::default();
+    super::uri_route::publish_uri_video_raster(&bare);
+    assert_eq!(SHARED.video_raster(), (0, 0), "no measured raster, no invented one");
+}
+
 /// Premise helper for the hot-switch tests: a live URI play whose embedded track A
 /// (sid 3, index 2) was installed with the renderer before the play, exactly as the
 /// engine's pre-play prepare installed it. Returns ready for the pick below.
