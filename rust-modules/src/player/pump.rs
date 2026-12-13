@@ -1011,6 +1011,13 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // claim holds — is reachable from it), and a handoff it produces is run here,
     // after the borrows end and the adapter is this function's again.
     if pa.is_uri() {
+        // The T13 latch's sequence before this frame's poll: the precise runtime
+        // reason is settled into the diag latch during the poll, and the pump
+        // outcome below carries only a coarse string. A changed sequence after
+        // the poll proves the latch now names THIS handoff; an unchanged one
+        // (the glue-forced "track-map" stop emits no T13) must fall back to the
+        // outcome's own mapping, never to a previous play's latched reason.
+        let handed_off_seq = nj_platform::tv::uri::last_handed_off_seq();
         let outcome = {
             let (u, glue, mt) = match pa.pump_arm() {
                 super::adapter::PumpArm::Uri(u, glue, mt) => (u, glue, mt),
@@ -1019,6 +1026,14 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             super::uri_route::uri_pump(ps, u, glue, mt, super::uri_route::uri_now_ms())
         };
         if let super::uri_route::UriPumpOutcome::HandedOff { position_ms, reason } = outcome {
+            // Copy the reason for the Info panel (R1) BEFORE `run_handoff`
+            // replaces the slot — afterwards the session that knew it is gone
+            // and only this copy (gated by `route::uri_spent`) can name it.
+            let wire = match nj_platform::tv::uri::last_handed_off() {
+                Some((seq, latched)) if seq != handed_off_seq => latched.wire(),
+                _ => nj_platform::tv::uri::handoff_reason(reason).wire(),
+            };
+            super::engine_badge::note_runtime_wire(wire);
             super::uri_route::run_handoff(ps, pa, position_ms, reason);
         }
         return;
