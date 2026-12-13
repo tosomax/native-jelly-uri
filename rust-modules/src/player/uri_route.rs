@@ -53,7 +53,7 @@ use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
 use super::uri::cues::{self, CueError, CueSource, JfStream, SubtitleSelection};
 use super::uri::preflight::{self, DvFacts, PreflightInput};
-use super::uri::session::{SessionState, UriSession, PREPARE_FEED_BACKOFF_MS, RELEASE_ALLOWANCE_MS};
+use super::uri::session::{SessionState, UriEffect, UriSession, RELEASE_ALLOWANCE_MS};
 use super::uri::tracks::{self, ContainerTrack, TrackMapError};
 use super::{SHARED, TX};
 
@@ -488,17 +488,18 @@ pub(crate) enum UriPumpOutcome {
     },
 }
 
-/// The confirmed position the feed resumes from after a handoff: the last sample
-/// the service actually sent, backdated by the prepare backoff so the feed's
-/// keyframe-backed landing does not re-hear seconds twice (~1.5 s, plan v3).
+/// The position the feed resumes from after a handoff. The session's own
+/// `HandedOff` effect (latched at the failure, carried by this frame's `poll`)
+/// is authoritative; a stop-shaped handoff has no such effect (the terminal is
+/// `Released`, not `HandedOff`), so its position is read off the session:
+/// confirmed − backoff with a sample, else the pending/startup seek target —
+/// never a bare 0 for a play that armed a resume and refused before its first
+/// sample. See [`UriSession::handoff_position_ms`].
 fn handoff_position<T: UriMedia, W: ExportedWindow>(
     u: &UriSession<T, W>,
     effect_position: Option<u64>,
 ) -> Option<u64> {
-    u.clock()
-        .confirmed_ms()
-        .map(|c| c.saturating_sub(PREPARE_FEED_BACKOFF_MS))
-        .or(effect_position)
+    effect_position.or_else(|| u.handoff_position_ms())
 }
 
 /// One frame of a URI play: poll the session, publish both clock readings, consume
@@ -514,11 +515,20 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     now_ms: u64,
 ) -> UriPumpOutcome {
     crate::route::drain_route_start_results(ps);
-    // The session's effects are deliberately not matched on: `PrepareFeed` demux
-    // pre-opening is a follow-up lane, and the terminal outcomes are read off the
-    // session state the settle already published (the diag vocabulary carries the
-    // exact handoff reason; this pump carries only the position).
-    let _ = u.poll(now_ms, mt);
+    // The session's effects are read for exactly one thing: the `HandedOff`
+    // effect's latched resume position (discarding it was how a pre-play refusal
+    // reached the feed at 0 — the effect is the only place the failure-time
+    // answer survives to this frame). `PrepareFeed` demux pre-opening remains a
+    // follow-up lane, and the exact handoff reason stays in the diag vocabulary;
+    // this pump carries only the position.
+    let effects = u.poll(now_ms, mt);
+    let effect_position = effects
+        .iter()
+        .find_map(|e| match e {
+            UriEffect::HandedOff { position_ms, .. } => Some(*position_ms),
+            _ => None,
+        })
+        .flatten();
     // The display clock (interpolated, frozen on pause/buffer/seek) is what the
     // HUD and the subtitle renderer read; the confirmed sample is what Jellyfin is
     // reported. Two fields, two writers' contracts (plan v5 D2) — never crossed.
@@ -536,14 +546,14 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
             }
             glue.handoff_reported = true;
             return UriPumpOutcome::HandedOff {
-                position_ms: handoff_position(u, None),
+                position_ms: handoff_position(u, effect_position),
                 reason: "handoff",
             };
         }
         SessionState::Released => {
             return match glue.handoff_reason.take() {
                 Some(reason) => UriPumpOutcome::HandedOff {
-                    position_ms: handoff_position(u, None),
+                    position_ms: handoff_position(u, effect_position),
                     reason,
                 },
                 None => UriPumpOutcome::Ended,

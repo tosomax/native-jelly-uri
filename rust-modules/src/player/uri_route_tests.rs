@@ -13,7 +13,7 @@
 
 use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
-use super::uri::session::{SessionState, UriSession, SEEK_TIMEOUT_MS};
+use super::uri::session::{SessionState, UriSession, LOAD_TIMEOUT_MS, SEEK_TIMEOUT_MS};
 use super::uri::tracks::TrackMapError;
 use super::uri_route::{
     choose_backend, drive_to_release, surface_bound, switch_audio_uri, uri_now_ms,
@@ -155,6 +155,10 @@ fn reset_shared() {
 }
 
 fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
+    begun_with_resume(duration_ns, None, log)
+}
+
+fn begun_with_resume(duration_ns: i64, resume_ms: Option<u64>, log: Option<Log>) -> TestSession {
     let mut session = UriSession::new(
         FakeMedia {
             log: log.clone(),
@@ -169,7 +173,7 @@ fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
         "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
         "app",
         None,
-        None,
+        resume_ms,
         duration_ns,
         "mkv",
         "hevc",
@@ -619,6 +623,41 @@ fn handoff_resumes_from_confirmed_minus_backoff() {
     // latch turns later frames into a plain Ended — never another HandedOff.
     let again = pump(&mut ps, &mut session, &mut glue, 100 + SEEK_TIMEOUT_MS + 2);
     assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+}
+
+/// A pre-play refusal (here the load never completes, before any sample) hands
+/// off at the armed resume position — not 0:00, which would lose the resume and
+/// let the feed's first `/Progress` rewrite the server's resume point to ~0. A
+/// play with no resume armed hands off at 0 (`None` → `run_handoff`'s 0).
+#[test]
+fn pre_play_refusal_hands_off_at_the_resume_position() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun_with_resume(90_000_000_000, Some(42_000), None);
+    let mut glue = UriGlue::default();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 10);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "load sent, still starting");
+    assert_eq!(session.clock().confirmed_ms(), None, "pre-play: no sample exists yet");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 10 + LOAD_TIMEOUT_MS + 1);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, .. } => {
+            assert_eq!(position_ms, Some(42_000), "the armed resume, not 0");
+        }
+        _ => panic!("expected the one handoff"),
+    }
+
+    let mut bare = begun_with_resume(90_000_000_000, None, None);
+    let mut glue = UriGlue::default();
+    let outcome = pump(&mut ps, &mut bare, &mut glue, 10);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    let outcome = pump(&mut ps, &mut bare, &mut glue, 10 + LOAD_TIMEOUT_MS + 1);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, .. } => {
+            assert_eq!(position_ms, None, "no resume armed: the feed starts at 0");
+        }
+        _ => panic!("expected the one handoff"),
+    }
 }
 
 #[test]
