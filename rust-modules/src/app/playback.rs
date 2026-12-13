@@ -537,6 +537,10 @@ pub(crate) fn commit_track(
             // the sidecar at the server's own delivery of this track (or silences it if the
             // server burns it — `route::adopt_subtitle_delivery`); selecting here also means the
             // line survives the playback going BACK to direct play.
+            // An embedded pick deselects the sidecar here; on the feed the demuxer then draws
+            // the track by `desired_sub_idx`, but a live URI play has no demuxer — its pump
+            // re-prepares and installs this pick (or hands off) from the facts restored above
+            // (`player::uri_route::check_embedded_hot_switch`).
             match sidecar_key {
                 Some(key) => crate::player::sidecar::select(crate::route::cur_sid(ps), stream_id, key, sidecar_codec),
                 None => crate::player::sidecar::deselect(),

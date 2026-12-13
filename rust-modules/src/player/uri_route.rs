@@ -44,6 +44,12 @@
 //! never a silent loss. Bitmap (PGS/VobSub/DVB) tracks are the one case not
 //! carried today: the plan names them, this lane declines them with a dedicated
 //! reason, and the feed's demuxer-drawn bitmap path shows them instead.
+//!
+//! An embedded pick made DURING a URI play is re-prepared in place by the pump
+//! ([`check_embedded_hot_switch`]): the pick's own frozen facts ride the commit
+//! (`TrackCommit::Subtitle.carried`), the pump fetches and installs that track, and any
+//! failure stops the play into the one handoff — the feed demuxer is the only reader of
+//! `desired_sub_idx`, so skipping the reinstall would lose the pick silently.
 
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut};
@@ -612,6 +618,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     consume_seek(u, glue, now_ms);
     settle_startup_audio(ps, u, glue, now_ms);
     check_sidecar_subtitle_failure(ps, u, glue, now_ms);
+    check_embedded_hot_switch(ps, u, glue, now_ms);
     publish_state(u);
     UriPumpOutcome::Live
 }
@@ -749,6 +756,63 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
     ));
     glue.handoff_reason = Some("subtitle-unobtainable");
     u.stop(now_ms);
+}
+
+/// An EMBEDDED subtitle picked mid-play on a live URI play, re-prepared in place.
+///
+/// The pick path (`app::playback::commit_track`) deselects the sidecar renderer and sets
+/// `desired_sub_idx` — which only the feed demuxer reads, and a URI play has none — so
+/// without this check the picked track would never be drawn and the loss would be silent.
+/// The pump is where a live URI session is guaranteed, so it owns the reinstall: when the
+/// session's embedded pick (non-Off, not a sidecar) is not the file the renderer currently
+/// has installed, [`prepare_uri_subtitles`] fetches and installs it exactly as at play
+/// start. `Ok` leaves the play untouched; any `Err` (no carried facts for the pick, an
+/// unsupported/bitmap format, a failed fetch or decode) stops the play into the one
+/// handoff to the feed, whose demuxer draws the track — never a silent subtitle-less
+/// continuation. The installed-stream guard (`sidecar::selected_stream_id`) makes the
+/// check a no-op once the reinstall lands (and throughout a play whose embedded track was
+/// installed before it began); a re-pick of the same row re-prepares, because the pick
+/// deselected the renderer — the same synchronous fetch the play start already pays.
+fn check_embedded_hot_switch<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    check_embedded_hot_switch_with(ps, u, glue, now_ms, |key, codec| {
+        crate::catalog::client_for(crate::route::cur_sid(ps))
+            .and_then(|c| c.sidecar_subtitle(key, codec))
+    });
+}
+
+/// [`check_embedded_hot_switch`] over an injected fetch — the seam its tests drive (the
+/// production fetch is the catalog client's synchronous subtitle GET, as in
+/// [`prepare_uri_subtitles`]).
+pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    fetch: F,
+) {
+    if glue.handoff_reason.is_some() {
+        return;
+    }
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+        return;
+    }
+    if super::sidecar::selected_stream_id() == Some(sid) {
+        return;
+    }
+    match prepare_uri_subtitles_with(ps, fetch) {
+        Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
+        Err(decline) => {
+            super::log(&decline.log_line());
+            glue.handoff_reason = Some("subtitle-unobtainable");
+            u.stop(now_ms);
+        }
+    }
 }
 
 /// A claimed user route action during a URI play. Only the native-audio switch is
