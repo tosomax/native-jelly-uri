@@ -641,6 +641,13 @@ pub struct Session {
     /// the default like [`Session::dts_passthrough`].
     #[serde(default, deserialize_with = "de_soft_uri_engine", skip_serializing_if = "is_default_uri_engine")]
     pub(crate) uri_engine: UriEngine,
+    /// **Which player a Dolby Vision Profile 7 file plays in**, per profile — see
+    /// [`DvPolicy`]. Absence is the app's player, which is what every build before this
+    /// field did, so a session that predates it serializes exactly as it did. Keyed by
+    /// profile like [`Session::library_sorts`]: one person's picture-first choice must
+    /// not re-price another's, and the accessor is [`Session::dv_policy_for`].
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dv_policies: Vec<DvPolicyChoice>,
     /// **Dolby TrueHD to a receiver unconverted** (MAT over HBR). `None` until the owner sets it,
     /// and then it follows [`Session::dts_passthrough`]: before the two were split (issue #50) one
     /// setting covered both formats, so an install that turned it on keeps TrueHD on too.
@@ -774,6 +781,8 @@ struct CanonicalSessionPreferences {
     dts_passthrough: DtsPassthrough,
     #[serde(default, deserialize_with = "de_soft_uri_engine", skip_serializing_if = "is_default_uri_engine")]
     uri_engine: UriEngine,
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    dv_policies: Vec<DvPolicyChoice>,
     #[serde(default, deserialize_with = "de_soft_truehd_passthrough", skip_serializing_if = "Option::is_none")]
     truehd_passthrough: Option<DtsPassthrough>,
     #[serde(default, deserialize_with = "de_soft_episode_navigation", skip_serializing_if = "is_default_episode_navigation")]
@@ -821,6 +830,7 @@ impl Default for CanonicalSessionPreferences {
             instant_dpad_seeking: InstantDpadSeeking::Off,
             dts_passthrough: DtsPassthrough::Off,
             uri_engine: UriEngine::Off,
+            dv_policies: Vec::new(),
             truehd_passthrough: None,
             episode_navigation: EpisodeNavigation::On,
             plaintext_consent: Vec::new(),
@@ -889,6 +899,7 @@ fn split_public(session: &Session) -> Result<nj_platform::storage::state::Public
         instant_dpad_seeking: session.instant_dpad_seeking,
         dts_passthrough: session.dts_passthrough,
         uri_engine: session.uri_engine,
+        dv_policies: session.dv_policies.clone(),
         truehd_passthrough: session.truehd_passthrough,
         episode_navigation: session.episode_navigation,
         plaintext_consent: session.plaintext_consent.clone(),
@@ -969,6 +980,7 @@ pub(crate) fn join_canonical(
         instant_dpad_seeking: preferences.instant_dpad_seeking,
         dts_passthrough: preferences.dts_passthrough,
         uri_engine: preferences.uri_engine,
+        dv_policies: preferences.dv_policies,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
@@ -1008,6 +1020,7 @@ fn public_session(public: &nj_platform::storage::state::PublicPayload) -> Sessio
         instant_dpad_seeking: preferences.instant_dpad_seeking,
         dts_passthrough: preferences.dts_passthrough,
         uri_engine: preferences.uri_engine,
+        dv_policies: preferences.dv_policies,
         truehd_passthrough: preferences.truehd_passthrough,
         episode_navigation: preferences.episode_navigation,
         plaintext_consent: preferences.plaintext_consent,
@@ -1529,6 +1542,42 @@ fn de_soft_uri_engine<'de, D: Deserializer<'de>>(d: D) -> Result<UriEngine, D::E
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 fn is_default_uri_engine(value: &UriEngine) -> bool { *value == UriEngine::default() }
+
+/// **Which player a Dolby Vision Profile 7 file plays in** — the explicit choice for
+/// the file that cannot give both its picture and its sound (`docs/dolby-vision.md`,
+/// "TV player (URI) and Profile 7"). The app's player converts the file to single-layer
+/// 8.1 and shows Dolby Vision, but the sound reaching a receiver there is the file's
+/// DTS core only; the TV's player shows the HDR10 base layer instead, and can pass
+/// DTS:X to a receiver. Profile 8 files are not this choice's business: the preflight
+/// treats them exactly as it always has, whatever this says.
+///
+/// Default is the app's player — today's behaviour for every install that never
+/// touches the setting. Unknown persisted values soften to the default inside a
+/// [`DvPolicyChoice`] entry, and an unreadable entry costs only that entry (the
+/// soft-vec parse), never the credentials.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum DvPolicy {
+    #[default]
+    AppPlayer,
+    TvPlayer,
+}
+impl DvPolicy {
+    pub(crate) const LADDER: [Self; 2] = [Self::AppPlayer, Self::TvPlayer];
+    pub(crate) fn is_tv_player(self) -> bool { self == Self::TvPlayer }
+}
+
+/// One profile's [`DvPolicy`]. See [`Session::dv_policies`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct DvPolicyChoice {
+    /// The profile key ([`current_profile_key`]), or **empty for the account owner**
+    /// with no Home selection — [`LastLibrary`]'s convention, and for the same reason.
+    pub user: String,
+    pub policy: DvPolicy,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub(crate) extensions: OpaqueExtensions,
+}
 /// An unreadable TrueHD value is an unset one, which follows the DTS setting.
 fn de_soft_truehd_passthrough<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DtsPassthrough>, D::Error> {
     let Ok(v) = serde_json::Value::deserialize(d) else { return Ok(None); };
@@ -2775,6 +2824,23 @@ impl Session {
     pub(crate) fn with_uri_engine(&self, value: UriEngine) -> Self {
         let mut next = self.clone(); next.uri_engine = value; next
     }
+    /// This profile's Dolby Vision player choice; an absent entry is the default
+    /// ([`DvPolicy::AppPlayer`]), so a session written before the field existed
+    /// answers exactly as those builds played.
+    pub(crate) fn dv_policy_for(&self, user: &str) -> DvPolicy {
+        self.dv_policies.iter().find(|e| e.user == user).map_or_else(DvPolicy::default, |e| e.policy)
+    }
+    /// File `value` under `user`, replacing any entry of theirs. The default removes
+    /// the entry rather than recording a no-op — absence IS the app's player, the
+    /// same forgetting-at-the-default [`SubtitleOffsets::set`] does for a 0 offset.
+    pub(crate) fn with_dv_policy_for(&self, user: &str, value: DvPolicy) -> Self {
+        let mut next = self.clone();
+        next.dv_policies.retain(|e| e.user != user);
+        if value != DvPolicy::default() {
+            next.dv_policies.push(DvPolicyChoice { user: user.to_string(), policy: value, extensions: Default::default() });
+        }
+        next
+    }
     /// TrueHD's setting: its own once set, else the DTS one (see the field).
     pub(crate) fn truehd_passthrough(&self) -> DtsPassthrough { self.truehd_passthrough.unwrap_or(self.dts_passthrough) }
     pub(crate) fn with_truehd_passthrough(&self, value: DtsPassthrough) -> Self {
@@ -3148,6 +3214,7 @@ pub(crate) fn adopt_unscoped_profile(s: &Session, key: &str) -> Option<Session> 
     adopt!(last_library);
     adopt!(library_sorts);
     adopt!(subtitle_offsets);
+    adopt!(dv_policies);
     moved.then_some(next)
 }
 
@@ -6460,6 +6527,39 @@ mod playback_navigation_preferences_tests {
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
             assert_eq!(restored.uri_engine(), UriEngine::On);
         }
+    }
+
+    #[test]
+    fn dv_policy_defaults_to_app_player_per_profile_and_survives_the_split() {
+        // Absence is the default, and the default is never written: a session that
+        // predates the field plays Profile 7 in the app's player, as those builds did.
+        assert_eq!(Session::default().dv_policy_for("anyone"), DvPolicy::AppPlayer);
+        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("dv_policies"));
+        for raw in ["null", "42", "\"future\""] {
+            let s: Session = serde_json::from_str(&format!("{{\"dv_policies\":{raw}}}")).unwrap();
+            assert_eq!(s.dv_policy_for("anyone"), DvPolicy::AppPlayer, "{raw}");
+        }
+        // An unreadable entry costs only itself, never the session.
+        let junk: Session = serde_json::from_str(
+            r#"{"dv_policies":[{"user":"a","policy":"future"},{"user":"b","policy":"tv-player"},{"user":"c","policy":7}]}"#,
+        ).unwrap();
+        assert_eq!(junk.dv_policy_for("a"), DvPolicy::AppPlayer, "an unknown spelling softens to the default");
+        assert_eq!(junk.dv_policy_for("b"), DvPolicy::TvPlayer, "the readable entry beside it survives");
+        assert_eq!(junk.dv_policy_for("c"), DvPolicy::AppPlayer);
+        // Per profile: filing one person's choice leaves everyone else's untouched,
+        // and choosing the default again forgets the entry outright.
+        let s = Session::default().with_dv_policy_for("a", DvPolicy::TvPlayer);
+        assert_eq!(s.dv_policy_for("a"), DvPolicy::TvPlayer);
+        assert_eq!(s.dv_policy_for("b"), DvPolicy::AppPlayer);
+        let (public, protected) = split_canonical(&s).unwrap();
+        for restored in [join_canonical(&public, &protected).unwrap(), public_session(&public),
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap()] {
+            assert_eq!(restored.dv_policy_for("a"), DvPolicy::TvPlayer);
+            assert_eq!(restored.dv_policy_for("b"), DvPolicy::AppPlayer);
+        }
+        let back = s.with_dv_policy_for("a", DvPolicy::AppPlayer);
+        assert_eq!(back.dv_policy_for("a"), DvPolicy::AppPlayer);
+        assert!(back.dv_policies.is_empty(), "the default is filed as absence, not as a row");
     }
 
     #[test]
