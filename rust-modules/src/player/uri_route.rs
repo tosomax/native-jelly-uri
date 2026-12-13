@@ -44,6 +44,12 @@
 //! never a silent loss. Bitmap (PGS/VobSub/DVB) tracks are the one case not
 //! carried today: the plan names them, this lane declines them with a dedicated
 //! reason, and the feed's demuxer-drawn bitmap path shows them instead.
+//!
+//! An embedded pick made DURING a URI play is re-prepared in place by the pump
+//! ([`check_embedded_hot_switch`]): the pick's own frozen facts ride the commit
+//! (`TrackCommit::Subtitle.carried`), the pump fetches and installs that track, and any
+//! failure stops the play into the one handoff — the feed demuxer is the only reader of
+//! `desired_sub_idx`, so skipping the reinstall would lose the pick silently.
 
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut, handoff_reason};
@@ -486,6 +492,27 @@ fn expectation_basis() -> ExpectationBasis {
     )
 }
 
+/// Publish the coded raster this URI play's subtitle renderer needs, from the facts the
+/// route actually measured ([`crate::route::source_raster`]): a URI play is direct play
+/// of the source file, so that raster is the one the feed demuxer would have published
+/// (`ff.rs` is the only other publisher, and a URI play has no demuxer). Called at play
+/// start ([`start_uri_inner`]), before any authored-ASS cue is placed: without it the
+/// raster stayed (0, 0) and the ASS surface degraded its viewport to full-frame 16:9, so
+/// on a 2.39:1 film every cue landed outside the picture, in the black band.
+///
+/// When the route measured no raster this publishes NOTHING — (0, 0) stands and that
+/// degradation remains; inventing a size would be worse.
+/// TODO(uri-raster): the fact that covers the (0, 0)-route case is the service's
+/// `videoInfo` {width, height} event, which the session core already receives (it places
+/// the window from it) but does not surface to this glue; forwarding it to
+/// `SHARED.publish_video_raster` is the follow-up for such plays.
+pub(crate) fn publish_uri_video_raster(ps: &crate::route::PlaybackSession) {
+    let (w, h) = crate::route::source_raster(ps);
+    if w > 0 && h > 0 {
+        SHARED.publish_video_raster(w, h);
+    }
+}
+
 /// Start a URI play in place of the feed load. The caller (`start_bufferfeed_inner`)
 /// has already prepared the route transaction; this claims the attempt exactly as
 /// the feed arm does, consumes a resume armed by `resume_at` as the startup seek,
@@ -547,6 +574,10 @@ pub(crate) fn start_uri_inner(
         Some(expectation_basis()),
         uri_now_ms(),
     );
+    // The coded raster for this play's subtitle placement, from the route's measured
+    // source raster (see `publish_uri_video_raster`); published before the session is
+    // installed so no cue can be placed against the (0, 0) fallback.
+    publish_uri_video_raster(ps);
     let mut glue = UriGlue::default();
     if let Some(lease) = crate::route::begin_timeline_reporting(ps) {
         let stop = super::threads::ReportStop::new();
@@ -665,6 +696,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     consume_seek(u, glue, now_ms);
     settle_startup_audio(ps, u, glue, now_ms);
     check_sidecar_subtitle_failure(ps, u, glue, now_ms);
+    check_embedded_hot_switch(ps, u, glue, now_ms);
     publish_state(u);
     UriPumpOutcome::Live
 }
@@ -804,6 +836,63 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
     ));
     glue.handoff_reason = Some(RuntimeReason::SubtitleUnobtainable);
     u.stop(now_ms);
+}
+
+/// An EMBEDDED subtitle picked mid-play on a live URI play, re-prepared in place.
+///
+/// The pick path (`app::playback::commit_track`) deselects the sidecar renderer and sets
+/// `desired_sub_idx` — which only the feed demuxer reads, and a URI play has none — so
+/// without this check the picked track would never be drawn and the loss would be silent.
+/// The pump is where a live URI session is guaranteed, so it owns the reinstall: when the
+/// session's embedded pick (non-Off, not a sidecar) is not the file the renderer currently
+/// has installed, [`prepare_uri_subtitles`] fetches and installs it exactly as at play
+/// start. `Ok` leaves the play untouched; any `Err` (no carried facts for the pick, an
+/// unsupported/bitmap format, a failed fetch or decode) stops the play into the one
+/// handoff to the feed, whose demuxer draws the track — never a silent subtitle-less
+/// continuation. The installed-stream guard (`sidecar::selected_stream_id`) makes the
+/// check a no-op once the reinstall lands (and throughout a play whose embedded track was
+/// installed before it began); a re-pick of the same row re-prepares, because the pick
+/// deselected the renderer — the same synchronous fetch the play start already pays.
+fn check_embedded_hot_switch<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    check_embedded_hot_switch_with(ps, u, glue, now_ms, |key, codec| {
+        crate::catalog::client_for(crate::route::cur_sid(ps))
+            .and_then(|c| c.sidecar_subtitle(key, codec))
+    });
+}
+
+/// [`check_embedded_hot_switch`] over an injected fetch — the seam its tests drive (the
+/// production fetch is the catalog client's synchronous subtitle GET, as in
+/// [`prepare_uri_subtitles`]).
+pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    fetch: F,
+) {
+    if glue.handoff_reason.is_some() {
+        return;
+    }
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+        return;
+    }
+    if super::sidecar::selected_stream_id() == Some(sid) {
+        return;
+    }
+    match prepare_uri_subtitles_with(ps, fetch) {
+        Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
+        Err(decline) => {
+            super::log(&decline.log_line());
+            glue.handoff_reason = Some("subtitle-unobtainable");
+            u.stop(now_ms);
+        }
+    }
 }
 
 /// A claimed user route action during a URI play. Only the native-audio switch is

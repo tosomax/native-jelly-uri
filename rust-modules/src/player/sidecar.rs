@@ -208,6 +208,15 @@ pub(crate) fn selected() -> bool {
     state().want.is_some()
 }
 
+/// The stream id of the currently selected subtitle file, if any. The URI lane reads it to
+/// tell "this embedded pick is already installed with the renderer" (the pre-play install, or
+/// a hot-switch reinstall that just landed) from "an embedded pick still owes an install"
+/// (deselected by the pick, nothing drawn) — the one fact that keeps the pump's hot-switch
+/// check from re-fetching on every frame.
+pub(crate) fn selected_stream_id() -> Option<i64> {
+    state().want.as_ref().map(|s| s.stream_id)
+}
+
 /// Has the selected sidecar's fetch (or decode) failed? True only for the
 /// CURRENT selection: a failure recorded for a superseded pick says nothing
 /// about this one. The URI lane reads it to hand a silently-subtitle-less play

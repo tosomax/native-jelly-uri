@@ -1031,6 +1031,174 @@ fn sidecar_fetch_failure_hands_off_to_the_feed() {
     super::sidecar::reset();
 }
 
+/// A URI play publishes the coded raster the route measured, at play start (the very call
+/// `start_uri_inner` makes), so the ASS surface places cues inside the picture: on a
+/// 2.39:1 film the viewport letterboxes instead of degrading to full-frame 16:9. A route
+/// that measured nothing publishes nothing — (0, 0) stands, nothing is invented.
+#[test]
+fn uri_play_publishes_the_video_raster() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    assert_eq!(SHARED.video_raster(), (0, 0), "premise: a fresh session knows no raster");
+
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_stream_source_raster(&mut ps, 3840, 1608);
+    super::uri_route::publish_uri_video_raster(&ps);
+    assert_eq!(super::video_raster(), (3840, 1608), "the route's measured raster, published");
+    let vp = super::video_viewport(1920, 1080);
+    assert_eq!((vp.width, vp.height), (1920, 804), "letterboxed to the coded aspect");
+    assert!(vp.height < 1080 && vp.y > 0, "cues land in the picture, not the black band");
+
+    reset_shared();
+    let bare = crate::route::PlaybackSession::default();
+    super::uri_route::publish_uri_video_raster(&bare);
+    assert_eq!(SHARED.video_raster(), (0, 0), "no measured raster, no invented one");
+}
+
+/// Premise helper for the hot-switch tests: a live URI play whose embedded track A
+/// (sid 3, index 2) was installed with the renderer before the play, exactly as the
+/// engine's pre-play prepare installed it. Returns ready for the pick below.
+fn uri_play_with_embedded_a_installed() -> (crate::route::PlaybackSession, TestSession, UriGlue) {
+    let (mut ps, session, glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!(
+            "http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"
+        ),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 3, 2, "srt");
+    let a_srt = b"1\n00:00:01,000 --> 00:00:03,000\nAlpha first\n";
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(a_srt.to_vec())),
+        ),
+        Ok(()),
+        "premise: track A installed before the play"
+    );
+    assert_eq!(super::sidecar::selected_stream_id(), Some(3));
+    (ps, session, glue)
+}
+
+/// Switch the playing session to embedded track B (sid 5, index 4) the way the pick path
+/// does — route commit (which drops A's facts), the pick's own frozen facts restored
+/// (standing in for `commit_track`'s `set_carried_subtitle` from `TrackCommit.carried`,
+/// graded end-to-end in `app::playback`'s own test), and the sidecar deselect an embedded
+/// pick performs.
+fn hot_switch_to_embedded_b(ps: &mut crate::route::PlaybackSession, restore_facts: bool) {
+    crate::route::commit_subtitle_selection(ps, 1, 5, true);
+    assert_eq!(crate::route::cur_sub(ps), None, "premise: the commit dropped A's facts");
+    if restore_facts {
+        crate::route::set_carried_subtitle_for_test(ps, 5, 4, "srt");
+    }
+    super::sidecar::deselect();
+    assert_eq!(crate::player::desired_sub_idx(), 1, "premise: the demuxer ordinal is set");
+    assert!(
+        super::sidecar::ass_source(false).is_none(),
+        "premise (the defect): nothing would draw B on a URI play without a reinstall"
+    );
+}
+
+/// THE hot-switch case: an embedded pick made mid-play on a live URI play installs again,
+/// in place — the play never stops, never hands off, and the renderer now holds B.
+#[test]
+fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo hot switch\n";
+    super::uri_route::check_embedded_hot_switch_with(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "B fetched by its own planned server key"
+    );
+    assert_eq!(super::sidecar::selected_stream_id(), Some(5), "B is the installed selection");
+    let script = installed_sidecar_script();
+    assert!(script.contains("Bravo hot switch"), "B's cues reached the renderer: {script}");
+    assert!(!script.contains("Alpha first"), "A is gone, not layered under B: {script}");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was sent for a successful hot switch"
+    );
+    // And the production pump agrees the install landed: no prep, no handoff, still live.
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the pump leaves the switched play alone");
+    super::sidecar::reset();
+}
+
+/// The failure half: when the switched-to track cannot be obtained (fetch fails, or no
+/// carried facts ride the pick at all), the play hands off to the feed at the confirmed
+/// position — the one handoff, reason `subtitle-unobtainable` — instead of continuing
+/// silent. The feed demuxer then draws the very track the viewer picked.
+#[test]
+fn embedded_hot_switch_failure_hands_off() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_with(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch(calls.clone(), None),
+    );
+    assert_eq!(calls.borrow().len(), 1, "B's planned key was attempted exactly once");
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no partial install survives");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, "subtitle-unobtainable");
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+        }
+        _ => panic!("expected the one handoff to the feed"),
+    }
+    let again = pump(&mut ps, &mut session, &mut glue, 102);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+
+    // No carried facts for the pick: fail closed BEFORE any fetch — a guessed codec must
+    // never fetch the wrong track, so the play hands off untouched by the network.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, false);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo hot switch\n";
+    super::uri_route::check_embedded_hot_switch_with(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+    );
+    assert!(calls.borrow().is_empty(), "no facts, no fetch: nothing is guessed");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    assert!(
+        matches!(outcome, UriPumpOutcome::HandedOff { reason: "subtitle-unobtainable", .. }),
+        "a fact-less hot switch still hands off, never vanishes"
+    );
+    super::sidecar::reset();
+}
+
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
 /// there is nothing left for a post-handoff claim to adopt as a stale target.
 #[test]
