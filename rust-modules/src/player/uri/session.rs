@@ -39,7 +39,9 @@
 //!   *confirmed* sample is what Jellyfin is reported — v3);
 //! * duration comes from the route runtime, passed to [`begin`](Session::begin) and
 //!   written to `SHARED.duration_ns` (never derived from `currentTime`);
-//! * the first `VideoInfo` sets `SHARED.seen_frame`;
+//! * the first accepted `CurrentTime` sample while `Playing` sets
+//!   `SHARED.seen_frame` — a window place binds the plane and a `VideoInfo`
+//!   proves size, but neither is a picture, so neither sets it;
 //! * `EndOfStream` sets `SHARED.ended`;
 //! * seeks raise/clear `SHARED.seeking`;
 //! * the caller starts the normal `timeline_thread` with the same lease as a feed play
@@ -681,6 +683,14 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     .emit();
                 }
                 self.on_current_time_after_seek(now_ms);
+                // First-picture evidence is an accepted sample in `Playing` —
+                // never the window place (a bound plane showing nothing) and
+                // never `VideoInfo` (size only). A sample that lands a runtime
+                // seek counts here too: `on_current_time_after_seek` has just
+                // returned the session to `Playing`.
+                if self.state == SessionState::Playing {
+                    crate::player::SHARED.seen_frame.store(true, Relaxed);
+                }
             }
             UriEvent::SeekDone { .. } => {
                 if self.seek.is_some() {
@@ -843,7 +853,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_place_retried = false;
             if !self.plane_bound {
                 self.plane_bound = true;
-                crate::player::SHARED.seen_frame.store(true, Relaxed);
+                // Plane bound, not a picture: `seen_frame` waits for the first
+                // accepted sample in `Playing`.
                 self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
@@ -867,7 +878,6 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             self.window_place_retried = false;
             if !self.plane_bound {
                 self.plane_bound = true;
-                crate::player::SHARED.seen_frame.store(true, Relaxed);
                 self.queued_effects.push(UriEffect::PlaneBound { bound: true });
             }
             return;
@@ -2053,7 +2063,24 @@ mod tests {
         );
         assert_eq!(crate::player::SHARED.duration_ns.load(Relaxed), 3_600_000_000_000);
         loaded_session(&mut session, 10);
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
         let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"playing":true,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "placed and playing, but no accepted sample yet: no picture evidence"
+        );
         session.client_mut().transport().queue(
             sub,
             "subscribe",
@@ -2061,7 +2088,65 @@ mod tests {
         );
         tick(&mut session, 100);
         assert_eq!(crate::player::SHARED.playpos_ns.load(Relaxed), 12_345_000_000);
-        assert!(crate::player::SHARED.seen_frame.load(Relaxed), "first VideoInfo presents");
+        assert!(
+            crate::player::SHARED.seen_frame.load(Relaxed),
+            "the first accepted sample in Playing presents"
+        );
+        crate::player::SHARED.reset_session();
+    }
+
+    /// `seen_frame` is picture evidence: neither the window place (plane bound)
+    /// nor a `VideoInfo` (size) nor the `playing` event alone may set it — only
+    /// the first accepted `CurrentTime` sample in `Playing` does.
+    #[test]
+    fn seen_frame_waits_for_the_first_accepted_sample() {
+        let _serial = nj_base::testlock::serial();
+        crate::player::SHARED.reset_session();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "window placed: the plane is bound, not a picture"
+        );
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"playing":true,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "playing event alone: still no sample, no picture"
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"videoInfo":{"width":1920,"height":1040},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 22);
+        assert!(
+            !crate::player::SHARED.seen_frame.load(Relaxed),
+            "VideoInfo is size evidence, never a presented frame"
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"currentTime":5000,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 23);
+        assert_eq!(session.clock().confirmed_ms(), Some(5_000));
+        assert!(
+            crate::player::SHARED.seen_frame.load(Relaxed),
+            "the first accepted sample in Playing presents"
+        );
         crate::player::SHARED.reset_session();
     }
 

@@ -525,7 +525,9 @@ pub(crate) struct Shared {
     pub pres_fed: AtomicI64,
     pub frames: AtomicI32, // bf_frames
     /// **Has this SESSION ever put a picture on the panel?** Set by the frame-presented callback
-    /// beside `frames`, cleared ONLY by [`Shared::reset_session`] — so it survives a seek, which
+    /// beside `frames` (feed), or by the URI session's first accepted sample in `Playing`
+    /// (a window place binds the plane but shows nothing, so it never sets this),
+    /// cleared ONLY by [`Shared::reset_session`] — so it survives a seek, which
     /// `frames` deliberately does not: `pump` zeroes `frames` as *part of applying* a seek, which
     /// makes "we have never shown a frame" and "we just seeked" indistinguishable through it. The
     /// HUD's one rule for which surface owns the "pipeline is working" read-out keys on this bit;

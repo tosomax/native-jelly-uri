@@ -247,10 +247,10 @@ fn uri_play_publishes_the_shared_clock() {
     assert_eq!(SHARED.duration_ns.load(Relaxed), 90_000_000_000);
     assert!(!SHARED.seen_frame.load(Relaxed), "no plane bound yet");
     pump(&mut ps, &mut session, &mut glue, 10);
-    // The merged core publishes picture evidence on a successful window place
-    // (the binding proof), not on VideoInfo — VideoInfo is size evidence only
-    // and its own core test pins that a refused place there presents nothing.
-    assert!(SHARED.seen_frame.load(Relaxed), "window placed: the plane is bound");
+    // A successful window place binds the plane — it is not a picture. Picture
+    // evidence (`seen_frame`) waits for the first accepted sample in Playing;
+    // VideoInfo is size evidence only (the core's own test pins both).
+    assert!(!SHARED.seen_frame.load(Relaxed), "window placed: plane bound, no picture yet");
     let load = session.client_mut().transport().request_of("load");
     session
         .client_mut()
@@ -273,12 +273,19 @@ fn uri_play_publishes_the_shared_clock() {
         .transport()
         .queue(sub, "subscribe", r#"{"videoInfo":{"width":1920,"height":1080}}"#);
     pump(&mut ps, &mut session, &mut glue, 21);
-    assert!(SHARED.seen_frame.load(Relaxed), "plane-bound evidence stands; VideoInfo added only size");
+    assert!(
+        !SHARED.seen_frame.load(Relaxed),
+        "playing + VideoInfo, still no accepted sample: no picture evidence"
+    );
     session
         .client_mut()
         .transport()
         .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 22);
+    assert!(
+        SHARED.seen_frame.load(Relaxed),
+        "the first accepted sample in Playing presents"
+    );
     assert_eq!(SHARED.playpos_ns.load(Relaxed), 5_000_000_000);
     assert_eq!(
         SHARED.pb_state.load(Relaxed),
