@@ -5,8 +5,8 @@
 //!
 //! * `confirmed` — the last accepted service sample, never interpolated; monotone
 //!   within an epoch; what Jellyfin is reported and what `ended` uses. A sample is
-//!   **rejected** when its epoch is not current, a seek is pending (the seek-escape
-//!   apart), or the clock is frozen.
+//!   **rejected** when its epoch is older than the epoch adopted from the last
+//!   event, a seek is pending (the seek-escape apart), or the clock is frozen.
 //! * `display` — the interpolated playhead for HUD/subtitles:
 //!   `s_a + (t − m_a) + delta`, clamped to `[0, duration]` when a duration is known,
 //!   frozen outright while paused/buffering/seeking/stale. It never free-runs past
@@ -16,12 +16,15 @@
 //! * corrections slew in through a rate-limited phase `delta` (2%/s under
 //!   [`SLEW_WINDOW_MS`] of error, 10%/s in the 150–500 ms band) and snap above
 //!   [`SNAP_MS`]; a backwards jump over [`BACKWARD_MS`] with no seek of ours is an
-//!   in-service reload: re-anchor, bump the epoch, log (D16, debug builds).
+//!   in-service reload: re-anchor, bump the generation, log (D16, debug builds).
 //!
-//! Epoch increments: seek sent, attributed `seekDone`, play sent after a pause,
-//! in-service reload, handoff. Samples carry their epoch from the client (captured
-//! at receipt; the session publishes with the event's epoch, never its own current
-//! one — that wiring is what makes the rejection real).
+//! The epoch has one authority: the client, stamped on `CurrentTime { ms, epoch }`
+//! at receipt. [`Clock::publish_confirmed`] adopts the event's epoch (and rejects
+//! only older ones); the clock never increments it. The internal boundaries —
+//! seek sent, attributed `seekDone`, seek escape, in-service reload, play sent
+//! after a pause, handoff — bump `generation` instead and re-anchor, so a
+//! boundary the client never mirrors (a reload, an escape) cannot desync the
+//! epoch and freeze every later sample.
 //!
 //! Seek escape (the fast-scrub case): with one seek in flight, a sample arriving
 //! ≥ [`SEEK_ESCAPE_MS`] after the send and within [`LANDING_MS`] of the target
@@ -160,9 +163,12 @@ impl Clock {
         self.epoch
     }
 
-    /// Advance the epoch without other state change (play sent after a pause).
-    pub fn bump_epoch(&mut self) {
-        self.epoch = self.epoch.saturating_add(1);
+    /// An internal boundary with no epoch of its own (play sent after a pause):
+    /// advance the generation only. The next sample's event epoch is adopted when
+    /// it arrives, never predicted here — predicting it is what desynced the
+    /// clock from the client.
+    pub fn bump_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
     }
 
     pub fn generation(&self) -> u64 {
@@ -276,13 +282,17 @@ impl Clock {
     }
 
     /// Publish a confirmed sample tagged with `epoch` (the epoch travels with the
-    /// event from the client). Returns true only when the sample was accepted —
-    /// a rejected sample confirms nothing (no resume, no playpos write).
+    /// event from the client — the one authority). An epoch older than the
+    /// adopted one is stale and rejected; any newer (or equal) epoch is adopted
+    /// first, then the sample stands or falls on the seek/frozen/floor rules.
+    /// Returns true only when the sample was accepted — a rejected sample
+    /// confirms nothing (no resume, no playpos write).
     pub fn publish_confirmed(&mut self, epoch: u64, service_ms: u64, now_ms: u64) -> bool {
-        if epoch != self.epoch {
+        if epoch < self.epoch {
             self.discarded = self.discarded.saturating_add(1);
             return false;
         }
+        self.epoch = epoch;
         self.on_current_time(service_ms, now_ms)
     }
 
@@ -296,7 +306,6 @@ impl Clock {
             let escaped = t.saturating_sub(seek.sent_at) >= SEEK_ESCAPE_MS
                 && (s - seek.target_ms).abs() <= LANDING_MS;
             if escaped {
-                self.epoch = self.epoch.saturating_add(1);
                 self.seek_pending = None;
                 self.frozen = None;
                 self.anchor = Some((s, t));
@@ -337,7 +346,6 @@ impl Clock {
         if s < self.floor {
             if self.floor - s > BACKWARD_MS {
                 let _backward = self.floor - s;
-                self.epoch = self.epoch.saturating_add(1);
                 self.anchor = Some((s, t));
                 self.delta = 0;
                 self.floor = s;
@@ -511,11 +519,12 @@ impl Clock {
         }
     }
 
-    /// A seek was sent: epoch++, display freezes at its send-time value (it does
-    /// not jump to the target here), samples are discarded until the attributed
-    /// `seekDone` or the escape lands one.
+    /// A seek was sent: generation++, display freezes at its send-time value (it
+    /// does not jump to the target here), samples are discarded until the
+    /// attributed `seekDone` or the escape lands one. The seek-send epoch is the
+    /// client's to stamp on later samples; this clock adopts it on arrival.
     pub fn begin_seek(&mut self, target_ms: u64, t: u64) {
-        self.epoch = self.epoch.saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
         self.discarded = 0;
         let frozen_value = if self.frozen.is_some() {
             None
@@ -532,14 +541,13 @@ impl Clock {
         }
     }
 
-    /// The attributed `seekDone` landed: epoch++, mode-A re-anchor at the target,
-    /// floor reset (only the first sample after this may reset it, by landing
-    /// within tolerance).
+    /// The attributed `seekDone` landed: mode-A re-anchor at the target, floor
+    /// reset (only the first sample after this may reset it, by landing within
+    /// tolerance). The seekDone epoch arrives on that first sample.
     pub fn on_seek_done(&mut self, t: u64) {
         let Some(seek) = self.seek_pending else {
             return; // duplicate/late seekDone with nothing pending: ignored
         };
-        self.epoch = self.epoch.saturating_add(1);
         self.awaiting_first_sample = true;
         self.frozen = None;
         self.anchor = Some((seek.target_ms, t));
@@ -560,9 +568,10 @@ impl Clock {
         self.frozen = Some((clamped, FrozenKind::Ended));
     }
 
-    /// Handoff: epoch++ and freeze — no later URI sample is ever accepted.
+    /// Handoff: generation++ and freeze — no later URI sample is ever accepted
+    /// (the frozen end, not an epoch turn, is what refuses them).
     pub fn on_handoff(&mut self, t: u64) {
-        self.epoch = self.epoch.saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
         let value = self.display_at(t);
         self.frozen = Some((value, FrozenKind::Ended));
     }
@@ -619,9 +628,10 @@ mod tests {
         assert!(!c.on_current_time(13_900, 106_000));
         assert_eq!(c.now_ms(106_000), Some(15_100));
         assert_eq!(c.confirmed_ms(), Some(14_100));
-        // 8: 2 600 ms backwards, no seek of ours -> in-service reload, epoch 0->1.
+        // 8: 2 600 ms backwards, no seek of ours -> in-service reload: a
+        // generation turn, never an epoch turn (the client's epoch did not move).
         assert!(c.on_current_time(11_500, 107_000));
-        assert_eq!(c.epoch(), 1);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(107_000), Some(11_500));
         assert_eq!(c.confirmed_ms(), Some(11_500));
         // 9-10: pause freezes; a 10-minute pause never goes stale.
@@ -636,51 +646,49 @@ mod tests {
         assert!(c.on_current_time(13_450, 710_000));
         assert_eq!(c.now_ms(710_000), Some(13_500));
         assert_eq!(c.confirmed_ms(), Some(13_450));
-        // 13-14: seek sent (epoch 1->2, freeze at send display); pre-seekDone
-        // sample discarded.
+        // 13-14: seek sent (freeze at send display); pre-seekDone sample discarded.
         c.begin_seek(300_000, 712_000);
-        assert_eq!(c.epoch(), 2);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(712_000), Some(15_460));
         assert!(!c.on_current_time(15_800, 712_400));
         assert_eq!(c.discarded(), 1);
         assert_eq!(c.now_ms(712_400), Some(15_460));
         assert_eq!(c.confirmed_ms(), Some(13_450));
-        // 15-16: attributed seekDone (epoch 2->3, mode A at target); first sample slews.
+        // 15-16: attributed seekDone (mode A at target); first sample slews.
         c.on_seek_done(712_500);
-        assert_eq!(c.epoch(), 3);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(712_500), Some(300_000));
         assert_eq!(c.confirmed_ms(), Some(13_450), "confirmed is never interpolated");
         assert!(c.on_current_time(300_950, 713_500));
         assert_eq!(c.now_ms(713_500), Some(301_000));
         assert_eq!(c.confirmed_ms(), Some(300_950));
-        // 17-18: seek sent (epoch 3->4); no seekDone, escape sample within LANDING
-        // at >= SEEK_ESCAPE lands by sample (epoch 4->5). Display at send: the
+        // 17-18: seek sent; no seekDone, escape sample within LANDING at
+        // >= SEEK_ESCAPE lands by sample. Display at send: the
         // The doc's footnote (307370) decays delta past zero to -80; the §2
         // decay-to-zero formula gives 307450. Asserted as computed.
         c.begin_seek(600_000, 720_000);
-        assert_eq!(c.epoch(), 4);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(720_000), Some(307_450), "frozen at the send display (delta decayed to zero)");
         assert!(c.on_current_time(599_800, 721_500), "escape: 1500ms >= SEEK_ESCAPE, |s-T|=200 <= LANDING");
-        assert_eq!(c.epoch(), 5);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(721_500), Some(599_800));
         assert_eq!(c.confirmed_ms(), Some(599_800));
         // 19: duplicate seekDone with nothing pending is ignored.
         c.on_seek_done(721_700);
-        assert_eq!(c.epoch(), 5);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(721_700), Some(600_000));
         assert_eq!(c.confirmed_ms(), Some(599_800));
         // 20: normal post-escape sample, e=0.
         assert!(c.on_current_time(601_300, 723_000));
         assert_eq!(c.now_ms(723_000), Some(601_300));
         assert_eq!(c.confirmed_ms(), Some(601_300));
-        // 21-23: seek backwards (epoch 5->6 at send, 6->7 at seekDone); display
-        // does not retreat before the seekDone; confirmed goes back only with
-        // the new epoch's first sample.
+        // 21-23: seek backwards; display does not retreat before the seekDone;
+        // confirmed goes back only with the seek's first sample.
         c.begin_seek(60_000, 725_000);
-        assert_eq!(c.epoch(), 6);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(725_000), Some(603_300));
         c.on_seek_done(725_400);
-        assert_eq!(c.epoch(), 7);
+        assert_eq!(c.epoch(), 0);
         assert_eq!(c.now_ms(725_400), Some(60_000));
         assert_eq!(c.confirmed_ms(), Some(601_300));
         assert!(c.on_current_time(60_900, 726_400));
@@ -692,11 +700,10 @@ mod tests {
         assert!(c.on_current_time(63_950, 729_500));
         assert_eq!(c.now_ms(729_500), Some(63_950));
         assert_eq!(c.confirmed_ms(), Some(63_950));
-        // 28: handoff freezes and turns the epoch; later samples are rejected.
+        // 28: handoff freezes; later samples are rejected at any epoch.
         c.on_handoff(740_000);
-        let epoch_at_handoff = c.epoch();
-        assert!(!c.publish_confirmed(epoch_at_handoff - 1, 64_000, 740_100));
-        assert!(!c.publish_confirmed(epoch_at_handoff, 64_000, 740_100), "frozen after handoff");
+        assert!(!c.publish_confirmed(0, 64_000, 740_100));
+        assert!(!c.publish_confirmed(9, 64_000, 740_100), "frozen after handoff");
         assert_eq!(c.confirmed_ms(), Some(63_950));
     }
 
@@ -706,11 +713,57 @@ mod tests {
         assert!(clock.on_current_time(10_000, 0));
         clock.begin_seek(60_000, 100);
         clock.on_seek_done(200);
-        let current = clock.epoch();
-        assert!(!clock.publish_confirmed(current - 1, 99_000, 300), "epoch 0 is stale");
-        assert_eq!(clock.confirmed_ms(), Some(10_000));
-        assert!(clock.publish_confirmed(current, 59_500, 400));
+        // The client stamped seek-send (1) and seekDone (2): the first sample
+        // to arrive carries epoch 2, is adopted, and lands the seek.
+        assert!(clock.publish_confirmed(2, 59_500, 400));
+        assert_eq!(clock.epoch(), 2);
         assert_eq!(clock.confirmed_ms(), Some(59_500));
+        // Anything stamped before the adopted epoch is stale, forever.
+        assert!(!clock.publish_confirmed(1, 99_000, 500), "epoch 1 is stale once 2 is adopted");
+        assert!(!clock.publish_confirmed(0, 99_000, 600), "epoch 0 is stale too");
+        assert_eq!(clock.confirmed_ms(), Some(59_500));
+    }
+
+    #[test]
+    fn an_internal_reload_does_not_desync_the_epoch() {
+        let mut clock = Clock::new();
+        clock.set_duration_ms(5_400_000);
+        assert!(clock.publish_confirmed(0, 10_000, 100_000));
+        assert!(clock.publish_confirmed(0, 11_000, 101_000));
+        let generation = clock.generation();
+        // 3 000 ms backwards with no seek of ours: an in-service reload. It
+        // re-anchors by generation; the client's epoch never moved.
+        assert!(clock.publish_confirmed(0, 8_000, 102_000));
+        assert_eq!(clock.epoch(), 0, "a reload is not an epoch turn");
+        assert!(clock.generation() > generation, "a reload is a generation turn");
+        assert_eq!(clock.confirmed_ms(), Some(8_000));
+        // Later samples carry the same event epoch and keep flowing — before
+        // the fix each one was rejected against the clock's bumped epoch and
+        // the playhead froze with no handoff.
+        assert!(clock.publish_confirmed(0, 9_000, 103_000));
+        assert_eq!(clock.confirmed_ms(), Some(9_000));
+        assert_eq!(clock.now_ms(103_000), Some(9_000));
+        assert!(clock.publish_confirmed(0, 10_000, 104_000));
+        assert_eq!(clock.now_ms(104_000), Some(10_000));
+    }
+
+    #[test]
+    fn a_seek_escape_reanchors_and_keeps_samples_flowing() {
+        let mut clock = Clock::new();
+        clock.set_duration_ms(5_400_000);
+        assert!(clock.publish_confirmed(0, 10_000, 100_000));
+        clock.begin_seek(60_000, 100_100);
+        // No seekDone ever comes: the escape sample (seek-send epoch 1) lands
+        // the seek by sample, >= SEEK_ESCAPE after the send, within LANDING.
+        assert!(clock.publish_confirmed(1, 59_800, 101_200));
+        assert_eq!(clock.epoch(), 1, "the event epoch is adopted, not bumped past");
+        assert_eq!(clock.confirmed_ms(), Some(59_800));
+        assert_eq!(clock.now_ms(101_200), Some(59_800));
+        // The client never bumped on the escape, so later samples still carry
+        // epoch 1 — and keep flowing instead of being rejected forever.
+        assert!(clock.publish_confirmed(1, 60_800, 102_200));
+        assert_eq!(clock.confirmed_ms(), Some(60_800));
+        assert_eq!(clock.now_ms(102_200), Some(60_800));
     }
 
     #[test]
@@ -722,11 +775,11 @@ mod tests {
         clock.on_seek_done(200);
         // A pre-seek sample delivered after seekDone: far from the target, so it
         // cannot masquerade as the new epoch's first sample.
-        assert!(!clock.publish_confirmed(clock.epoch(), 10_050, 300));
+        assert!(!clock.publish_confirmed(2, 10_050, 300));
         assert!(clock.awaiting_anchor());
         assert_eq!(clock.confirmed_ms(), Some(10_000));
         assert_eq!(clock.discarded(), 1);
-        assert!(clock.publish_confirmed(clock.epoch(), 59_800, 400));
+        assert!(clock.publish_confirmed(2, 59_800, 400));
         assert!(!clock.awaiting_anchor());
         assert_eq!(clock.confirmed_ms(), Some(59_800));
     }

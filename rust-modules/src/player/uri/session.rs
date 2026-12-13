@@ -1075,7 +1075,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
 
     fn send_play(&mut self, now_ms: u64) {
         if self.paused {
-            self.clock.bump_epoch();
+            self.clock.bump_generation();
         }
         match self.client.play(now_ms) {
             Ok(_) => {
