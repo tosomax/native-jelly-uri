@@ -57,6 +57,26 @@ Host fixtures validate the MEL bytes against dovi_tool's mode-2 oracle and FEL o
 profile 8. Device playback, mode engagement, seek behavior and throughput require separate
 TV acceptance before this port is called hardware-verified.
 
+**Choosing a player for a Profile 7 file (the TV-player/URI lane).** The feed conversion above
+is only one of two honest homes for a dual-layer file, and which one a play uses is now the
+viewer's explicit, per-profile choice (`Settings → Playback → Dolby Vision`, frozen at the
+resolve beside the TV-player opt-in; the default is the app's player — the behaviour above,
+unchanged for anyone who never touches it):
+
+- **Profile 8 in the library** (converted there, or authored single-layer): Dolby Vision and
+  DTS:X together are available — on the TV's player the demuxer carries the DV layer it can
+  read and the sound path can pass DTS:X; on the feed the picture is Dolby Vision with the
+  DTS core. Converting a Profile 7 file to Profile 8.1 in the library is the way to have both
+  at once.
+- **Profile 7 as it stands**: pick one, because the file cannot give both here. In the app's
+  player the picture is Dolby Vision (converted as above) and the sound is the DTS core only.
+  In the TV's player the picture is the HDR10 base layer and DTS:X can reach a receiver.
+- The loss is named where it happens: the Info gate line on a declined Profile 7 play says
+  Dolby Vision plays in the app's player and the TV player would show HDR10; a live TV play
+  chosen by the policy carries the HDR10 picture note. Profile 8 files are unaffected by the
+  choice — they follow the demuxer/firmware evidence exactly as before.
+  (`docs/uri-engine-plan.md`, "Dolby Vision Profile 7: a choice, not a wall".)
+
 The minimal-feature converter adds 13 registry packages (84 total in both ARM feature
 graphs, up from 71 including subtitle charset support). The package budgets are 87,
 retaining three packages of headroom. These dependencies supply the upstream RPU parser,
