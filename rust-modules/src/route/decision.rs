@@ -9634,6 +9634,64 @@ mod playback_navigation_settings_tests {
         assert!(dv_frozen_tv_player(&ps));
         crate::catalog::session::set_jellyfin_profile(None);
     }
+
+    /// **M1: the freeze is installed by `apply_plan` itself, end to end.**
+    ///
+    /// The persisted TV-player policy goes in under alice, a real plan is
+    /// landed through `test_support::apply_plan` (production `apply_plan`),
+    /// and only then is the setting flipped and the profile switched. The
+    /// landed play must keep the TV-player policy it froze; the next play
+    /// re-prices.
+    ///
+    /// Mutant killed: hard-coding either policy in `apply_plan`'s
+    /// `dv_policy` field (line: `dv_policy: dv_policy_at_resolve()`). The
+    /// hand-assigned freezes above and in `player::uri_route_tests` cannot
+    /// see that mutant — they assign the field themselves, so with
+    /// `AppPlayer` hard-coded every one of them still passed while the TV
+    /// choice was inert on device. The flipped-setting assertion below is
+    /// what keeps this test honest: it proves the live value really moved
+    /// underneath the frozen play.
+    #[test]
+    fn apply_plan_freezes_the_persisted_dv_policy_and_a_later_flip_does_not_move_it() {
+        let mut ps = PlaybackSession::IDLE;
+        let _g = super::test_support::fresh_registry(&mut ps);
+        let session = crate::catalog::session::TempSession::new("dv-policy-apply-plan");
+        crate::catalog::session::set_jellyfin_profile(None);
+        session.watching("dv-freeze-alice");
+        let alice = crate::catalog::session::current_profile_key();
+        assert!(set_dv_policy(DvPolicy::TvPlayer, &alice), "the TV choice persists durably");
+        assert_eq!(dv_policy(), DvPolicy::TvPlayer, "premise: the persisted policy is the TV player's");
+
+        super::test_support::apply_plan(
+            &mut ps,
+            Plan { url: "https://example.invalid/dv-freeze.mkv".into(), ..Default::default() },
+            "rk-dv-freeze",
+        );
+        assert_eq!(ps.dv_policy, DvPolicy::TvPlayer, "apply_plan froze the persisted policy into this play");
+        assert!(dv_frozen_tv_player(&ps));
+        assert_eq!(ps.publication().dv_policy, DvPolicy::TvPlayer, "the screen copy carries the freeze");
+
+        // Flip the setting mid-play and hand the television to bob: the live
+        // answer moves, the frozen play must not.
+        assert!(set_dv_policy(DvPolicy::AppPlayer, &alice), "the flip persists durably");
+        session.watching("dv-freeze-bob");
+        assert_eq!(dv_policy(), DvPolicy::AppPlayer, "premise: the live setting really moved underneath");
+        assert_eq!(ps.dv_policy, DvPolicy::TvPlayer, "a frozen play never re-prices mid-play");
+        assert!(dv_frozen_tv_player(&ps));
+        assert_eq!(ps.publication().dv_policy, DvPolicy::TvPlayer, "the screen copy still carries the freeze");
+
+        // The NEXT play resolves under the new setting/profile: the freeze is
+        // a per-play snapshot of the persisted value, not a constant.
+        let mut next = PlaybackSession::IDLE;
+        super::test_support::apply_plan(
+            &mut next,
+            Plan { url: "https://example.invalid/dv-next.mkv".into(), ..Default::default() },
+            "rk-dv-next",
+        );
+        assert_eq!(next.dv_policy, DvPolicy::AppPlayer, "the next play froze the flipped setting");
+        assert!(!dv_frozen_tv_player(&next));
+        crate::catalog::session::set_jellyfin_profile(None);
+    }
     #[test]
     fn independent_settings_publish_only_after_a_durable_write() {
         let _g = nj_base::testlock::serial();

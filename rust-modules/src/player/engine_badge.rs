@@ -508,6 +508,104 @@ mod tests {
         assert_ne!(decline, note);
     }
 
+    /// A frozen opted-in session carrying `dovi`, with the live mirror the
+    /// production path publishes for the engine actually playing. The DV
+    /// fixtures mirror `player::uri_route_tests`' `p7_dovi`/`p8_dovi`.
+    fn live_dv_session(
+        dovi: crate::metadata::Dovi,
+        tv_player: bool,
+    ) -> crate::route::PlaybackSession {
+        let mut ps = crate::route::PlaybackSession::default();
+        crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv?static=true");
+        crate::route::set_uri_frozen_for_test(&mut ps, true);
+        crate::route::set_dv_policy_frozen_for_test(
+            &mut ps,
+            if tv_player {
+                crate::catalog::session::DvPolicy::TvPlayer
+            } else {
+                crate::catalog::session::DvPolicy::AppPlayer
+            },
+        );
+        assert!(
+            crate::route::set_stream_declaration_for_test(
+                &mut ps,
+                "hevc",
+                "eac3",
+                23.976,
+                dovi,
+                false,
+                nj_platform::devcaps::dv::DvCapability::Supported,
+            ),
+            "premise: the declared stream is installed"
+        );
+        ps
+    }
+
+    /// **M1: the HDR10 note reaches Info through the real `tv_reason_line`
+    /// path, not only through the pure `dv_hdr10_line_for`.**
+    ///
+    /// Mutant killed: deleting (or neutering) the `Which::Uri` branch in
+    /// `tv_reason_line` that calls `dv_hdr10_line_for`. The pure-function
+    /// test above still passes under that mutant, and `tv_reason_line`
+    /// falls through to `decide` — which answers `None` for a live TV play —
+    /// so a policy-chosen Profile 7 play on the TV's player shows the bare
+    /// badge and its HDR10 picture goes unnamed. This test drives the
+    /// production entry point with the live-engine mirror published as
+    /// `observe_video_plane` publishes it, so the deletion fails here.
+    /// The Profile 8 and app-policy controls pin the branch's two
+    /// conditions through the same path.
+    #[test]
+    fn tv_reason_line_names_hdr10_on_a_live_tv_policy_p7_play() {
+        let _serial = nj_base::testlock::serial();
+        let p7 = crate::metadata::Dovi {
+            present: true,
+            profile: 7,
+            bl_compat: 6,
+            el_present: true,
+            bl_present: true,
+            rpu_present: true,
+            ..crate::metadata::Dovi::NONE
+        };
+        let p8 = crate::metadata::Dovi {
+            present: true,
+            profile: 8,
+            bl_compat: 1,
+            bl_present: true,
+            rpu_present: true,
+            ..crate::metadata::Dovi::NONE
+        };
+        let ps = live_dv_session(p7, true);
+        let ps_p8 = live_dv_session(p8, true);
+        let ps_app = live_dv_session(p7, false);
+        assert!(
+            crate::route::uri_frozen_on(&ps) && crate::route::dv_frozen_tv_player(&ps),
+            "premise: opted-in, frozen TV-player policy"
+        );
+        assert!(
+            crate::route::stream_dovi(&ps).converts_to_p81(),
+            "premise: the stream is a convertible Profile 7 file"
+        );
+
+        let previous = crate::player::SHARED.dg_engine_kind.load(std::sync::atomic::Ordering::Relaxed);
+        crate::player::SHARED.dg_engine_kind.store(
+            kind_code(Some(Which::Uri)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert_eq!(live_which(), Some(Which::Uri), "premise: the mirror names a live TV play");
+        let line = tv_reason_line(&ps);
+        let line_p8 = tv_reason_line(&ps_p8);
+        let line_app = tv_reason_line(&ps_app);
+        crate::player::SHARED.dg_engine_kind.store(previous, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            line.as_deref(),
+            Some(nj_platform::i18n::msg::widgets_engine_dv_tv_hdr10()),
+            "a live policy-chosen P7 TV play names its HDR10 picture in Info"
+        );
+        assert_eq!(line_p8, None, "Profile 8 on the TV shows Dolby Vision: no note, through the same path");
+        assert_eq!(line_app, None, "the app policy never reaches a live TV play with this file");
+    }
+
     #[test]
     fn an_idle_session_with_the_switch_off_has_no_reason_line() {
         let ps = crate::route::PlaybackSession::IDLE;
