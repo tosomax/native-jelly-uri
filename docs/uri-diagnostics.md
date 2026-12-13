@@ -78,12 +78,14 @@ change and the tests of §11 — never ad hoc at a call site.
 | `rung` | `named anon` | registration ladder |
 | `out` (T15) | `earc optical tv unknown` | sound-output **class**; `rust-modules/platform/src/webos/sound_output.rs` reads `getSoundOutput` (reuse per plan §v2#4) |
 
-`patch-not-detected` is **not** a decline reason (R3: the switch stays available). It is the
-`basis=patch=n` field of T15 plus the Settings line the plan promises (`dts_restore: detected /
-not detected`, R3). The code today logs the devcaps probe itself
-(`devcaps: dts_restore_plus is active (adecswitch in gstcool.conf); …`,
-`rust-modules/platform/src/devcaps.rs`) — the `audio:`/Settings line is what the plan adds; this
-document assumes that plan line, not a different spelling.
+`patch-not-detected` is **not** a decline reason (R3: the switch stays available) and **not** an
+Info line. It is only the `basis=patch=n` field of T15. **TODO (R3, not implemented):** no
+localized explanatory Settings sentence for the not-detected case exists in any locale today;
+the TV-player picker's detail appends only the bare `audio: dts_restore detected=yes/no` fact.
+Do not document a fuller promise ("the TV will do what it always did") as shown anywhere — that
+sentence is in no catalog, and without a working patch a DTS track in the TV player can play
+silently. The detection fact itself is the devcaps probe (`adecswitch > 0` in the gstcool.conf
+ranks, `rust-modules/platform/src/devcaps.rs`).
 
 ---
 
@@ -278,7 +280,7 @@ Token → user phrase (the tests in §11 require this table to stay in sync; phr
 | `not-opted-in` | (no line — normal behaviour) |
 | `pipeline-drops-dts` | "This TV doesn't accept DTS. The app will play it instead." |
 | `dts-support-unknown` | Info only (v5 D5 declines on Unknown; outcome identical to feed): "The app couldn't confirm this TV passes DTS through. The app will play it instead." |
-| `patch=n` (Settings, R3) | "DTS restore: not detected — the TV will do what it always did." |
+| `patch=n` (Settings, R3) | **TODO — not implemented:** no localized Settings sentence exists. The TV-player picker detail appends only bare `audio: dts_restore detected=yes/no`; there is no "not detected — the TV will do what it always did" line in any locale, and without a working patch a DTS track can play silently in the TV player (the switch copy says so). |
 | `firmware-unproven` | Info only: "This TV software hasn't been tested with the TV's player." |
 | `origin-untrusted` | Settings only (R8): "The server address can't be trusted by the TV's player." |
 | `dolby-vision` | Info only: "This Dolby Vision file plays in the app." |

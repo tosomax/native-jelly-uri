@@ -53,9 +53,11 @@ A TV that had the earlier single *Lossless audio to receiver* setting on starts 
 **HBR on rooted TVs.** Full-rate DTS-HD MA, DTS:X and TrueHD/Atmos need the TV's HDMI eARC link in
 its 8-channel high-bitrate mode, which LG does not open to apps. On a rooted TV the `earc_route`
 kernel module from [dts_restore_plus](https://github.com/josippapez/dts_restore_plus) can. Native
-Jelly does not install kernel modules itself: it uses HBR automatically whenever a package on the TV
-provides the module's `/dev/earc_route` lease node in Native Jelly's sandbox, and behaves exactly as
-without HBR when none does.
+Jelly does not *include* the kernel module in the app: it uses HBR automatically whenever a package
+on the TV provides the module's `/dev/earc_route` lease node in Native Jelly's sandbox (the node is
+checked against the kernel's `earc_route` device before it is leased), and behaves exactly as
+without HBR when none does. On a rooted webOS 6 TV it can also download and install the module on
+request — the next paragraph.
 
 On a rooted webOS 6 TV (kernel 4.4, Homebrew Channel) there are two ways to install it, both opt-in:
 
