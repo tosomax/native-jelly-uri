@@ -2534,7 +2534,15 @@ fn teardown_uri(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter:
     // reset at the tail of a real stop clears the clocks — the feed teardown
     // reads both facts at the same point.
     let presented = SHARED.seen_frame.load(Ordering::Relaxed);
-    let final_pos_ns = SHARED.playpos_ns.load(Ordering::Relaxed);
+    // The scrobble reports the confirmed sample, never the interpolated
+    // display (which runs ahead between samples and freezes at stale spots);
+    // with no sample yet the display is the only answer there is.
+    let report_pos_ns = SHARED.report_pos_ns.load(Ordering::Relaxed);
+    let final_pos_ns = if report_pos_ns > 0 {
+        report_pos_ns
+    } else {
+        SHARED.playpos_ns.load(Ordering::Relaxed)
+    };
     let dur = SHARED.duration_ns.load(Ordering::Relaxed);
     let released = super::uri_route::poll_uri_release(&mut session, pa.mt(), now_ms);
     let report_th = super::uri_route::take_reporter(&mut glue);

@@ -292,6 +292,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.state
     }
 
+    /// The attempt number the closed diag vocabulary stamps this play with.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -1941,6 +1946,35 @@ mod tests {
         assert!(
             effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { position_ms: Some(4_000) })),
             "prepare targets confirmed (5000) minus PRE_ROLL (1000): {effects:?}"
+        );
+    }
+
+    /// T15 is emitted once per play, immediately after the audio selection
+    /// confirms — the expectation line a track decline is diagnosed against.
+    #[test]
+    fn expectation_is_emitted_at_the_first_confirmed_selection() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(3), None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":3,"codec":"DTS","channels":6,"mediaId":"m1"}}"#,
+        );
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        tick(&mut session, 100);
+        assert_eq!(session.selected_audio(), Some(3), "premise: selection confirmed");
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("expectation audio=dts basis=patch=y,edid=n,out=earc"),
+            "the T15 line missing from the log tail: {tail:?}"
         );
     }
 

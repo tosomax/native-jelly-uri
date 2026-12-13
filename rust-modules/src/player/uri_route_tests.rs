@@ -168,6 +168,22 @@ fn reset_shared() {
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
+/// The event-log length now, so a test can read only the lines it emits (the
+/// pattern the auth discovery tests use; tests hold the serial lock).
+fn eventlog_len() -> u64 {
+    std::fs::metadata(nj_base::eventlog::events_log())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn eventlog_tail_from(before: u64) -> String {
+    std::fs::read(nj_base::eventlog::events_log())
+        .ok()
+        .filter(|b| b.len() as u64 >= before)
+        .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+        .unwrap_or_default()
+}
+
 fn begun(duration_ns: i64, log: Option<Log>) -> TestSession {
     begun_with_resume(duration_ns, None, log)
 }
@@ -607,8 +623,11 @@ fn unsupported_bitmap_subtitle_still_declines() {
     );
 }
 
-/// A sidecar keeps its existing behaviour exactly: the preparer touches nothing
-/// (the sidecar's own async fetch and renderer are the feed path's, unchanged).
+/// A sidecar whose fetch has not failed keeps its existing behaviour exactly:
+/// the preparer touches nothing (the sidecar's own async fetch and renderer
+/// are the feed path's, unchanged). A failed fetch is the one exception — it
+/// declines/hands off instead of vanishing (see
+/// `sidecar_fetch_failure_hands_off_to_the_feed`).
 #[test]
 fn sidecar_unchanged() {
     let _serial = nj_base::testlock::serial();
@@ -623,7 +642,7 @@ fn sidecar_unchanged() {
         &ps,
         recording_fetch(calls.clone(), None),
     );
-    assert_eq!(prepared, Ok(()), "a sidecar never declines this lane");
+    assert_eq!(prepared, Ok(()), "a sidecar with no failed fetch never declines this lane");
     assert!(calls.borrow().is_empty(), "and never fetches on the embedded path");
     super::sidecar::reset();
 }
@@ -814,6 +833,129 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     assert!(
         !dup.client_mut().transport().sent[before..].iter().any(|(_, m, _)| m == "selectTrack"),
         "an ambiguous switch sends nothing and reloads nothing"
+    );
+}
+
+/// A mapping refusal speaks in the closed T6 vocabulary on the event log —
+/// `map declined reason=…` is how a track-pick decline is diagnosable without
+/// reading the code (it was previously never emitted at all).
+#[test]
+fn a_map_refusal_emits_t6() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut dup, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut dup,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut dup, &mut glue, 30);
+    let attempt = dup.attempt();
+    let before = eventlog_len();
+    assert_eq!(switch_audio_uri(&ps, &mut dup, 1, 100), Err(TrackMapError::Ambiguous));
+    let tail = eventlog_tail_from(before);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=ambiguous")),
+        "the T6 line missing from the log tail: {tail:?}"
+    );
+}
+
+/// The T15 basis is gathered from measured facts only: the patch marker and
+/// the sound output's class. EDID stays unclaimed (`edid=n`) until a measured
+/// signal exists — the serializer refuses to print otherwise.
+#[test]
+fn expectation_basis_reads_patch_and_sound_output() {
+    use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut, UriDiag};
+    let basis = |label: &str, patch: bool| super::uri_route::expectation_basis_for(label, patch);
+    assert_eq!(
+        basis("external_arc_sound_alive", true),
+        ExpectationBasis { patch: true, edid_dts: false, out: SoundOut::Earc }
+    );
+    assert_eq!(
+        basis("external_optical", false),
+        ExpectationBasis { patch: false, edid_dts: false, out: SoundOut::Optical }
+    );
+    assert_eq!(basis("tv_speaker", false).out, SoundOut::Tv);
+    assert_eq!(basis("unknown", false).out, SoundOut::Unknown);
+    assert_eq!(basis("", false).out, SoundOut::Unknown);
+    let line = UriDiag::Expectation {
+        attempt: 1,
+        audio: "dts",
+        basis: basis("external_arc", true),
+    }
+    .serialize();
+    assert_eq!(line, "uri#1: expectation audio=dts basis=patch=y,edid=n,out=earc");
+}
+
+/// A selected sidecar whose fetch fails during a URI play must not vanish
+/// silently: the play hands off to the feed at the confirmed position. A
+/// failure already known before the play declines it at the choice point.
+#[test]
+fn sidecar_fetch_failure_hands_off_to_the_feed() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+
+    // Known before the play: the preparer declines, the feed arm takes it.
+    let mut pre = embedded_sub_session(4, "srt");
+    crate::route::commit_subtitle_selection(&mut pre, -1, 9, false);
+    assert!(crate::route::subtitle_is_sidecar(&pre), "premise: the pick is a sidecar");
+    super::sidecar::fail_selection_for_test(9);
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_with(
+            &pre,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), None),
+        ),
+        Err(super::uri_route::SubtitleDecline::FetchFailed),
+        "a known-failed sidecar fetch declines the URI play before it starts"
+    );
+
+    // Fails during the play: the pump stops the play into its one handoff.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::commit_subtitle_selection(&mut ps, -1, 9, false);
+    assert!(crate::route::subtitle_is_sidecar(&ps));
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the stop is sent this frame");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, "subtitle-unobtainable");
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+        }
+        _ => panic!("expected the handoff to the feed"),
+    }
+    super::sidecar::reset();
+}
+
+/// The URI seek landing commits the route's user-seek epoch (F7): afterwards
+/// there is nothing left for a post-handoff claim to adopt as a stale target.
+#[test]
+fn uri_seek_landing_commits_the_user_seek() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::player::request_seek(30_000_000_000);
+    pump(&mut ps, &mut session, &mut glue, 100);
+    assert_eq!(session.state(), SessionState::Seeking, "premise: seek in flight");
+    let seek = session.client_mut().transport().request_of("seek");
+    session
+        .client_mut()
+        .transport()
+        .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":29500}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.state(), SessionState::Playing, "seek landed");
+    assert!(
+        !crate::route::commit_user_seek(),
+        "the landing already committed the seek: no stale pending target remains"
     );
 }
 

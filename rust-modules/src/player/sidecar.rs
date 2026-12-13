@@ -208,6 +208,36 @@ pub(crate) fn selected() -> bool {
     state().want.is_some()
 }
 
+/// Has the selected sidecar's fetch (or decode) failed? True only for the
+/// CURRENT selection: a failure recorded for a superseded pick says nothing
+/// about this one. The URI lane reads it to hand a silently-subtitle-less play
+/// off to the feed instead of letting the subtitle simply never appear.
+pub(crate) fn selection_failed() -> bool {
+    let st = state();
+    let Some(want) = &st.want else {
+        return false;
+    };
+    matches!(&st.failed, Some((source, _, _)) if source == want)
+}
+
+/// Mark `stream_id` as the selected sidecar with its fetch already failed —
+/// for tests of the failure readers above, which never draw a cue.
+#[cfg(test)]
+pub(crate) fn fail_selection_for_test(stream_id: i64) {
+    let mut st = state();
+    st.generation = st.generation.wrapping_add(1);
+    st.pending = None;
+    let selection = Selection {
+        server: crate::catalog::ServerId::UNSET,
+        stream_id,
+        key: String::new(),
+        codec: String::new(),
+    };
+    st.want = Some(selection.clone());
+    st.loaded = None;
+    st.failed = Some((selection, Failure::Fetch, Instant::now()));
+}
+
 /// Mark `stream_id` as the selected sidecar without fetching anything — for tests of what the
 /// selection KIND decides (the timing offset's range), which never draw a cue.
 #[cfg(test)]

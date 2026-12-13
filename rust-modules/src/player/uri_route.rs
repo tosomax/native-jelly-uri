@@ -46,6 +46,7 @@
 //! reason, and the feed's demuxer-drawn bitmap path shows them instead.
 
 use nj_base::task::MainThread;
+use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut};
 use nj_platform::tv::uri::{
     DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow, UriMedia,
 };
@@ -287,9 +288,13 @@ fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
 /// fall through to the feed arm, where the demuxer delivers the track —
 /// silent subtitle loss is never acceptable (plan v2 §7).
 ///
-/// No subtitle selected and a sidecar selected are both `Ok` untouched: Off
-/// needs no cues, and a sidecar is already drawn by this app from its own file
-/// (its async fetch predates this lane and keeps its behaviour).
+/// No subtitle selected is `Ok` untouched (Off needs no cues). A selected
+/// sidecar is drawn by this app from its own file, whose async fetch predates
+/// this lane and keeps its behaviour — with one guard: a fetch already known
+/// to have failed declines here (`FetchFailed`, the feed draws its failure
+/// notice instead), and a fetch that fails *during* the URI play hands the
+/// play off to the feed from the pump (see
+/// `check_sidecar_subtitle_failure`) rather than vanishing silently.
 pub(crate) fn prepare_uri_subtitles(ps: &crate::route::PlaybackSession) -> Result<(), SubtitleDecline> {
     prepare_uri_subtitles_with(ps, |key, codec| {
         crate::catalog::client_for(crate::route::cur_sid(ps))
@@ -304,8 +309,15 @@ pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
     fetch: F,
 ) -> Result<(), SubtitleDecline> {
     let sid = crate::route::cur_sub_sid(ps);
-    if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+    if sid == 0 {
         return Ok(());
+    }
+    if crate::route::subtitle_is_sidecar(ps) {
+        return if super::sidecar::selection_failed() {
+            Err(SubtitleDecline::FetchFailed)
+        } else {
+            Ok(())
+        };
     }
     let Some(stream) = uri_subtitle_stream(ps) else {
         return Err(SubtitleDecline::Unobtainable);
@@ -400,6 +412,36 @@ pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoic
     }
 }
 
+/// The T15 expectation basis for one play, from the two facts measured at play
+/// start: the dts_restore patch marker and the set's current sound output.
+/// `edid_dts` stays false — no measured EDID signal exists, and the serializer
+/// prints `edid=n` until one does; an unmeasured `y` must never be claimed.
+pub(crate) fn expectation_basis_for(out_label: &str, patch: bool) -> ExpectationBasis {
+    let out = if out_label.is_empty() || out_label == "unknown" {
+        SoundOut::Unknown
+    } else if out_label.starts_with("external_arc") {
+        SoundOut::Earc
+    } else if out_label.starts_with("external_optical") {
+        SoundOut::Optical
+    } else {
+        SoundOut::Tv
+    };
+    ExpectationBasis {
+        patch,
+        edid_dts: false,
+        out,
+    }
+}
+
+/// [`expectation_basis_for`] over the live facts: the patch marker the boot
+/// probe detected and the sound output as last read by the port.
+fn expectation_basis() -> ExpectationBasis {
+    expectation_basis_for(
+        nj_platform::devcaps::sound_output::latest().label(),
+        nj_platform::devcaps::dts_restore_detected(),
+    )
+}
+
 /// Start a URI play in place of the feed load. The caller (`start_bufferfeed_inner`)
 /// has already prepared the route transaction; this claims the attempt exactly as
 /// the feed arm does, consumes a resume armed by `resume_at` as the startup seek,
@@ -444,7 +486,10 @@ pub(crate) fn start_uri_inner(
     // the session's verified select path (`settle_startup_audio`); a mapping that
     // cannot be forced stops the play into its one handoff.
     // Track COUNTS are 0 for the same reason (no stream list rides the session) —
-    // they feed only the T2 open diagnostic anchor, never a decision.
+    // they feed only the T2 open diagnostic anchor, never a decision. The T15
+    // expectation basis, by contrast, is gathered here from facts that exist at
+    // play start (without it the session can never emit T15): the session
+    // stamps it once, immediately after the audio selection confirms.
     session.begin(
         url,
         &nj_base::paths::app_id(),
@@ -455,7 +500,7 @@ pub(crate) fn start_uri_inner(
         &video,
         0,
         0,
-        None,
+        Some(expectation_basis()),
         uri_now_ms(),
     );
     let mut glue = UriGlue::default();
@@ -566,6 +611,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     service_route_claim(ps, u, now_ms);
     consume_seek(u, glue, now_ms);
     settle_startup_audio(ps, u, glue, now_ms);
+    check_sidecar_subtitle_failure(ps, u, glue, now_ms);
     publish_state(u);
     UriPumpOutcome::Live
 }
@@ -599,6 +645,10 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
         && !u.clock().awaiting_anchor()
     {
         glue.seek_in_flight = false;
+        // The landing commits the user's seek in the route epoch too (as the
+        // feed pump does at the same point): without it a claim after a
+        // handoff could still adopt this seek's stale target.
+        crate::route::commit_user_seek();
         super::report_now();
     }
     let target_ns = TX.seek_to_ns.load(Relaxed);
@@ -673,6 +723,34 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
     }
 }
 
+/// If the selected subtitle is a sidecar whose async fetch has failed during
+/// this URI play, hand the play off to the feed: on the feed the failure is
+/// the app's familiar on-screen notice (and a repick refetches), while on URI
+/// it would simply never appear — a picked subtitle silently showing nothing
+/// is indistinguishable from a quiet film. The stop-shaped handoff (the
+/// glue's `handoff_reason`, consumed when the release settles) carries the
+/// closed `subtitle-unobtainable` reason; no second stop is issued once one
+/// is already pending.
+fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    if glue.handoff_reason.is_some() {
+        return;
+    }
+    if !crate::route::subtitle_is_sidecar(ps) || !super::sidecar::selection_failed() {
+        return;
+    }
+    super::log(&format!(
+        "player: TV-player play handed off to the feed, selected sidecar subtitle fetch failed ({})",
+        RuntimeReason::SubtitleUnobtainable.wire()
+    ));
+    glue.handoff_reason = Some("subtitle-unobtainable");
+    u.stop(now_ms);
+}
+
 /// A claimed user route action during a URI play. Only the native-audio switch is
 /// this play's to honour (it maps + selects in place, no reload); every other
 /// route change is the feed's machinery and is rejected, leaving the URI play
@@ -719,11 +797,31 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
     }
 }
 
+/// Emit the closed T6 decline line for a mapping refusal — the diagnostic that
+/// says *why* a track pick could not be forced without reading the code
+/// (`uri#N: map declined tracks=<n> reason=…`, no free text anywhere).
+fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
+    u: &UriSession<T, W>,
+    tracks: u32,
+    error: TrackMapError,
+) {
+    nj_platform::tv::uri::diag::UriDiag::Map {
+        attempt: u.attempt(),
+        ok: false,
+        tracks,
+        order: None,
+        reason: Some(error.as_log_reason()),
+        dup: None,
+    }
+    .emit();
+}
+
 /// Map a container audio ordinal to its service index and select it, verified by
 /// the session (`audioInfo` agreement / attributed `trackSelected`). The mapping
 /// input is the service's own `sourceInfo` track list — the container-side facts
 /// the load itself reported — against its `audioInfo` list. `Err` is a mapping
-/// refusal (`Ambiguous` for duplicate descriptors, never a guessed order).
+/// refusal (`Ambiguous` for duplicate descriptors, never a guessed order), and
+/// every refusal emits its T6 line before returning.
 pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     _ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -733,6 +831,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     let service = u.tracks().to_vec();
     let source = u.source_tracks().to_vec();
     if service.is_empty() || source.is_empty() {
+        emit_map_declined(u, service.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
     }
     let container: Vec<ContainerTrack> = source
@@ -746,8 +845,15 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
             lang: t.lang.clone(),
         })
         .collect();
-    let map = tracks::map_tracks(&container, &service)?;
+    let map = match tracks::map_tracks(&container, &service) {
+        Ok(map) => map,
+        Err(error) => {
+            emit_map_declined(u, container.len() as u32, error);
+            return Err(error);
+        }
+    };
     let Some(&target) = map.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) else {
+        emit_map_declined(u, container.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
     };
     if service.iter().any(|t| t.index == target && t.selected) {
