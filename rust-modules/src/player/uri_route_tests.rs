@@ -395,21 +395,189 @@ fn no_second_uri_offer_after_a_handoff() {
     );
 }
 
+const SUB_ITEM: &str = "0123456789abcdef0123456789abcdef";
+const SUB_SOURCE: &str = "fedcba9876543210fedcba9876543210";
+
+/// A session whose selected EMBEDDED subtitle is `index`/`codec`, on a direct-play
+/// URL naming the item and media source the subtitle endpoint is built from.
+fn embedded_sub_session(index: i64, codec: &str) -> crate::route::PlaybackSession {
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_url(
+        &mut ps,
+        &format!(
+            "http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"
+        ),
+    );
+    crate::route::set_uri_frozen_for_test(&mut ps, true);
+    // track_id(index) = index + 1, the session's subtitle identity space.
+    crate::route::set_carried_subtitle_for_test(&mut ps, index + 1, index, codec);
+    ps
+}
+
+fn recording_fetch(
+    calls: Rc<RefCell<Vec<(String, String)>>>,
+    body: Option<Vec<u8>>,
+) -> impl Fn(&str, &str) -> Option<Vec<u8>> {
+    move |key: &str, codec: &str| {
+        calls.borrow_mut().push((key.to_string(), codec.to_string()));
+        body.clone()
+    }
+}
+
+fn installed_sidecar_script() -> String {
+    let source = super::sidecar::ass_source(false).expect("subtitle installed with the renderer");
+    match &source.content {
+        super::ass::Content::Script { bytes, .. } => String::from_utf8(bytes.to_vec()).unwrap(),
+        _ => panic!("the installed whole-file source is a script"),
+    }
+}
+
+/// The owner's case: a DTS:X file whose selected subtitle is embedded. The plan is
+/// built from the session's carried facts, the planned server key is fetched before
+/// the play, and the cues are installed with the app renderer — no decline.
 #[test]
-fn unobtainable_subtitle_declines_before_play() {
+fn embedded_text_subtitle_plays_on_uri() {
     let _serial = nj_base::testlock::serial();
     reset_shared();
-    let mut ps = crate::route::PlaybackSession::default();
-    assert!(!super::uri_route::subtitle_unobtainable(&ps), "no subtitle selected");
-    crate::route::set_subtitle(&mut ps, 7);
-    assert!(
-        super::uri_route::subtitle_unobtainable(&ps),
-        "a selected embedded subtitle has no plannable cue source on this session"
+    super::sidecar::reset();
+
+    // SRT source: asked of the server as Stream.srt, converted by the text path.
+    let ps = embedded_sub_session(4, "srt");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello URI\n\n2\n00:00:05,000 --> 00:00:07,000\nSecond cue\n";
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
     );
-    // And the choice therefore never reaches Uri on the subtitle's account.
-    crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv");
-    crate::route::set_uri_frozen_for_test(&mut ps, true);
-    assert_eq!(choose_backend(&ps), BackendChoice::Feed);
+    assert_eq!(prepared, Ok(()), "the embedded text track is obtainable before play");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the fetch rides the plan's server key for the embedded index"
+    );
+    assert!(super::sidecar::selected());
+    let script = installed_sidecar_script();
+    assert!(script.contains("Hello URI"), "cue delivered to the renderer: {script}");
+    assert!(script.contains("Second cue"), "every cue, not just the first: {script}");
+    assert!(
+        super::uri_route::SubtitleDecline::FetchFailed.log_line().contains("subtitle-unobtainable"),
+        "premise: the decline vocabulary is the closed runtime token"
+    );
+
+    // ASS source: asked as Stream.ass and RETAINED authored (libass styling intact),
+    // not flattened to plain text.
+    super::sidecar::reset();
+    let ps = embedded_sub_session(2, "ass");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let ass = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(300,100)}Signed\n";
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(ass.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/2/0/Stream.ass"), "ass".to_string())]
+    );
+    let script = installed_sidecar_script();
+    assert!(script.contains("{\\pos(300,100)}Signed"), "authored ASS kept whole: {script}");
+    super::sidecar::reset();
+}
+
+/// A bitmap track is planned by `cues::plan` but deliberately not carried by this
+/// lane today: it declines with its dedicated reason, without fetching, and the
+/// feed's demuxer-decoded bitmap path draws it instead.
+#[test]
+fn unsupported_bitmap_subtitle_still_declines() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let ps = embedded_sub_session(5, "pgs");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(b"not fetched".to_vec())),
+    );
+    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::BitmapUnsupported));
+    assert!(calls.borrow().is_empty(), "a bitmap track is never fetched for a play that declines");
+    assert!(!super::sidecar::selected(), "nothing installed beside the feed's own track");
+    assert!(
+        super::uri_route::SubtitleDecline::BitmapUnsupported
+            .log_line()
+            .contains("subtitle-unobtainable"),
+        "the dedicated decline still rides the closed runtime vocabulary"
+    );
+}
+
+/// A sidecar keeps its existing behaviour exactly: the preparer touches nothing
+/// (the sidecar's own async fetch and renderer are the feed path's, unchanged).
+#[test]
+fn sidecar_unchanged() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let mut ps = embedded_sub_session(4, "srt");
+    // Commit an external pick: stream id set, sidecar flag set, embedded facts dropped.
+    crate::route::commit_subtitle_selection(&mut ps, -1, 9, false);
+    assert!(crate::route::subtitle_is_sidecar(&ps), "premise: the pick is a sidecar");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), None),
+    );
+    assert_eq!(prepared, Ok(()), "a sidecar never declines this lane");
+    assert!(calls.borrow().is_empty(), "and never fetches on the embedded path");
+    super::sidecar::reset();
+}
+
+/// Subs Off: the preparer is a no-op and the play is exactly what it was.
+#[test]
+fn no_subtitle_unchanged() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let ps = crate::route::PlaybackSession::default();
+    assert_eq!(crate::route::cur_sub_sid(&ps), 0, "premise: no subtitle selected");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), None),
+    );
+    assert_eq!(prepared, Ok(()));
+    assert!(calls.borrow().is_empty());
+}
+
+/// A fetch that fails BEFORE the play declines the play at the choice point (the
+/// engine falls through to the feed arm on this error): nothing is installed, so
+/// the feed draws its own track and no post-play fetch exists to fail silently.
+#[test]
+fn fetch_failure_hands_off_before_play() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let ps = embedded_sub_session(4, "srt");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), None),
+    );
+    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::FetchFailed));
+    assert_eq!(calls.borrow().len(), 1, "the planned key was attempted exactly once");
+    assert!(super::sidecar::ass_source(false).is_none(), "no partial install survives the decline");
+    assert!(!super::sidecar::selected(), "no selection shadows the feed's embedded track");
+
+    // An undecodable body (a server error page in subtitle clothing) declines the
+    // same way: known before play, never a silent subtitle-less URI play.
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(
+            Rc::new(RefCell::new(Vec::new())),
+            Some(b"<html><body>not a subtitle</body></html>".to_vec()),
+        ),
+    );
+    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::FetchFailed));
+    assert!(super::sidecar::ass_source(false).is_none());
+    super::sidecar::reset();
 }
 
 #[test]
