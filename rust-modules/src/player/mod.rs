@@ -576,6 +576,8 @@ pub(crate) fn observe_video_plane(
 ) -> Option<bool> {
     // The URI arm publishes the same bit (plan v6 E1): its window is live once the
     // session created it, and clearing the slot (stop/handoff) turns it off again —
+    // except while the release is parked, when the emptied slot's window is still
+    // live (`PlayerAdapter::uri_surface_bound` follows the window, not the slot) —
     // without this the app surface stayed opaque over a URI picture: HUD on black,
     // audio and clock perfect, no log line anywhere.
     // The badge mirror (R1), from the same adapter read on the same frame: the
@@ -583,8 +585,7 @@ pub(crate) fn observe_video_plane(
     // the HUD badge reads it, playback never branches on it (see `Shared`'s
     // diagnostics-mirror block and `engine_badge`'s module doc).
     SHARED.dg_engine_kind.store(engine_badge::kind_code(pa.which()), Relaxed);
-    let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage))
-        || pa.uri().is_some_and(|u| uri_route::surface_bound(u));
+    let bound = pa.engine().is_some_and(|e| acb_playstate_ready(e.stage)) || pa.uri_surface_bound();
     pl.set_video_plane_bound(bound)
 }
 

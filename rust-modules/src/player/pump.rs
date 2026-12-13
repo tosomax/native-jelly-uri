@@ -1012,11 +1012,12 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // after the borrows end and the adapter is this function's again.
     if pa.is_uri() {
         // The T13 latch's sequence before this frame's poll: the precise runtime
-        // reason is settled into the diag latch during the poll, and the pump
-        // outcome below carries only a coarse string. A changed sequence after
-        // the poll proves the latch now names THIS handoff; an unchanged one
-        // (the glue-forced "track-map" stop emits no T13) must fall back to the
-        // outcome's own mapping, never to a previous play's latched reason.
+        // reason is settled into the diag latch during the poll. A changed
+        // sequence after the poll proves the latch now names THIS handoff; an
+        // unchanged one (a glue-forced stop — a startup track-map decline, a
+        // sidecar subtitle failure — emits no T13) must fall back to the
+        // outcome's own typed reason, never to a previous play's latched reason
+        // and never to a coarse token that reads as a service error.
         let handed_off_seq = nj_platform::tv::uri::last_handed_off_seq();
         let outcome = {
             let (u, glue, mt) = match pa.pump_arm() {
@@ -1031,7 +1032,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             // and only this copy (gated by `route::uri_spent`) can name it.
             let wire = match nj_platform::tv::uri::last_handed_off() {
                 Some((seq, latched)) if seq != handed_off_seq => latched.wire(),
-                _ => nj_platform::tv::uri::handoff_reason(reason).wire(),
+                _ => reason.wire(),
             };
             super::engine_badge::note_runtime_wire(wire);
             super::uri_route::run_handoff(ps, pa, position_ms, reason);

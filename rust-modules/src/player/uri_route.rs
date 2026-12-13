@@ -46,7 +46,7 @@
 //! reason, and the feed's demuxer-drawn bitmap path shows them instead.
 
 use nj_base::task::MainThread;
-use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut};
+use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut, handoff_reason};
 use nj_platform::tv::uri::{
     DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow, UriMedia,
 };
@@ -100,9 +100,12 @@ pub(crate) struct UriGlue {
     /// The startup audio choice has been settled (sent, already-selected, or the
     /// server default stands). Verification after a send is the session's.
     startup_audio_done: bool,
-    /// A stop was requested BY THE GLUE (startup mapping refused) so the release
-    /// that follows is a handoff, not a user stop. Consumed once.
-    handoff_reason: Option<&'static str>,
+    /// A stop was requested BY THE GLUE (startup mapping refused, sidecar
+    /// subtitle failed) so the release that follows is a handoff, not a user
+    /// stop. The PRECISE typed reason rides here (a track-map decline keeps
+    /// which of ambiguous / count-mismatch / no-match it was) — a coarse
+    /// token fell back to `service-error` on the Info line. Consumed once.
+    handoff_reason: Option<RuntimeReason>,
     /// The terminal `HandedOff` state was already surfaced as an outcome: the
     /// state persists in the session, so without this latch the pump would run
     /// the handoff (a reload) on every frame until the caller clears the slot.
@@ -123,6 +126,33 @@ pub(crate) struct UriGlue {
 /// is not up yet must not make the app surface transparent over black.
 pub(crate) fn surface_bound<T: UriMedia, W: ExportedWindow>(u: &UriSession<T, W>) -> bool {
     u.window_live()
+}
+
+/// The engine a PARKED URI release still projects: `Uri` while the parked
+/// session exists, `None` once it has been taken after its settle. Teardown
+/// empties the live slot before the bus release confirms, but the parked
+/// session's window is still live in that interval (destroyed only inside the
+/// settle), so the badge must keep naming the TV player until the settle —
+/// answering `None` for an empty slot took the badge away over a live
+/// picture. Generic over the session's transport/window so the host tests
+/// can drive it with the scripted fake; the production caller is
+/// `PlayerAdapter::which`.
+pub(crate) fn parked_which<T: UriMedia, W: ExportedWindow>(
+    parked: Option<&UriSession<T, W>>,
+) -> Option<Which> {
+    parked.map(|_| Which::Uri)
+}
+
+/// Whether ANY URI session that still owns the panel has a live window: the
+/// live session's, or a parked release's while its settle is still owed and
+/// its window not yet destroyed. The opaque-surface bit follows the window,
+/// not the slot it was emptied from. Generic for the same reason as
+/// [`parked_which`]; the production caller is `PlayerAdapter::uri_surface_bound`.
+pub(crate) fn uri_surface_bound<T: UriMedia, W: ExportedWindow>(
+    live: Option<&UriSession<T, W>>,
+    parked: Option<&UriSession<T, W>>,
+) -> bool {
+    live.is_some_and(surface_bound) || parked.is_some_and(surface_bound)
 }
 
 /// Process-monotonic milliseconds for every URI deadline: one clock for `begin`,
@@ -545,7 +575,9 @@ pub(crate) enum UriPumpOutcome {
     Ended,
     HandedOff {
         position_ms: Option<u64>,
-        reason: &'static str,
+        /// The precise typed reason: the glue's own for a stop-shaped handoff
+        /// (which emits no T13), the session effect's mapped reason otherwise.
+        reason: RuntimeReason,
     },
 }
 
@@ -590,6 +622,13 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
             _ => None,
         })
         .flatten();
+    // The session effect's internal reason token, mapped onto the closed
+    // runtime table the same way the T13 line mapped it — the precise reason
+    // a session-shaped handoff carries when no fresh latch is read instead.
+    let effect_reason = effects.iter().find_map(|e| match e {
+        UriEffect::HandedOff { reason, .. } => Some(handoff_reason(reason)),
+        _ => None,
+    });
     // The display clock (interpolated, frozen on pause/buffer/seek) is what the
     // HUD and the subtitle renderer read; the confirmed sample is what Jellyfin is
     // reported. Two fields, two writers' contracts (plan v5 D2) — never crossed.
@@ -608,7 +647,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
             glue.handoff_reported = true;
             return UriPumpOutcome::HandedOff {
                 position_ms: handoff_position(u, effect_position),
-                reason: "handoff",
+                reason: effect_reason.unwrap_or(RuntimeReason::ServiceError),
             };
         }
         SessionState::Released => {
@@ -730,7 +769,9 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
                 e.as_log_reason().wire()
             ));
             if glue.handoff_reason.is_none() {
-                glue.handoff_reason = Some("track-map");
+                // The precise reason, not a coarse "track-map": the Info line
+                // must say ambiguous / count-mismatch / no-match, as T6 did.
+                glue.handoff_reason = Some(e.as_runtime_reason());
                 u.stop(now_ms);
             }
         }
@@ -761,7 +802,7 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
         "player: TV-player play handed off to the feed, selected sidecar subtitle fetch failed ({})",
         RuntimeReason::SubtitleUnobtainable.wire()
     ));
-    glue.handoff_reason = Some("subtitle-unobtainable");
+    glue.handoff_reason = Some(RuntimeReason::SubtitleUnobtainable);
     u.stop(now_ms);
 }
 
@@ -889,13 +930,14 @@ pub(crate) fn run_handoff(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut PlayerAdapter,
     position_ms: Option<u64>,
-    reason: &'static str,
+    reason: RuntimeReason,
 ) {
     crate::route::mark_uri_spent(ps);
     let pos_ns = position_ms.map_or(0, |ms| (ms.min(i64::MAX as u64 / 1_000_000) * 1_000_000) as i64);
     super::log(&format!(
-        "player: TV-player play handed off to the feed at {}s ({reason})",
-        pos_ns / 1_000_000_000
+        "player: TV-player play handed off to the feed at {}s ({})",
+        pos_ns / 1_000_000_000,
+        reason.wire()
     ));
     // Reload teardown on the (already released) URI slot: stop is a no-op there,
     // the window is already destroyed by the session's settle, and the slot comes
