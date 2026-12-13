@@ -98,7 +98,7 @@ line; the same facts never appear under two verbs.
 |---|---|---|
 | T1 | `uri: declined (<gate-reason>)` | preflight gate: no attempt starts |
 | T2 | `uri#N: open container=<container> video=<videoclass> audio=<n> text=<n> [resume=<ms>]` | attempt start, after the gates |
-| T3 | `uri#N: register <ok\|refused> rung=<named\|anon> [code=-1027\|denied]` | every rung of the registration ladder |
+| T3 | `uri#N: register <ok\|refused> rung=<named\|anon> [code=-1027\|-1028\|denied]` | every rung of the registration ladder |
 | T4 | `uri#N: window <placed\|unconfirmed> step=<create\|place\|rv0> src=<WxH> rv=<int>` | exported window created/placed and placement outcome |
 | T5 | `uri#N: load <ok\|refused> [ms=<n>] [code=<int>\|denied]` | the `load` reply |
 | T6 | `uri#N: map <ok\|declined> tracks=<n> [order=<a>b,<c>d,…] [reason=<ambiguous\|count-mismatch\|no-match>] [dup=<class/ch>]` | `map_tracks` outcome |
@@ -125,6 +125,16 @@ Notes on two rows:
   attempt does not add lines — the serializer emits one line with the run length (`x2`, `x3`, …;
   the suffix means "≥2 occurrences", it is never written `x1`).
   Consumers grep the line, they do not count them.
+* **T3 `code=`** — `code=-1027` is the hub's invalid-permissions refusal (the
+  Developer Mode role does not grant this bus identity); `code=-1028` is the
+  name-in-use refusal (the bus name is already held); `code=denied` is any other
+  refusal whose hub/service words carried no recognised numeric code (a gone
+  worker included). The `named` rung registers `com.webos.media.client.nativejelly`
+  — inside the `com.webos.media.client.*` family the Developer Mode role file
+  grants, with outbound access to `com.webos.media` — **never the app id**, which
+  sits outside that family and is already held by this process. A refused `named`
+  rung still climbs to `anon` exactly once; the T5 `code=` that follows says what
+  the service then did with the anonymous client's `load` (§5 class 2).
 * **v5 D2 tie-in (T11, D16):** `discarded=` counts rejections of the private
   `Clock::publish_confirmed(epoch, ns)` — a sample whose epoch is stale is dropped, and the drop is
   a logged fact, not silence. D16 `rewind` is the same coordinator clamping a backwards jump that
@@ -347,7 +357,7 @@ starting `^uri` must match exactly one (or `^uri: declined` / the two `diag` met
 # ci/uri-log-grammar.txt — one anchored pattern per shape, TAB-separated
 T1	^uri: declined \((not-opted-in|not-direct-play|container|rate|enhancement|dolby-vision|firmware-unproven|binding-unavailable|origin-untrusted|pipeline-drops-dts|dts-support-unknown)\)$
 T2	^uri#([1-9][0-9]*): open container=(mkv|mp4|ts|m2ts|other) video=(h264|hevc|av1|vp9|vc1|mpeg2|other) audio=([0-9]+) text=([0-9]+)( resume=([0-9]+))?$
-T3	^uri#([1-9][0-9]*): register (ok|refused) rung=(named|anon)( code=(-1027|denied))?$
+T3	^uri#([1-9][0-9]*): register (ok|refused) rung=(named|anon)( code=(-1027|-1028|denied))?$
 T4	^uri#([1-9][0-9]*): window (placed|unconfirmed) step=(create|place|rv0) src=([0-9]+x[0-9]+) rv=(-?[0-9]+)$
 T5	^uri#([1-9][0-9]*): load (ok|refused)( ms=([0-9]+))?( code=(-?[0-9]+|denied))?$
 T6	^uri#([1-9][0-9]*): map (ok|declined) tracks=([0-9]+)( order=[0-9]+>[0-9]+(,[0-9]+>[0-9]+)*)?( reason=(ambiguous|count-mismatch|no-match))?( dup=(aac|ac3|eac3|dts|dts-hd|dts-x|truehd|mp3|flac|vorbis|opus|pcm|other)/(1\.0|2\.0|5\.1|6\.1|7\.1|5\.1\.2|7\.1\.2|n))?$

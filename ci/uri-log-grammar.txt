@@ -3,10 +3,11 @@
 # Amendments from the doc's table, recorded here: T1 also admits video-codec
 # (its own decline reason, review G), and T12's code may be negative (a bus
 # failure carries code=-1). T2's container set has no m4v: the serializer
-# projects m4v onto mp4.
+# projects m4v onto mp4. T3 also admits code=-1028 (the bus name is already
+# held), beside -1027 (invalid permissions) and denied.
 T1	^uri: declined \((not-opted-in|not-direct-play|container|rate|enhancement|dolby-vision|firmware-unproven|binding-unavailable|origin-untrusted|pipeline-drops-dts|dts-support-unknown|video-codec)\)$
 T2	^uri#([1-9][0-9]*): open container=(mkv|mp4|ts|m2ts|other) video=(h264|hevc|av1|vp9|vc1|mpeg2|other) audio=([0-9]+) text=([0-9]+)( resume=([0-9]+))?$
-T3	^uri#([1-9][0-9]*): register (ok|refused) rung=(named|anon)( code=(-1027|denied))?$
+T3	^uri#([1-9][0-9]*): register (ok|refused) rung=(named|anon)( code=(-1027|-1028|denied))?$
 T4	^uri#([1-9][0-9]*): window (placed|unconfirmed) step=(create|place|rv0) src=([0-9]+x[0-9]+) rv=(-?[0-9]+)$
 T5	^uri#([1-9][0-9]*): load (ok|refused)( ms=([0-9]+))?( code=(-?[0-9]+|denied))?$
 T6	^uri#([1-9][0-9]*): map (ok|declined) tracks=([0-9]+)( order=[0-9]+>[0-9]+(,[0-9]+>[0-9]+)*)?( reason=(ambiguous|count-mismatch|no-match))?( dup=(aac|ac3|eac3|dts|dts-hd|dts-x|truehd|mp3|flac|vorbis|opus|pcm|other)/(1\.0|2\.0|5\.1|6\.1|7\.1|5\.1\.2|7\.1\.2|n))?$
