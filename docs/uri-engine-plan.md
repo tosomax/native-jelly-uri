@@ -384,19 +384,34 @@ This section supersedes "Acceptance on the owner's set" below. A product-focused
 model, separate brief) found that the design's weakest point was not the plumbing but **legibility**:
 the feature fails silently, and a silent failure is what makes the owner go back to Moonfin.
 
-**R1 — the active engine is always visible. This is a hard requirement, not a nicety.** On every OSD
-appearance, a badge (`Player: TV` / `Player: app`), and in the Info panel the human reason for a
-decline (Dolby Vision P7, ambiguous track, subtitle unobtainable, patch not detected). Same facts as
-the `uri:` log line, translated: five seconds to answer "URI or feed?" and five to answer "why not?".
-**Implemented:** badge in `appkit::player_hud::draw_engine_badge` (top-right chip, drawn inside `draw_hud` so it lives and leaves with the OSD, absent when `which()` is unknown) fed by `SHARED.dg_engine_kind` from `PlayerAdapter::which()`; Info reason line in `appkit::info_panel` from `player::engine_badge::tv_reason_line` (exhaustive `RuntimeReason`/`Decline` phrase tables, runtime reason copied from the diag T13 latch in the pump's handoff frame).
+**R1 — the active player is always visible. This is a hard requirement, not a nicety.** On every OSD
+appearance, a badge (`Player: TV` / `Player: app`, absent when the playing backend is unknown), and
+in the Info panel the human reason for a decline. **What is actually shown today** (only while the
+TV-player opt-in frozen at this play's resolve is on): (a) a preflight gate re-derived at Info time
+— not-direct-play (the server converted this video), container, firmware unproven, origin not
+offered (today this app hands the TV only plain-HTTP files), rate, audio enhancement, video codec,
+Dolby Vision; (b) a runtime handoff reason — the session's T13 latch copied in the handoff frame,
+or the pump's outcome mapping for the stop-shaped handoffs that emit no T13 (a sidecar subtitle
+fetch that fails *during* a TV-player play arrives this way as subtitle-unobtainable). **Not shown
+in Info today:** a missing or partial `dts_restore_plus` patch (there is no patch-not-detected Info
+line; the patch is not a gate — see R3), a selected subtitle already unobtainable *before* the play
+starts (that declines to the feed at the choice point, log only, no Info line), and the opt-in-off
+case (silent by design). A startup audio-track mapping decline (ambiguous / count mismatch / no
+match) hands off stop-shaped as `track-map` with no T13, so Info today shows only the generic
+service-error sentence for it, not the specific map phrases held in the tables. Same facts as the
+`uri:` log line, translated: five seconds to answer "TV player or feed?" and five to answer "why not?".
+**Implemented:** badge in `appkit::player_hud::draw_engine_badge` (top-right chip, drawn inside `draw_hud` so it lives and leaves with the OSD, absent when `which()` is unknown) fed by `SHARED.dg_engine_kind` from `PlayerAdapter::which()`; Info reason line in `appkit::info_panel` from `player::engine_badge::tv_reason_line` (exhaustive `RuntimeReason`/`Decline` phrase tables, runtime wire copied from the diag T13 latch in the pump's handoff frame, with the outcome mapping as the fallback for stop-shaped handoffs).
 
 **R2 — one switch, not one per format.** The benefit is a property of the file and the preflight knows
 it better than the viewer. In `Video & playback`, worded to name the audio and to promise the
 fallback ("if the TV won't take the file, the app picks up again"), never to promise a bitstream.
 
-**R3 — honesty without paternalism.** Under the switch, a live line `dts_restore: detected / not
-detected`. Not detected: the switch stays available and the line says the TV will do what it always
-did. No gate, no modal, no nagging.
+**R3 — honesty without paternalism.** Under the switch today, the TV-player picker's detail appends
+only the bare fact `audio: dts_restore detected=yes/no`. **TODO (not implemented):** a localized
+explanatory Settings sentence for the not-detected case exists in no locale; do not document the old
+promised sentence ("the TV will do what it always did") as shown anywhere — without a working patch
+a DTS track in the TV player can play silently, and the switch copy says so. No gate, no modal, no
+nagging: the switch stays available regardless of detection.
 
 **R4 — degradation rule.** If the viewer would lose receiver passthrough or a subtitle they asked
 for, one non-blocking OSD line, once. If the outcome is identical (AAC stereo, PCM, rate ≠ 1×), degrade
@@ -429,7 +444,7 @@ explained in Settings, not as a per-play error.
 | S2 | Series with subtitles: long pause, BACK, resume next day, next episode | subtitles in sync, correct resume, episode 2 with no extra taps | burnt progress, a 30 s spinner, silently lost subtitles |
 | S3 | Skip intro, three seeks, language switch while playing | landing ±1.5 s, bar never backwards, ≤2 s of silence at the switch, position kept | restart from 0, a "verified" wrong track, a jumping bar |
 | S4 | LAN unplugged 5 s / server down | one `handed off`, feed resumes ~2 s back, badge plus reason | double audio, URI↔feed bouncing, black silent screen |
-| S5 | Patch off, or Dolby Vision P7 file | normal feed play, truthful Info, Settings says `not detected` | a lying badge, a crash, believing passthrough is there |
+| S5 | Patch off, or Dolby Vision P7 file | DV P7: normal feed play, truthful Info gate line. Patch off alone: the player still follows the gates (the patch is not a gate) and DTS may play silently — the switch copy warns; the TV-player picker detail shows bare `audio: dts_restore detected=no` and no explanatory sentence (R3 TODO) | a lying badge, a crash, believing passthrough is there |
 
 **Three defects that would make the owner abandon the feature**: (1) a failure not diagnosable in
 five seconds on screen; (2) having to reason per file because preflight refuses the obvious; (3)

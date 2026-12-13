@@ -1020,19 +1020,19 @@
   },
   "widgets.player.engine_tv": {
     "value": "Player: TV",
-    "description": "Badge in the player HUD naming the engine that is playing: the television's own player."
+    "description": "Badge in the player HUD naming the player that is playing: the television's own player."
   },
   "widgets.player.engine_app": {
     "value": "Player: app",
-    "description": "Badge in the player HUD naming the engine that is playing: this app's own player."
+    "description": "Badge in the player HUD naming the player that is playing: this app's own player."
   },
   "widgets.engine.unavailable": {
     "value": "TV player unavailable",
     "description": "Generic lead-in for the Info-panel line naming why the television's player is not playing; used alone with the raw reason token when no specific sentence exists."
   },
   "widgets.engine.runtime.register_refused": {
-    "value": "TV player unavailable: registration refused",
-    "description": "Info-panel line: the TV player play was handed to the app player because the television refused the app's registration."
+    "value": "TV player unavailable: the TV did not answer the registration in time",
+    "description": "Info-panel line: the television did not answer the app's registration in time, so the app player took over (the session fails this path as register-timeout; a timeout is not a refusal)."
   },
   "widgets.engine.runtime.window_unconfirmed": {
     "value": "TV player unavailable: video window unconfirmed",
@@ -1055,8 +1055,8 @@
     "description": "Info-panel line: the TV player play went to the app player because no television audio track matched the chosen one."
   },
   "widgets.engine.runtime.select_refused": {
-    "value": "TV player unavailable: audio selection refused",
-    "description": "Info-panel line: the television refused the audio-track selection, so the app player took over."
+    "value": "TV player unavailable: the TV did not answer the audio selection in time",
+    "description": "Info-panel line: the television did not answer the audio-track selection in time, so the app player took over (the closed runtime table folds track-select-timeout and track-select-refused into this one reason; the sentence names the timeout)."
   },
   "widgets.engine.runtime.audio_mismatch": {
     "value": "TV player unavailable: the audio track did not match",
@@ -1111,8 +1111,8 @@
     "description": "Info-panel line: this television software version has not been proven with the TV player, so the app player plays the file."
   },
   "widgets.engine.gate.url_not_fetchable": {
-    "value": "TV player unavailable: the TV cannot fetch this file",
-    "description": "Info-panel line: the television's own fetch cannot retrieve this file from its origin, so the app player plays it."
+    "value": "TV player unavailable: this app hands the TV only plain-HTTP files for now",
+    "description": "Info-panel line: this app offers the TV player only plain-HTTP origins today, so the app player plays this file. This is the app's current choice, not a claim that the TV cannot fetch the file."
   },
   "widgets.engine.gate.rate": {
     "value": "TV player unavailable: only normal speed is supported",

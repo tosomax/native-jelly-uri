@@ -294,7 +294,7 @@ basis=checked=<n>,visible=<n>,absent=<n>,no-mount=<n>,global=<state>`:
 | `m1` verdict | Means | Implies for `dts_support` (plan v5, D5) |
 |---|---|---|
 | `yes` | every checked jail shows the markers (`visible`) | the snapshot/marker fact is readable where the app runs, so `Confirmed` becomes *possible* — still not sufficient: D5 requires every fact (`snapshot`, `sound_output`, `edid`) fresh/readable, `Confirmed` only then |
-| `no` | no checked jail shows them (all `absent`/`no-mount`, or no jail apps checked): root-side markers exist, app-side they do not | `Confirmed` is **impossible**: the snapshot fact is unavailable from inside the jail, so `dts_support` stays `Unknown` (and the engine declines on `Unknown`, per D5) — a perfect root-side marker state must not be read as app-side `PatchPresent`/`Confirmed` |
+| `no` | no checked jail shows them (all `absent`/`no-mount`, or no jail apps checked): root-side markers exist, app-side they do not | `Confirmed` is **impossible**: the snapshot fact is unavailable from inside the jail, so the classification stays `Unknown` — a perfect root-side marker state must not be read as app-side `PatchPresent`/`Confirmed`. Note what this does **not** do today: `Unknown` does not decline the play. The shipped route composition reports `dts_support=Unknown` and `preflight::check` never consults it (owner decision: the patch is diagnosed, not required), so an M1 `no` bounds the classification only, not the TV-player offer |
 | `partial` | some jails `visible`, others not | the verdict is per-app: only a `jail=<this app> markers=visible` line supports readability for that app; for `absent`/`no-mount` apps `Confirmed` is impossible (`Unknown`), and the aggregate `partial` never upgrades a non-visible app |
 
 Stated once, because it bounds every use of M1: the script runs as root
@@ -304,7 +304,10 @@ succeeds (permissions and mount-namespace timing are not exercised). The
 truth-table consequence stands regardless: **`Confirmed` requires readable
 markers, and readable means readable from the app's jail, not from root.**
 Until M1 says `yes` for the app in question, the snapshot leg of D5's truth
-table can at best be `Unknown`.
+table can at best be `Unknown`. That bounds the D5 *classification* only:
+today's route composition always reports `Unknown` and offers the play
+anyway, because `dts_support` is not consulted by the preflight gates
+(owner decision in `preflight.rs`: the patch is diagnosed, not required).
 
 **M2 — does the sound-output service answer?** Only when `luna-send` exists
 (`command -v luna-send`), time-bounded like every other service read, the
@@ -328,7 +331,10 @@ For D5 the two measures are complementary legs of the same truth table: M1
 gates the `snapshot` fact (markers readable from the jail ⇒ `Confirmed`
 *reachable*), M2 gates the `sound_output` fact (service answers with a value
 ⇒ that leg is fresh; `no-service`/`timeout` ⇒ it is not). A marker-perfect,
-service-silent capture is still `Unknown`, not `Confirmed`.
+service-silent capture is still `Unknown`, not `Confirmed`. These legs feed
+that classification only — today neither an unavailable snapshot nor an
+unavailable sound-output fact declines a TV-player offer (`Unknown` is
+reported at route time and never gates; see the M1 table above).
 
 ## 3. S1 — closed as a fact
 

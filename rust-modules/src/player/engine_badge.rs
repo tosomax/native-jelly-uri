@@ -9,10 +9,16 @@
 //!   one-way, playback never branches on it). No live session is `0`/unknown and
 //!   the badge is ABSENT then: an unknown engine must never be drawn as "app".
 //! * the Info-panel reason line ([`tv_reason_line`]), shown only when this
-//!   playback was declined to the feed — a preflight gate, an unobtainable
-//!   selected subtitle, or a runtime handoff — and only while the TV-player
-//!   opt-in frozen at this play's resolve is on. Opt-in off stays silent, exactly
-//!   as a play behaved before the feature existed.
+//!   playback was declined to the feed by a preflight gate re-derived at Info
+//!   time, or handed off at runtime (the spent mark plus the copied wire
+//!   names the reason; a sidecar subtitle fetch that fails *during* a
+//!   TV-player play reaches the line that way, as a subtitle-unobtainable
+//!   runtime handoff) — and only while the TV-player opt-in frozen at this
+//!   play's resolve is on. A selected subtitle that is already unobtainable
+//!   *before* the play starts declines to the feed at the choice point
+//!   (`prepare_uri_subtitles`) with no spent mark and no gate failure, so it
+//!   shows NO line. Opt-in off stays silent, exactly as a play behaved
+//!   before the feature existed.
 //!
 //! The gate answer is RE-DERIVED from the frozen session facts by the same pure
 //! composition the backend choice used (`uri_route::uri_preflight_input` +
