@@ -238,6 +238,15 @@ fn playing_session(duration_ns: i64) -> (crate::route::PlaybackSession, TestSess
         .transport()
         .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
     pump(&mut ps, &mut session, &mut glue, 11);
+    // Play waits for audioInfo (and one pump past it, for the glue settle).
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 12);
+    pump(&mut ps, &mut session, &mut glue, 13);
     let play = session.client_mut().transport().request_of("play");
     session
         .client_mut()
@@ -287,6 +296,14 @@ fn uri_play_publishes_the_shared_clock() {
         .transport()
         .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
     pump(&mut ps, &mut session, &mut glue, 11);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 12);
+    pump(&mut ps, &mut session, &mut glue, 13);
     let play = session.client_mut().transport().request_of("play");
     session
         .client_mut()
@@ -1006,6 +1023,7 @@ fn uri_conformance_half() {
         r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
     );
     pump(&mut ps, &mut session, &mut glue, 12);
+    pump(&mut ps, &mut session, &mut glue, 13);
     let play = session.client_mut().transport().request_of("play");
     session
         .client_mut()

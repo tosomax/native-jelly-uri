@@ -243,6 +243,10 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     /// (the decisive S2 field `pos`): sent_ms of the play it answers.
     play_ok_pending: Option<u64>,
     pending_resume: Option<PendingResume>,
+    /// An `audioInfo` landed during the poll now running: `play` waits one
+    /// poll so the route glue's startup-audio settle (which runs between
+    /// polls) can select the viewer's track before any sound is heard.
+    audio_info_this_poll: bool,
     window_place_retried: bool,
     last_progress_ms: u64,
 }
@@ -283,6 +287,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             pending_pause: None,
             play_ok_pending: None,
             pending_resume: None,
+            audio_info_this_poll: false,
             window_place_retried: false,
             last_progress_ms: 0,
         }
@@ -436,6 +441,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.pending_pause = None;
         self.pending_resume = None;
         self.play_ok_pending = None;
+        self.audio_info_this_poll = false;
         self.window_place_retried = false;
         if uri_quarantined() {
             // Quarantined for the process (red team §3): never offer URI again.
@@ -509,6 +515,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// settle a pending terminal release. The pump calls this every frame with the
     /// main-thread token (the window verbs run under it). Returns the effects to act on.
     pub fn poll(&mut self, now_ms: u64, mt: &MainThread) -> Vec<UriEffect> {
+        self.audio_info_this_poll = false;
         let mut effects: Vec<UriEffect> = Vec::new();
         if self.state == SessionState::Idle
             || matches!(
@@ -618,6 +625,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 self.settle_desired_audio(now_ms);
             }
             UriEvent::AudioInfo { tracks } => {
+                self.audio_info_this_poll = true;
                 self.tracks = tracks;
                 if self.state == SessionState::Loaded {
                     self.state = SessionState::Mapped;
@@ -1046,6 +1054,15 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         ) {
             return;
         }
+        // Never play before `audioInfo`: with no track list there is nothing to
+        // select against, so the viewer would hear the service default and
+        // then a hot-switch. The poll that carries the first `audioInfo` also
+        // waits — the route glue settles its startup mapping between polls —
+        // and a selection already sent (ours or the glue's) must verify first.
+        // `check_timeouts` bounds the wait (`PLAY_TIMEOUT_MS` from loaded).
+        if self.tracks.is_empty() || self.audio_info_this_poll || self.pending_select.is_some() {
+            return;
+        }
         if self.desired_audio.is_some() && self.selected_audio.is_none() {
             return;
         }
@@ -1148,7 +1165,41 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
         match self.state {
             SessionState::Loaded | SessionState::Mapped => {
-                if self.desired_audio.is_some() && self.selected_audio.is_none() {
+                if self.tracks.is_empty() {
+                    // No `audioInfo` ever arrived, so no `play` was sent and no
+                    // PlaySent deadline exists — this is that deadline: the
+                    // wait for the track list is bounded by PLAY_TIMEOUT_MS
+                    // from loaded, then the one handoff (never a default-track
+                    // play confirmed by nobody).
+                    if due(PLAY_TIMEOUT_MS, self.loaded_ms.unwrap_or(self.begin_ms)) {
+                        UriDiag::Audio {
+                            attempt: self.attempt,
+                            outcome: nj_platform::tv::uri::diag::AudioOutcome::Absent,
+                            index: self.desired_audio.unwrap_or(0),
+                            want: None,
+                            got: None,
+                            via: "audioinfo",
+                        }
+                        .emit();
+                        self.fail("play-timeout", now_ms);
+                    }
+                } else if let Some(pending) = &self.pending_select {
+                    // A selection was sent (the desired-audio settle or the
+                    // route glue's startup mapping) and never verified: the
+                    // same deadline, whatever the state name is while it flies.
+                    if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
+                        UriDiag::Select {
+                            attempt: self.attempt,
+                            outcome: nj_platform::tv::uri::diag::SelectOutcome::Unconfirmed,
+                            kind: "audio",
+                            index: pending.index,
+                            code: None,
+                            reason: None,
+                        }
+                        .emit();
+                        self.fail("track-select-timeout", now_ms);
+                    }
+                } else if self.desired_audio.is_some() && self.selected_audio.is_none() {
                     if let Some(pending) = &self.pending_select {
                         if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
                             UriDiag::Select {
@@ -1716,9 +1767,31 @@ mod tests {
         tick(session, now + 1);
     }
 
+    /// Land a one-track `audioInfo` and the poll after it, so the deferred
+    /// `play` is sent. For tests that start from [`loaded_session`].
+    fn audio_info_then_play(session: &mut TestSession, now: u64) {
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
+        tick(session, now);
+        tick(session, now + 1);
+    }
+
     fn playing_session() -> TestSession {
         let mut session = begun(None, None);
         loaded_session(&mut session, 10);
+        // Play waits for audioInfo (and one poll past it): land the track list.
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 12);
+        tick(&mut session, 13);
         let play = session.client_mut().transport().request_of("play");
         let sub = session.client_mut().transport().request_of("subscribe");
         session
@@ -1769,6 +1842,15 @@ mod tests {
         let load = sent.iter().find(|(_, m, _)| m == "load").unwrap();
         assert!(load.2.contains(r#""windowId":"win-1""#), "{}", load.2);
         assert!(sent.iter().any(|(_, m, _)| m == "subscribe"));
+        assert!(!sent.iter().any(|(_, m, _)| m == "play"), "no play before audioInfo");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 12);
+        tick(&mut session, 13);
         let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
@@ -1991,6 +2073,7 @@ mod tests {
         );
         tick(&mut session, 100);
         assert_eq!(session.selected_audio(), Some(3));
+        tick(&mut session, 101);
         assert!(!session.client_mut().transport().methods().contains(&"selectTrack"));
         assert!(session.client_mut().transport().methods().contains(&"play"));
     }
@@ -2022,6 +2105,55 @@ mod tests {
         tick(&mut session, 102);
         assert_eq!(session.selected_audio(), Some(2));
         assert!(session.client_mut().transport().methods().contains(&"play"));
+    }
+
+    #[test]
+    fn play_waits_for_audio_info() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"play"),
+            "loaded is not playable: no audioInfo has arrived yet"
+        );
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 20);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"play"),
+            "the poll carrying audioInfo never plays: the route glue settles between polls"
+        );
+        tick(&mut session, 21);
+        assert!(
+            session.client_mut().transport().methods().contains(&"play"),
+            "once audioInfo has landed and a poll has passed, play is sent"
+        );
+        assert_eq!(session.state(), SessionState::PlaySent);
+    }
+
+    #[test]
+    fn audio_info_deadline_hands_off() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, Some(42_000));
+        loaded_session(&mut session, 10);
+        // audioInfo never arrives: no play is ever sent, and PLAY_TIMEOUT_MS
+        // from loaded is the deadline that hands off (at the resume target).
+        let effects = tick(&mut session, 11 + PLAY_TIMEOUT_MS + 1);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"play"),
+            "no default-track play while waiting for audioInfo"
+        );
+        assert!(
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(42_000), reason, .. } if *reason == "play-timeout")),
+            "the audioInfo deadline hands off at the armed resume: {effects:?}"
+        );
+        assert_eq!(session.state(), SessionState::HandedOff);
     }
 
     #[test]
@@ -2097,6 +2229,7 @@ mod tests {
         );
         assert_eq!(crate::player::SHARED.duration_ns.load(Relaxed), 3_600_000_000_000);
         loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
         let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
@@ -2142,6 +2275,7 @@ mod tests {
             !crate::player::SHARED.seen_frame.load(Relaxed),
             "window placed: the plane is bound, not a picture"
         );
+        audio_info_then_play(&mut session, 12);
         let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
@@ -2196,6 +2330,7 @@ mod tests {
             r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":1,"codec":"DTS","channels":6},{"index":2,"codec":"AAC","channels":6}],"mediaId":"m1"}}"#,
         );
         tick(&mut session, 50);
+        tick(&mut session, 51);
         let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
@@ -2403,8 +2538,15 @@ mod tests {
             0,
         );
         loaded_session(&mut session, 10);
-        let play = session.client_mut().transport().request_of("play");
         let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 12);
+        tick(&mut session, 13);
+        let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
             .transport()
@@ -2473,6 +2615,7 @@ mod tests {
             0,
         );
         loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
         let play = session.client_mut().transport().request_of("play");
         let sub = session.client_mut().transport().request_of("subscribe");
         session
@@ -2709,8 +2852,9 @@ mod tests {
         reset_quarantine_for_test();
         let mut session = begun(None, None);
         loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
         assert_eq!(session.state(), SessionState::PlaySent, "play sent, awaiting playing");
-        let effects = tick(&mut session, 11 + PLAY_TIMEOUT_MS + 1);
+        let effects = tick(&mut session, 13 + PLAY_TIMEOUT_MS + 1);
         assert!(
             effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "play-timeout")),
             "{effects:?}"
@@ -2813,6 +2957,7 @@ mod tests {
             r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
         );
         tick(&mut session, 50);
+        tick(&mut session, 51);
         let play = session.client_mut().transport().request_of("play");
         session
             .client_mut()
@@ -3011,12 +3156,19 @@ mod tests {
         let load = fake.request_of("load");
         fake.queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
         tick(&mut session, 2);
-        let play = fake.request_of("play");
         let sub = fake.request_of("subscribe");
-        fake.queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        fake.queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+        );
         tick(&mut session, 3);
-        fake.queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
         tick(&mut session, 4);
+        let play = fake.request_of("play");
+        fake.queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 5);
+        fake.queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 6);
         assert_eq!(session.state(), SessionState::Playing);
         drop(session);
         assert_eq!(fake.unload_count(), 1, "Drop must unload the system pipeline exactly once");
@@ -3147,6 +3299,7 @@ mod tests {
         let _serial = nj_base::testlock::serial();
         let mut session = begun(None, None);
         loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
         let play = session.client_mut().transport().request_of("play");
         let sub = session.client_mut().transport().request_of("subscribe");
         session
