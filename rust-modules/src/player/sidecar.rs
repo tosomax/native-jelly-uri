@@ -89,6 +89,45 @@ pub(crate) fn select(server: crate::catalog::ServerId, stream_id: i64, key: Stri
     });
 }
 
+/// Install a file the CALLER already fetched, synchronously, on the main thread — the URI
+/// lane's pre-play path (`player::uri_route::prepare_uri_subtitles`): the bytes are decoded
+/// (charset, ASS retention / SRT conversion, exactly as the worker's [`decode`] does) and
+/// published as the loaded selection BEFORE any play starts, so a fetch or decode failure is
+/// known while the caller can still decline the play to the feed — never discovered after it.
+/// Returns false on an unusable selection or an undecodable body, leaving NO selection behind
+/// (no failure notice, no `want`): the feed arm that takes the declined play draws its own
+/// embedded track through the demuxer, and a half-installed sidecar here would shadow it in
+/// `ass_subtitles` and show a spurious fetch notice over it.
+pub(crate) fn install_fetched(
+    server: crate::catalog::ServerId,
+    stream_id: i64,
+    key: String,
+    codec: String,
+    bytes: Vec<u8>,
+) -> bool {
+    if stream_id <= 0 || key.is_empty() {
+        return false;
+    }
+    let selection = Selection {
+        server,
+        stream_id,
+        key,
+        codec: codec.to_ascii_lowercase(),
+    };
+    let Ok(content) = decode(bytes, &selection.codec) else {
+        return false;
+    };
+    let mut st = state();
+    // Mirror the worker publication in `select`: the generation bump fences any fetch still
+    // in flight for an older pick (its loop discards on a generation mismatch).
+    st.generation = st.generation.wrapping_add(1);
+    st.want = Some(selection.clone());
+    st.pending = None;
+    st.failed = None;
+    st.loaded = Some((selection, content));
+    true
+}
+
 fn select_with_fetch(
     server: crate::catalog::ServerId, stream_id: i64, key: String, codec: String,
     fetch: impl Fn(crate::catalog::ServerId, &str, &str) -> Option<Vec<u8>> + Send + 'static,
