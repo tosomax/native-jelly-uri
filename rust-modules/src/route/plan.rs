@@ -188,6 +188,44 @@ impl CarriedAudio {
     }
 }
 
+/// The subtitle a route carries, frozen at the moment of decision — the subtitle twin of
+/// [`CarriedAudio`]. The metadata projection (`metadata::Stream`) is what a resolve actually
+/// fetched and looked at, and this is a copy of the selected embedded row in it: the URI lane
+/// (`player::uri_route`) plans the subtitle's transport from these facts alone, because the
+/// player glue can reach the route session but not the metadata store the track list lives in.
+/// `None` everywhere means "no embedded subtitle facts were read" (subs off, a sidecar, or a
+/// track list that was never fetched), and every reader fails CLOSED on it: such a play
+/// declines to the feed rather than starting on the TV pipeline without the subtitle the
+/// viewer asked for.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct CarriedSubtitle {
+    /// PMS `Stream.id` — the id the route selected (`cur_sub_sid`'s own space). A reader must
+    /// check it still names the CURRENT pick before trusting the rest: a mid-play pick changes
+    /// the sid but cannot re-read the track list, so a stale snapshot is a mismatch, never a
+    /// guess at the new track's codec.
+    pub(crate) sid: i64,
+    /// The Jellyfin stream index (`metadata::Stream.index`) — what the server's subtitle
+    /// endpoint (`/Videos/{id}/{source}/Subtitles/{index}/0/Stream.{fmt}`) names.
+    pub(crate) index: i64,
+    /// The codec in the metadata projection's spelling (`srt`, `ass`, `pgs`, …), lowercased.
+    pub(crate) codec: String,
+    /// ISO language code as the server stated it (may be empty).
+    pub(crate) lang: String,
+}
+
+impl CarriedSubtitle {
+    /// The constructor for a track whose facts were read: a copy of a `metadata::Stream` this
+    /// resolve actually fetched and looked at, never assembled field-by-field.
+    pub(crate) fn from_stream(s: &crate::metadata::Stream) -> Self {
+        CarriedSubtitle {
+            sid: s.id,
+            index: s.index,
+            codec: s.codec.to_lowercase(),
+            lang: s.lang_code.clone(),
+        }
+    }
+}
+
 /// The track a route carries, as [`CarriedAudio`] — the fetched stream whose id the route names on
 /// the wire (`audioStreamID` / the PUT / the direct-play pick). `sid <= 0` (server default) or a
 /// track the fetched list does not contain is `None`: facts unknown, and nothing is invented.

@@ -21,10 +21,27 @@
 //! Deviations from the blueprint, each forced by the code as it stands (see the PR
 //! account): the startup audio choice is settled by this glue after `audioInfo`
 //! (the service index cannot exist before the load, so `begin` receives `None` and
-//! the verified `select_audio` path does the settling); a selected embedded
-//! subtitle declines to the feed before play (the session carries no stream list
-//! for `uri::cues::plan` to plan from — a subtitle the viewer asked for is never
-//! silently lost); `PrepareFeed` demux pre-opening is not implemented.
+//! the verified `select_audio` path does the settling); `PrepareFeed` demux
+//! pre-opening is not implemented.
+//!
+//! **A selected embedded subtitle no longer declines this lane.** It is
+//! transportable now on three facts that already exist: (1) the server serves an
+//! embedded stream's extracted text at the same
+//! `/Videos/{id}/{source}/Subtitles/{index}/0/Stream.{fmt}` endpoint a sidecar
+//! uses (`jf::api::sidecar_subtitle` rides it; `uri::cues::plan` builds the key
+//! from the session's carried subtitle facts — [`crate::route::cur_sub`]); (2) the
+//! app's own whole-file text renderer (`player::sidecar`, the libass path behind
+//! `screens::player::ass_subtitles`) draws a fetched file over the exported
+//! window exactly as it draws a sidecar over the feed; and (3) the URI pump
+//! publishes the service clock into `SHARED.playpos_ns`, which that renderer
+//! samples. So [`prepare_uri_subtitles`] fetches and installs the selected
+//! track's file BEFORE the session begins: every cue is in memory before the
+//! first play, there is no post-play fetch left to fail, and anything that
+//! cannot be obtained that way (a bitmap track, an unsupported format, no
+//! carried facts, a failed fetch) declines to the feed at the choice point —
+//! never a silent loss. Bitmap (PGS/VobSub/DVB) tracks are the one case not
+//! carried today: the plan names them, this lane declines them with a dedicated
+//! reason, and the feed's demuxer-drawn bitmap path shows them instead.
 
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::{
@@ -34,6 +51,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
+use super::uri::cues::{self, CueError, CueSource, JfStream, SubtitleSelection};
 use super::uri::preflight::{self, DvFacts, PreflightInput};
 use super::uri::session::{SessionState, UriSession, PREPARE_FEED_BACKOFF_MS, RELEASE_ALLOWANCE_MS};
 use super::uri::tracks::{self, ContainerTrack, TrackMapError};
@@ -154,14 +172,162 @@ pub(crate) enum BackendChoice {
     Uri,
 }
 
-/// The subtitle gate, extracted for its test: a selected EMBEDDED subtitle has no
-/// cue source this play can plan (the route session carries no stream list for
-/// `uri::cues::plan`), so the play declines to the feed — where the demuxer
-/// delivers the cues — rather than playing URI without them. An external sidecar
-/// is drawn by this app from its own file over the published clock, so it needs
-/// no gate. Silent subtitle loss is never acceptable (plan v2 §7).
-pub(crate) fn subtitle_unobtainable(ps: &crate::route::PlaybackSession) -> bool {
-    crate::route::cur_sub_sid(ps) != 0 && !crate::route::subtitle_is_sidecar(ps)
+/// Why a URI play with a selected embedded subtitle declined to the feed at the
+/// choice point (the engine logs it and falls through to the feed arm). Every
+/// variant stays inside the closed runtime vocabulary — the wire token is
+/// always `subtitle-unobtainable`; the variant is the distinction a test (and a
+/// reader of the log's prose) can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubtitleDecline {
+    /// No transportable facts: the session carries no embedded-subtitle snapshot
+    /// for the current pick (`route::cur_sub` missing or stale), the server/ids
+    /// cannot name the track, or the server's own delivery verdict refuses it.
+    Unobtainable,
+    /// The plan's format has no path to this lane's renderer (TTML, an unlisted
+    /// codec, an `Hls` delivery).
+    FormatUnsupported,
+    /// A bitmap track (PGS/VobSub/DVB): planned by `cues::plan`, deliberately
+    /// NOT carried by this lane today — the feed's demuxer-decoded bitmap path
+    /// draws those, so the play declines there instead of fetching pictures it
+    /// cannot draw. The dedicated reason this lane declines the one case it
+    /// does not cover.
+    BitmapUnsupported,
+    /// The pre-play fetch (or its decode) failed. Known BEFORE the session
+    /// begins, so the play hands off to the feed and never starts without the
+    /// subtitle: there is no post-play fetch in this lane left to fail, because
+    /// the cues are installed in memory first.
+    FetchFailed,
+}
+
+impl SubtitleDecline {
+    pub(crate) fn log_line(self) -> String {
+        let why = match self {
+            SubtitleDecline::Unobtainable => "selected subtitle unobtainable",
+            SubtitleDecline::FormatUnsupported => "selected subtitle format unsupported",
+            SubtitleDecline::BitmapUnsupported => {
+                "selected bitmap subtitle not carried by the TV-player lane"
+            }
+            SubtitleDecline::FetchFailed => "selected subtitle fetch failed before play",
+        };
+        format!(
+            "player: TV-player play declined to the feed, {why} ({})",
+            RuntimeReason::SubtitleUnobtainable.wire()
+        )
+    }
+}
+
+/// Whether `codec` (the metadata projection's spelling) names a text track.
+/// `cues::plan` classifies by codec first and consults `is_text` only for
+/// spellings it does not name, so this list is the projection's own text set
+/// (`metadata::Stream::sidecar_renderable`'s codecs, plus the bitmap names'
+/// absence): an unlisted codec the server marks text arrives here with
+/// `is_text` false and plans `FormatUnsupported` — a decline to the feed,
+/// never a guessed conversion.
+fn subtitle_is_text_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "ass" | "ssa" | "srt" | "subrip" | "vtt" | "webvtt" | "smi" | "sami"
+    )
+}
+
+/// The [`JfStream`] view of the session's selected embedded subtitle, for
+/// `cues::plan` — built only from facts the session carries (its frozen
+/// [`crate::route::cur_sub`] snapshot, checked against the current pick, the
+/// item id, and the media source the play URL names). `None` when no snapshot
+/// names the current selection: the caller declines, because a codec guessed
+/// here could fetch the wrong track.
+///
+/// `supports_external_stream` is asked optimistically (`true`): the metadata
+/// projection a resolve fetched does not carry Jellyfin's
+/// `SupportsExternalStream`, so the session cannot know it — and does not need
+/// to, because the pre-play fetch below is the verification. A server that
+/// cannot extract the track fails that fetch and the play declines to the
+/// feed, exactly as a `ServerRefused` plan would have declined it before.
+fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
+    let carried = crate::route::cur_sub(ps)?;
+    if carried.sid != crate::route::cur_sub_sid(ps) {
+        return None;
+    }
+    let url = crate::route::url(ps);
+    // The item the play URL names, when the session's rating key is empty
+    // (a synthetic/dev play): `/Videos/{item}/…`.
+    let url_item = url
+        .split("/Videos/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    let rk = crate::route::cur_rk(ps);
+    Some(JfStream {
+        index: carried.index,
+        kind: "Subtitle".into(),
+        codec: carried.codec.clone(),
+        language: carried.lang,
+        is_external: false,
+        is_text: subtitle_is_text_codec(&carried.codec),
+        supports_external_stream: true,
+        delivery_method: None,
+        delivery_url: None,
+        item_id: if rk.is_empty() { url_item.to_string() } else { rk },
+        media_source_id: crate::jf::convert::media_source_id(&url)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// Obtain the selected embedded subtitle's cues BEFORE the URI play starts and
+/// install them with the app's whole-file text renderer
+/// (`player::sidecar::install_fetched` — the same libass path that draws
+/// sidecars, sampling the `SHARED.playpos_ns` clock the URI pump publishes):
+/// plan with `cues::plan` over the session's carried facts, fetch the planned
+/// server key through the existing client (`jf::api::sidecar_subtitle` via the
+/// catalog facade), decode+install. `Ok` means every cue is already in memory,
+/// so no fetch exists after the play to fail; `Err` is the engine's cue to
+/// fall through to the feed arm, where the demuxer delivers the track —
+/// silent subtitle loss is never acceptable (plan v2 §7).
+///
+/// No subtitle selected and a sidecar selected are both `Ok` untouched: Off
+/// needs no cues, and a sidecar is already drawn by this app from its own file
+/// (its async fetch predates this lane and keeps its behaviour).
+pub(crate) fn prepare_uri_subtitles(ps: &crate::route::PlaybackSession) -> Result<(), SubtitleDecline> {
+    prepare_uri_subtitles_with(ps, |key, codec| {
+        crate::catalog::client_for(crate::route::cur_sid(ps))
+            .and_then(|c| c.sidecar_subtitle(key, codec))
+    })
+}
+
+/// [`prepare_uri_subtitles`] over an injected fetch — the seam its tests drive
+/// (the production fetch is the catalog client's synchronous subtitle GET).
+pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    fetch: F,
+) -> Result<(), SubtitleDecline> {
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+        return Ok(());
+    }
+    let Some(stream) = uri_subtitle_stream(ps) else {
+        return Err(SubtitleDecline::Unobtainable);
+    };
+    let selection = SubtitleSelection::Stream(stream.index);
+    let plan = cues::plan(std::slice::from_ref(&stream), selection).map_err(|e| match e {
+        CueError::FormatUnsupported => SubtitleDecline::FormatUnsupported,
+        CueError::ExternalUnavailable | CueError::ServerRefused => SubtitleDecline::Unobtainable,
+    })?;
+    let (key, codec) = match &plan.source {
+        CueSource::Ass { url } => (url.clone(), "ass"),
+        CueSource::Srt { url } => (url.clone(), "srt"),
+        CueSource::Bitmap { .. } => return Err(SubtitleDecline::BitmapUnsupported),
+        // `cues::plan` never plans the local demux (that needs the explicit
+        // flag this lane does not take); if one ever appears, decline.
+        CueSource::LocalDemux { .. } => return Err(SubtitleDecline::Unobtainable),
+    };
+    let bytes = fetch(&key, codec)
+        .filter(|b| !b.is_empty())
+        .ok_or(SubtitleDecline::FetchFailed)?;
+    if !super::sidecar::install_fetched(crate::route::cur_sid(ps), sid, key, codec.to_string(), bytes) {
+        return Err(SubtitleDecline::FetchFailed);
+    }
+    Ok(())
 }
 
 /// Compose the preflight facts from the route session. `os_major`/`os_minor` are
@@ -225,16 +391,10 @@ pub(crate) fn choose_backend(ps: &crate::route::PlaybackSession) -> BackendChoic
             }
             BackendChoice::Feed
         }
-        Ok(()) => {
-            if subtitle_unobtainable(ps) {
-                super::log(&format!(
-                    "player: TV-player play declined, selected subtitle unobtainable ({})",
-                    RuntimeReason::SubtitleUnobtainable.wire()
-                ));
-                return BackendChoice::Feed;
-            }
-            BackendChoice::Uri
-        }
+        // A selected embedded subtitle is NOT a decline here any more: it is
+        // obtained before the play by `prepare_uri_subtitles`, which the engine
+        // runs at this choice point and whose failure falls through to the feed.
+        Ok(()) => BackendChoice::Uri,
     }
 }
 

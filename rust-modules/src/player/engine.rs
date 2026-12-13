@@ -1685,7 +1685,15 @@ fn start_bufferfeed_inner(
     // to the TV's pipeline; a local sample always feeds. The route transaction is
     // already prepared above, which is what the URI arm claims.
     if stream && matches!(super::uri_route::choose_backend(ps), super::uri_route::BackendChoice::Uri) {
-        return super::uri_route::start_uri_inner(ps, pa, route_start);
+        // A selected embedded subtitle is obtained (planned, fetched, installed
+        // with the app renderer) BEFORE the URI session begins, so no fetch can
+        // fail after the play starts. A decline here falls through to the feed
+        // arm below — the one handoff that never loses the subtitle: the feed's
+        // demuxer delivers the track the viewer asked for.
+        match super::uri_route::prepare_uri_subtitles(ps) {
+            Ok(()) => return super::uri_route::start_uri_inner(ps, pa, route_start),
+            Err(decline) => log(&decline.log_line()),
+        }
     }
     // For a streamed direct-play/transcode, pick the Load codecs from the item: video H264 vs
     // H265 (native HEVC direct-play), audio AC3/EAC3/AAC/DTS. (The local sample paths keep their
