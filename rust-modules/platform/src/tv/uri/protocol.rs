@@ -23,6 +23,13 @@ use serde_json::{json, Map, Value};
 /// `luna://com.webos.media` — every URI call is one method under this service.
 pub const SERVICE: &str = "luna://com.webos.media";
 
+/// The LS2 bus name the named registration rung speaks as: inside the
+/// `com.webos.media.client.*` family the Developer Mode role file grants, so the
+/// media service accepts its calls. It is deliberately **not** the app id
+/// (`nj_base::paths::app_id()`): that id sits outside the granted family, and
+/// this process already holds it, so registering it was refused (`-1028`).
+pub const NAMED_CLIENT_NAME: &str = "com.webos.media.client.nativejelly";
+
 /// The method name under [`SERVICE`] for a payload built here.
 pub fn method_uri(method: &str) -> String {
     format!("{SERVICE}/{method}")
@@ -823,6 +830,13 @@ mod tests {
         assert!(text.contains("com.webos.media.client.plxprobe"), "{text}");
         assert!(text.contains("<url>"), "{text}");
         assert_eq!(scrub_text("Audio Codec Not Supported"), "Audio Codec Not Supported");
+    }
+
+    #[test]
+    fn named_client_name_is_the_granted_family_not_the_app_id() {
+        assert_eq!(NAMED_CLIENT_NAME, "com.webos.media.client.nativejelly");
+        assert!(NAMED_CLIENT_NAME.starts_with("com.webos.media.client."));
+        assert_ne!(NAMED_CLIENT_NAME, nj_base::paths::app_id());
     }
 
     #[test]
