@@ -213,6 +213,12 @@ pub fn handoff_reason(reason: &str) -> RuntimeReason {
         "map-ambiguous" => RuntimeReason::MapAmbiguous,
         "map-count-mismatch" => RuntimeReason::MapCountMismatch,
         "map-no-match" => RuntimeReason::MapNoMatch,
+        // The bare T6 decline tokens (`reason=ambiguous|count-mismatch|no-match`):
+        // a string-shaped path carrying a mapping refusal's token names the
+        // same precise reasons, never the generic service-error fallback.
+        "ambiguous" => RuntimeReason::MapAmbiguous,
+        "count-mismatch" => RuntimeReason::MapCountMismatch,
+        "no-match" => RuntimeReason::MapNoMatch,
         "clock-lost" => RuntimeReason::ClockLost,
         // A sidecar subtitle failure hands off stop-shaped (no T13), so this is
         // the only place the pump's own token reaches the Info line.
@@ -230,8 +236,9 @@ pub fn handoff_reason(reason: &str) -> RuntimeReason {
 /// own module — the same place the pill counters above already keep per-attempt
 /// state) and the pump copies it into the app-side badge store in the same frame,
 /// told apart from a stale latch by [`last_handed_off_seq`]: a glue-forced stop
-/// ("track-map") emits no T13 at all, and must never be misread as the previous
-/// play's reason.
+/// (a startup track-map decline, a sidecar subtitle failure) emits no T13 at
+/// all — its precise typed reason rides the pump outcome instead — and must
+/// never be misread as the previous play's reason.
 ///
 /// Process-wide and monotonic, like the pill bookkeeping. Validity for a
 /// PARTICULAR play is the caller's (`route::uri_spent` on its session), never
@@ -1397,6 +1404,14 @@ mod tests {
             RuntimeReason::ServiceError,
             "a post-registration service failure is not a registration refusal"
         );
+        // A track-map decline names its real reason on every string-shaped
+        // path (defect E): the precise tokens and the bare T6 tokens alike.
+        assert_eq!(handoff_reason("map-ambiguous"), RuntimeReason::MapAmbiguous);
+        assert_eq!(handoff_reason("map-count-mismatch"), RuntimeReason::MapCountMismatch);
+        assert_eq!(handoff_reason("map-no-match"), RuntimeReason::MapNoMatch);
+        assert_eq!(handoff_reason("ambiguous"), RuntimeReason::MapAmbiguous);
+        assert_eq!(handoff_reason("count-mismatch"), RuntimeReason::MapCountMismatch);
+        assert_eq!(handoff_reason("no-match"), RuntimeReason::MapNoMatch);
     }
     /// Grammar shapes, mirrored from `ci/uri-log-grammar.txt` (the executable
     /// source of truth): verb after the attempt prefix, then fields in order.

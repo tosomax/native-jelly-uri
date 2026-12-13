@@ -155,6 +155,19 @@ impl TrackMapError {
             TrackMapError::NoMatch => MapDecline::NoMatch,
         }
     }
+
+    /// This refusal as the precise closed runtime reason a handoff carries to
+    /// the surfaces (the Info line): the startup mapping decline must name
+    /// WHY it declined (ambiguous / count mismatch / no match), never the
+    /// coarse stop-shaped token that fell back to `service-error`.
+    pub fn as_runtime_reason(self) -> nj_platform::tv::uri::diag::RuntimeReason {
+        use nj_platform::tv::uri::diag::RuntimeReason;
+        match self {
+            TrackMapError::CountMismatch => RuntimeReason::MapCountMismatch,
+            TrackMapError::Ambiguous => RuntimeReason::MapAmbiguous,
+            TrackMapError::NoMatch => RuntimeReason::MapNoMatch,
+        }
+    }
 }
 
 impl core::fmt::Display for TrackMapError {
@@ -1064,6 +1077,20 @@ mod tests {
             MapDecline::Ambiguous
         );
         assert_eq!(TrackMapError::NoMatch.as_log_reason(), MapDecline::NoMatch);
+        // The precise runtime reason each refusal hands off with (defect E):
+        // a startup track-map decline names its real cause on the Info line.
+        assert_eq!(
+            TrackMapError::CountMismatch.as_runtime_reason(),
+            nj_platform::tv::uri::diag::RuntimeReason::MapCountMismatch
+        );
+        assert_eq!(
+            TrackMapError::Ambiguous.as_runtime_reason(),
+            nj_platform::tv::uri::diag::RuntimeReason::MapAmbiguous
+        );
+        assert_eq!(
+            TrackMapError::NoMatch.as_runtime_reason(),
+            nj_platform::tv::uri::diag::RuntimeReason::MapNoMatch
+        );
         // The closed T6 line a caller emits for a refusal: no free text anywhere.
         let line = UriDiag::Map {
             attempt: 1,

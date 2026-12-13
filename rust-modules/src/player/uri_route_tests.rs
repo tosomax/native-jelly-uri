@@ -22,8 +22,8 @@ use super::uri_route::{
 use super::{SHARED, TX};
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::{
-    ExportedWindow, Inbound, RequestId, SessionId, Shape, SinkExportedWindow, TransportError,
-    UriMedia,
+    ExportedWindow, Inbound, RequestId, RuntimeReason, SessionId, Shape, SinkExportedWindow,
+    TransportError, UriMedia,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -860,6 +860,63 @@ fn a_map_refusal_emits_t6() {
     );
 }
 
+/// Defect E: a startup track-map decline used to ride the handoff as the
+/// coarse string "track-map", which `handoff_reason` did not know — so the
+/// Info line fell back to `service-error` ("the TV reported an error") while
+/// T6 on the log knew the real cause. The precise `RuntimeReason` now rides
+/// the glue/handoff, and the Info line names it.
+#[test]
+fn a_track_map_decline_names_its_real_reason_on_the_info_line() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    // A viewer pick staged before the startup choice settles: the settlement
+    // maps it, declines (duplicate descriptors), and stops into the handoff.
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the decline stops the play this frame");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(
+                reason,
+                RuntimeReason::MapAmbiguous,
+                "the precise T6 reason rides the handoff, not a coarse track-map token"
+            );
+            assert_eq!(reason.wire(), "map-ambiguous");
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+            // The Info line for that reason: its own sentence, never the
+            // generic service-error one.
+            let line = super::engine_badge::line_for_wire(reason.wire());
+            assert_eq!(
+                line,
+                super::engine_badge::runtime_reason_phrase(RuntimeReason::MapAmbiguous)
+            );
+            assert_ne!(
+                line,
+                super::engine_badge::line_for_wire(RuntimeReason::ServiceError.wire()),
+                "a track-map decline must not read as the TV reported an error"
+            );
+            // The string-shaped path agrees: the wire token maps back.
+            assert_eq!(
+                nj_platform::tv::uri::diag::handoff_reason(reason.wire()),
+                RuntimeReason::MapAmbiguous
+            );
+        }
+        _ => panic!("expected the handoff to the feed"),
+    }
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
 /// The T15 basis is gathered from measured facts only: the patch marker and
 /// the sound output's class. EDID stays unclaimed (`edid=n`) until a measured
 /// signal exists — the serializer refuses to print otherwise.
@@ -919,7 +976,7 @@ fn sidecar_fetch_failure_hands_off_to_the_feed() {
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     match outcome {
         UriPumpOutcome::HandedOff { position_ms, reason } => {
-            assert_eq!(reason, "subtitle-unobtainable");
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
             assert_eq!(
                 position_ms,
                 Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
