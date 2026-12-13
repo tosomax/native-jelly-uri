@@ -280,5 +280,6 @@
   "widgets.engine.gate.rate": "ТВ-плеер недоступен: поддерживается только обычная скорость",
   "widgets.engine.gate.audio_enhancement": "ТВ-плеер недоступен: включено улучшение звука",
   "widgets.engine.gate.video_codec": "ТВ-плеер недоступен: неподдерживаемый формат видео",
-  "widgets.engine.gate.dolby_vision": "ТВ-плеер недоступен: файл Dolby Vision"
+  "widgets.engine.gate.dolby_vision": "Dolby Vision воспроизводится в плеере приложения; ТВ-плеер показал бы HDR10",
+  "widgets.engine.dv_tv_hdr10": "ТВ-плеер: изображение HDR10, а не Dolby Vision"
 }

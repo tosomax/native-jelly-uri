@@ -1127,7 +1127,11 @@
     "description": "Info-panel line: the television cannot decode this video format itself, so the app player plays the file."
   },
   "widgets.engine.gate.dolby_vision": {
-    "value": "TV player unavailable: Dolby Vision file",
-    "description": "Info-panel line: Dolby Vision files stay with the app player, which handles their presentation; the television's player would lose it."
+    "value": "Dolby Vision plays in the app's player; the TV player would show HDR10",
+    "description": "Info-panel line: this Dolby Vision file plays in the app's player because the viewer's Dolby Vision choice (Settings → Playback → Dolby Vision) keeps Profile 7 files there; the TV's player would show the HDR10 base layer instead and could pass DTS:X. The loss is named in the direction it would have happened."
+  },
+  "widgets.engine.dv_tv_hdr10": {
+    "value": "TV player: picture is HDR10, not Dolby Vision",
+    "description": "Info-panel line on a live TV-player play: the viewer's Dolby Vision choice sends this Profile 7 file to the TV's player, which shows its HDR10 base layer instead of Dolby Vision (and can pass DTS:X to a receiver)."
   }
 }

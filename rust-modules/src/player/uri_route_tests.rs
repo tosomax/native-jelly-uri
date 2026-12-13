@@ -16,8 +16,9 @@ use super::shared::PlaybackState;
 use super::uri::session::{SessionState, UriSession, LOAD_TIMEOUT_MS, SEEK_TIMEOUT_MS};
 use super::uri::tracks::TrackMapError;
 use super::uri_route::{
-    choose_backend, parked_which, poll_uri_release, surface_bound, switch_audio_uri, uri_now_ms,
-    uri_preflight_input, uri_surface_bound, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
+    choose_backend, choose_backend_at_os, parked_which, poll_uri_release, surface_bound,
+    switch_audio_uri, uri_now_ms, uri_preflight_input, uri_surface_bound, BackendChoice, UriGlue,
+    UriPlayback, UriPumpOutcome,
 };
 use super::{SHARED, TX};
 use nj_base::task::MainThread;
@@ -550,6 +551,148 @@ fn a_quarantined_engine_never_starts_uri() {
         tail.contains("uri: declined (quarantined)"),
         "the T1 decline line names the quarantine: {tail:?}"
     );
+}
+
+/// A convertible Profile 7 file (EL present, HDR10 base, CCID 6): the shape the
+/// feed path converts to single-layer 8.1 and the URI gate used to refuse outright.
+fn p7_dovi() -> crate::metadata::Dovi {
+    crate::metadata::Dovi {
+        present: true,
+        profile: 7,
+        bl_compat: 6,
+        el_present: true,
+        bl_present: true,
+        rpu_present: true,
+        ..crate::metadata::Dovi::NONE
+    }
+}
+
+/// A single-layer Profile 8.1 file: its base layer IS HDR10 and the TV's demuxer
+/// carries the DV where the firmware evidence says so — the policy must not move it.
+fn p8_dovi() -> crate::metadata::Dovi {
+    crate::metadata::Dovi {
+        present: true,
+        profile: 8,
+        bl_compat: 1,
+        bl_present: true,
+        rpu_present: true,
+        ..crate::metadata::Dovi::NONE
+    }
+}
+
+/// An opted-in direct-play session carrying `dovi`, with the frozen DV policy the
+/// resolve would have installed (`tv_player` selects it).
+fn dv_policy_session(dovi: crate::metadata::Dovi, tv_player: bool) -> crate::route::PlaybackSession {
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_url(&mut ps, "http://tv.local:8096/Videos/x/stream.mkv?static=true");
+    crate::route::set_uri_frozen_for_test(&mut ps, true);
+    crate::route::set_dv_policy_frozen_for_test(
+        &mut ps,
+        if tv_player {
+            crate::catalog::session::DvPolicy::TvPlayer
+        } else {
+            crate::catalog::session::DvPolicy::AppPlayer
+        },
+    );
+    assert!(
+        crate::route::set_stream_declaration_for_test(
+            &mut ps,
+            "hevc",
+            "eac3",
+            23.976,
+            dovi,
+            false,
+            nj_platform::devcaps::dv::DvCapability::Supported,
+        ),
+        "premise: the declared stream is installed"
+    );
+    ps
+}
+
+/// The default policy is today's behaviour: a Profile 7 file declines to the feed,
+/// which converts it and shows the Dolby Vision, and the Info gate line says the TV
+/// player would have shown HDR10 instead.
+#[test]
+fn dv_p7_with_app_policy_declines_to_feed() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::uri::session::reset_quarantine_for_test();
+    let ps = dv_policy_session(p7_dovi(), false);
+    let url = crate::route::url(&ps);
+    let input = uri_preflight_input(&ps, &url, 10, 3);
+    assert!(
+        input.opt_in && input.dolby_vision.is_some_and(|dv| dv.profile7_convertible) && !input.dv_tv_player,
+        "premise: opted-in convertible P7 under the app-player policy: {input:?}"
+    );
+    assert_eq!(
+        super::uri::preflight::check(&input),
+        Err(super::uri::preflight::Decline::DolbyVision)
+    );
+    assert_eq!(
+        choose_backend_at_os(&ps, 10, 3),
+        BackendChoice::Feed,
+        "the app-player policy keeps the Profile 7 play on the feed"
+    );
+    let line = super::engine_badge::gate_reason_phrase(super::uri::preflight::Decline::DolbyVision);
+    assert!(
+        line.contains("app's player") && line.contains("HDR10"),
+        "the Info line names the direction of the loss: {line}"
+    );
+    assert_eq!(super::engine_badge::dv_hdr10_line_for(false, true), None, "no live-TV note on a feed play");
+}
+
+/// The TV-player policy is the honest fallback, chosen: the same file is offered to
+/// the TV's player, where the picture is HDR10 — and the Info line on that live play
+/// says so, instead of the loss passing silently.
+#[test]
+fn dv_p7_with_tv_policy_plays_uri() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::uri::session::reset_quarantine_for_test();
+    let ps = dv_policy_session(p7_dovi(), true);
+    let url = crate::route::url(&ps);
+    let input = uri_preflight_input(&ps, &url, 10, 3);
+    assert!(
+        input.dv_tv_player && input.dolby_vision.is_some_and(|dv| dv.profile7_convertible),
+        "premise: convertible P7 under the TV-player policy: {input:?}"
+    );
+    assert_eq!(super::uri::preflight::check(&input), Ok(()));
+    assert_eq!(
+        choose_backend_at_os(&ps, 10, 3),
+        BackendChoice::Uri,
+        "the TV-player policy admits the Profile 7 play to the TV's player"
+    );
+    let note = super::engine_badge::dv_hdr10_line_for(true, p7_dovi().converts_to_p81())
+        .expect("the live TV play carries the HDR10 note");
+    assert!(note.contains("HDR10"), "the Info line names the picture that will show: {note}");
+}
+
+/// Profile 8 is not the policy's business: admitted wherever the TV demuxer carries
+/// it (MKV from webOS 10.3) under either policy, declined where it does not, and
+/// never carrying the HDR10 note — its picture on the TV's player IS Dolby Vision.
+#[test]
+fn dv_p8_unchanged() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::uri::session::reset_quarantine_for_test();
+    for tv_player in [false, true] {
+        let ps = dv_policy_session(p8_dovi(), tv_player);
+        assert_eq!(
+            choose_backend_at_os(&ps, 10, 3),
+            BackendChoice::Uri,
+            "P8 MKV on webOS 10.3 plays on the TV under either policy (tv={tv_player})"
+        );
+        assert_eq!(
+            choose_backend_at_os(&ps, 10, 2),
+            BackendChoice::Feed,
+            "P8 MKV before webOS 10.3 still declines under either policy (tv={tv_player})"
+        );
+        assert_eq!(
+            super::engine_badge::dv_hdr10_line_for(tv_player, p8_dovi().converts_to_p81()),
+            None,
+            "no HDR10 note for a Profile 8 play"
+        );
+    }
 }
 
 const SUB_ITEM: &str = "0123456789abcdef0123456789abcdef";
