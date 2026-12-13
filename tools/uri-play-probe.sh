@@ -41,13 +41,15 @@
 # VERDICT RULES (each rule: what it proves / what it does not prove)
 #
 # verdict: sink=bypass|mixer|unknown
-#   Rule: from ONE sndout section -- [EARC] if it carries an OutputCodec,
-#   else [ARC] -- bypass ONLY for OutputCodec=Pass-Through with
-#   Mix_option=0 in that same section; mixer ONLY for a mixer/encoder codec
-#   word (PCM, DD, DDP, AAC, MAT, AC3) with Mix_option=1 in that section.
-#   Every other combination (field absent, codec present without a 0/1 mix
-#   word, or a conflicting pair such as Pass-Through with Mix_option=1) is
-#   unknown. The basis= suffix names the section and pair actually used.
+#   Rule: [ARC] is the section the project's reference reader (lgroute.c) uses,
+#   so it decides; [EARC] is only consulted when [ARC] carries no OutputCodec.
+#   When both carry one and they disagree, the verdict is unknown
+#   (basis=section=conflict) rather than the nicer of the two.
+#   bypass ONLY for OutputCodec=Pass-Through with Mix_option=0 in that section;
+#   mixer ONLY for a mixer/encoder codec word (PCM, DD, DDP, AAC, MAT, AC3) with
+#   Mix_option=1. Every other combination (field absent, codec without a 0/1 mix
+#   word, or a conflicting pair) is unknown. The basis= suffix names the section
+#   and pair actually used.
 #   Proves: at the sample instant the kernel's own sndout account reports
 #   the bypass port unmixed (bypass) or its mixer/encoder feeding the
 #   output (mixer); this is the same word lgroute trusts.
@@ -212,16 +214,22 @@ collect() {
   PP_EARC_CODEC=$(field_from EARC OutputCodec)
   PP_EARC_MIX=$(field_from EARC Mix_option MixOption Mix)
 
-  # sink= : one section only ([EARC] preferred, else [ARC]); see header rules.
+  # sink= : [ARC] is the section the project's reference reader (lgroute.c) reads,
+  # so it decides; when [EARC] carries a different codec the pair is undecidable
+  # and the verdict is unknown -- never silently pick the nicer section.
   PP_SINK=unknown; PP_SINK_SEC=none; PP_SINK_CODEC=absent; PP_SINK_MIX=absent
-  for _sec in EARC ARC; do
-    if [ "$_sec" = EARC ]; then _c=$PP_EARC_CODEC; _m=$PP_EARC_MIX; else _c=$PP_ARC_CODEC; _m=$PP_ARC_MIX; fi
+  for _sec in ARC EARC; do
+    if [ "$_sec" = ARC ]; then _c=$PP_ARC_CODEC; _m=$PP_ARC_MIX; else _c=$PP_EARC_CODEC; _m=$PP_EARC_MIX; fi
     if [ "$_c" != absent ]; then PP_SINK_SEC=$_sec; PP_SINK_CODEC=$_c; PP_SINK_MIX=$_m; break; fi
   done
+  if [ "$PP_ARC_CODEC" != absent ] && [ "$PP_EARC_CODEC" != absent ] && [ "$PP_ARC_CODEC" != "$PP_EARC_CODEC" ]; then
+    PP_SINK_SEC=conflict
+  fi
   case "$PP_SINK_CODEC:$PP_SINK_MIX" in
     Pass-Through:0) PP_SINK=bypass ;;
     PCM:1|DD:1|DDP:1|AAC:1|MAT:1|AC3:1) PP_SINK=mixer ;;
   esac
+  [ "$PP_SINK_SEC" = conflict ] && PP_SINK=unknown
 
   # dmesg audio events: keep the last 200 matching lines for the verdicts,
   # show the last 8. The capture itself is bounded; parsing works on the copy.
