@@ -217,6 +217,10 @@ pub struct UriClient<T: UriMedia> {
     /// A `pause` was sent and not yet resumed: the next `play` send turns the
     /// epoch (mirrored by the session clock at the same send).
     paused_pending: bool,
+    /// A rung closed for a ladder climb whose unregister is not yet proven:
+    /// the next rung's `register` waits for [`UriMedia::released`] instead of
+    /// being refused "busy" by the still-lingering worker (and consumed).
+    pending_release: Option<SessionId>,
     queued_error: Option<UriEvent>,
 }
 
@@ -245,6 +249,7 @@ impl<T: UriMedia> UriClient<T> {
             attempt: 0,
             epoch: 0,
             paused_pending: false,
+            pending_release: None,
             queued_error: None,
         }
     }
@@ -318,6 +323,7 @@ impl<T: UriMedia> UriClient<T> {
         self.last_source_tracks.clear();
         self.epoch = 0;
         self.paused_pending = false;
+        self.pending_release = None;
         self.queued_error = None;
         self.url = Some(url);
         self.app_id = app_id;
@@ -361,6 +367,7 @@ impl<T: UriMedia> UriClient<T> {
     }
 
     fn fail(&mut self, _outcome: Outcome, now_ms: u64) {
+        self.pending_release = None;
         if let Some(session) = self.session.take() {
             self.transport.close(session);
         }
@@ -373,18 +380,46 @@ impl<T: UriMedia> UriClient<T> {
 
     /// The current rung's `load` was refused: close it silently (no failure reaches the
     /// player), climb once, or fail. The URL is still held, so the next rung re-loads.
+    ///
+    /// The close is not a release: the real worker lingers (~300 ms) flushing
+    /// the unload before it unregisters, and a `register` in that window is
+    /// refused "busy". Registering the next rung now would consume it on that
+    /// refusal — certain failure on the real transport, invisible to a fake
+    /// that releases at once. So the climb waits for the proven release
+    /// ([`climb_after_release`](Self::climb_after_release), driven by `poll`);
+    /// the rung is not tried until then.
     fn load_refused(&mut self, now_ms: u64) {
         if let Some(session) = self.session.take() {
             self.transport.close(session);
+            self.pending_release = Some(session);
         }
         self.tried.push(Outcome::Refused);
         match ladder_decide(&self.tried) {
             LadderStep::Register(_) => {
                 self.set_phase(ClientPhase::Registering, now_ms);
-                self.register_next(now_ms);
+                if self.pending_release.is_some() {
+                    self.climb_after_release(now_ms);
+                } else {
+                    self.register_next(now_ms);
+                }
             }
             _ => self.fail(Outcome::Refused, now_ms),
         }
+    }
+
+    /// Register the ladder's next rung iff the closed rung's release is proven.
+    /// Called from [`load_refused`](Self::load_refused) and from every `poll`
+    /// while a climb is pending; a release that never proves leaves the client
+    /// in `Registering` for the session's registration deadline, never busy.
+    fn climb_after_release(&mut self, now_ms: u64) {
+        let Some(closed) = self.pending_release else {
+            return;
+        };
+        if !self.transport.released(closed) {
+            return;
+        }
+        self.pending_release = None;
+        self.register_next(now_ms);
     }
 
     /// Send the `load` — the only call that carries `windowId`, in `option`.
@@ -509,6 +544,7 @@ impl<T: UriMedia> UriClient<T> {
             return;
         }
         self.set_phase(ClientPhase::Closing, now_ms);
+        self.pending_release = None;
         if let (Some(session), Some(media)) = (self.session, self.media_id.clone()) {
             let request = self.alloc();
             let _ = self.transport.call(session, request, "unload", &media_payload(&media));
@@ -566,6 +602,9 @@ impl<T: UriMedia> UriClient<T> {
             out.push(err);
         }
         self.update_released(now_ms);
+        if self.phase == ClientPhase::Registering && self.pending_release.is_some() {
+            self.climb_after_release(now_ms);
+        }
         let Some(session) = self.session else {
             return out;
         };
@@ -1352,16 +1391,19 @@ mod tests {
     use std::collections::VecDeque;
 
     /// A scripted bus: register outcomes are queued, every call is recorded, inbound
-    /// messages are pushed by the test, and `close` proves its release at once (the
-    /// real worker's linger is a flush allowance, not a state the client waits on
-    /// differently).
+    /// messages are pushed by the test, and `close` proves its release at once
+    /// unless `slow_release` is set — then the release is withheld until
+    /// [`finish_release`](Self::finish_release), modelling the real worker's
+    /// ~300 ms linger between `close` and unregister.
     #[derive(Default)]
     pub struct FakeTransport {
         pub register_results: VecDeque<Result<SessionId, TransportError>>,
         pub sent: Vec<(SessionId, RequestId, String, String)>,
         pub log: Vec<String>,
+        pub slow_release: bool,
         inbound: VecDeque<Inbound>,
         released_sessions: Vec<SessionId>,
+        closing_sessions: Vec<SessionId>,
         next_session: u64,
     }
 
@@ -1384,6 +1426,15 @@ mod tests {
         }
         pub fn sent_methods(&self) -> Vec<&str> {
             self.sent.iter().map(|(_, _, m, _)| m.as_str()).collect()
+        }
+        /// Prove every withheld release (the linger elapsed).
+        pub fn finish_release(&mut self) {
+            self.slow_release = false;
+            for session in std::mem::take(&mut self.closing_sessions) {
+                if !self.released_sessions.contains(&session) {
+                    self.released_sessions.push(session);
+                }
+            }
         }
     }
 
@@ -1414,7 +1465,11 @@ mod tests {
         }
         fn close(&mut self, session: SessionId) {
             self.log.push("close".into());
-            if !self.released_sessions.contains(&session) {
+            if self.slow_release {
+                if !self.closing_sessions.contains(&session) {
+                    self.closing_sessions.push(session);
+                }
+            } else if !self.released_sessions.contains(&session) {
                 self.released_sessions.push(session);
             }
         }
@@ -1538,6 +1593,50 @@ mod tests {
         );
         client.poll(6);
         assert_eq!(client.media_id().map(|m| m.as_str()), Some("m2"));
+    }
+
+    #[test]
+    fn anon_rung_survives_a_slow_named_release() {
+        let mut client = registered_named();
+        // The real worker lingers ~300 ms between close and unregister; a
+        // register in that window is refused "busy". Withhold the release.
+        client.transport().slow_release = true;
+        let request = client.send_load(Some("win1".into()), 2).unwrap();
+        client.transport().queue(
+            request,
+            "load",
+            r#"{"returnValue":false,"error":{"errorCode":-1,"errorText":"Denied method call load"}}"#,
+        );
+        let events = client.poll(3);
+        assert!(events.is_empty(), "a refused rung is silent: {events:?}");
+        // Named is closed but unreleased: the anon rung must not be attempted
+        // (attempting now would consume it on the busy refusal), and the
+        // client must not fail.
+        assert!(
+            !client.transport().log.iter().any(|l| l == "register:anon"),
+            "no register while the named release is unproven: {:?}",
+            client.transport().log
+        );
+        assert_eq!(client.phase(), ClientPhase::Registering);
+        client.poll(4);
+        client.poll(5);
+        assert!(
+            !client.transport().log.iter().any(|l| l == "register:anon"),
+            "still no register before the release is proven: {:?}",
+            client.transport().log
+        );
+        assert_eq!(client.phase(), ClientPhase::Registering, "the rung survives the wait");
+        // The linger elapses: the release is proven, and only now is anon tried.
+        client.transport().finish_release();
+        client.poll(6);
+        assert!(
+            client.transport().log.iter().any(|l| l == "register:anon"),
+            "anon registers once the release is proven: {:?}",
+            client.transport().log
+        );
+        assert_eq!(client.shape(), Some(Shape::Anon));
+        client.poll(7);
+        assert_eq!(client.phase(), ClientPhase::Registered);
     }
 
     #[test]
