@@ -91,7 +91,9 @@ pub trait UriMedia {
 /// Which bus identity a rung speaks as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// The named media client the Developer Mode role file grants the media service.
+    /// The named media client the Developer Mode role file grants the media service:
+    /// `protocol::NAMED_CLIENT_NAME`, inside the granted `com.webos.media.client.*`
+    /// family — never the app id, which sits outside that family.
     Named,
     /// The plain anonymous client the rest of this app's LS2 uses.
     Anon,
@@ -888,8 +890,9 @@ impl<T: UriMedia> UriClient<T> {
 }
 
 /// The closed code for a transport refusal: -1027 when the hub's words carry it
-/// (the dev-mode role refusal), else the `denied` marker. The hub text itself is
-/// never logged; only this projection is.
+/// (the dev-mode role refusal), -1028 when they carry the name-in-use refusal,
+/// else the `denied` marker. The hub text itself is never logged; only this
+/// projection is.
 fn refusal_code_of(err: &TransportError) -> RefusalCode {
     match err {
         TransportError::Refused(text) => refusal_code_of_text(text),
@@ -900,6 +903,8 @@ fn refusal_code_of(err: &TransportError) -> RefusalCode {
 fn refusal_code_of_text(text: &str) -> RefusalCode {
     if text.contains("-1027") {
         RefusalCode::Code(-1027)
+    } else if text.contains("-1028") {
+        RefusalCode::Code(-1028)
     } else {
         RefusalCode::Denied
     }
@@ -982,6 +987,7 @@ mod worker {
     //! same symbol shapes this crate's `webos::ls2` already uses. The registration
     //! outlives the play: `unload` is flushed through a ~300 ms linger before unregister,
     //! because uMediaserver unloads a pipeline whose load client leaves the bus.
+    use super::super::protocol::NAMED_CLIENT_NAME;
     use super::{Inbound, UriMedia, RequestId, SessionId, Shape, TransportError};
     use std::collections::VecDeque;
     use std::ffi::{CStr, CString};
@@ -1119,7 +1125,7 @@ mod worker {
         }
         let name = match shape {
             Shape::Named => Some(
-                CString::new(nj_base::paths::app_id()).map_err(|_| "app id holds a NUL".to_owned())?,
+                CString::new(NAMED_CLIENT_NAME).map_err(|_| "client name holds a NUL".to_owned())?,
             ),
             Shape::Anon => None,
         };
@@ -1521,6 +1527,40 @@ mod tests {
         assert_eq!(
             ladder_decide(&[Outcome::Refused, Outcome::Refused, Outcome::Refused]),
             LadderStep::Failed
+        );
+    }
+
+    #[test]
+    fn the_named_rung_registers_the_media_client_name_not_the_app_id() {
+        let source = include_str!("client.rs");
+        let register = source
+            .split("fn register(shape: Shape)")
+            .nth(1)
+            .and_then(|rest| rest.split("fn unregister").next())
+            .expect("worker register present");
+        assert!(register.contains("NAMED_CLIENT_NAME"), "{register}");
+        assert!(!register.contains("app_id"), "{register}");
+    }
+
+    #[test]
+    fn refusal_codes_project_onto_the_closed_vocabulary() {
+        assert_eq!(
+            refusal_code_of_text("code -1027: Invalid permissions"),
+            RefusalCode::Code(-1027)
+        );
+        assert_eq!(
+            refusal_code_of_text("code -1028: already registered"),
+            RefusalCode::Code(-1028)
+        );
+        assert_eq!(
+            refusal_code_of_text("Denied method call load"),
+            RefusalCode::Denied
+        );
+        assert_eq!(refusal_code_of_text(""), RefusalCode::Denied);
+        assert_eq!(refusal_code_of(&TransportError::Gone), RefusalCode::Denied);
+        assert_eq!(
+            refusal_code_of(&TransportError::Refused("code -1028".into())),
+            RefusalCode::Code(-1028)
         );
     }
 
