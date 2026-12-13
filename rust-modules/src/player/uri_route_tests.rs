@@ -16,8 +16,8 @@ use super::shared::PlaybackState;
 use super::uri::session::{SessionState, UriSession, LOAD_TIMEOUT_MS, SEEK_TIMEOUT_MS};
 use super::uri::tracks::TrackMapError;
 use super::uri_route::{
-    choose_backend, poll_uri_release, surface_bound, switch_audio_uri, uri_now_ms,
-    uri_preflight_input, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
+    choose_backend, parked_which, poll_uri_release, surface_bound, switch_audio_uri, uri_now_ms,
+    uri_preflight_input, uri_surface_bound, BackendChoice, UriGlue, UriPlayback, UriPumpOutcome,
 };
 use super::{SHARED, TX};
 use nj_base::task::MainThread;
@@ -974,6 +974,121 @@ fn uri_window_publishes_the_opaque_surface_bit() {
     session.stop(20);
     assert!(poll_uri_release(&mut session, &token, 21));
     assert!(!surface_bound(&session), "released: the bit clears");
+}
+
+/// Defect C: while a URI release is PARKED the live slot is empty but the
+/// exported window is still live (until the settle destroys it), so the
+/// engine projection must keep answering `Uri` and the surface bit must stay
+/// bound — answering `None`/false for the empty slot took the badge away and
+/// covered a still-playing picture with the opaque app surface. Both truths
+/// return only at the settle. The delayed-release window truth is driven on
+/// the fake (the adapter's production transport cannot create a window on a
+/// host), through the same generic projections the adapter calls; the
+/// adapter half pins `which()` over its own parked slot.
+#[test]
+fn parking_keeps_the_engine_and_surface_truthful() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    // Fake half: a stop whose release is delayed — the parked state.
+    let mut session = UriSession::new(
+        FakeMedia {
+            release_after_polls: 3,
+            ..FakeMedia::default()
+        },
+        FakeWindow::default(),
+    );
+    session.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv?static=true&ApiKey=t".into(),
+        "app",
+        None,
+        None,
+        90_000_000_000,
+        "mkv",
+        "hevc",
+        2,
+        0,
+        None,
+        0,
+    );
+    let token = mt();
+    let _ = session.poll(10, &token);
+    assert!(session.window_live(), "premise: window bound before the stop");
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    let _ = session.poll(11, &token);
+    session.stop(20);
+    assert!(
+        !poll_uri_release(&mut session, &token, 21),
+        "premise: the release is still owed — this session is parked"
+    );
+    assert_eq!(
+        parked_which(Some(&session)),
+        Some(super::uri_route::Which::Uri),
+        "parked: the engine projection stays Uri"
+    );
+    assert!(
+        uri_surface_bound(None, Some(&session)),
+        "parked: the window is still live, so the surface stays bound"
+    );
+    assert!(surface_bound(&session), "the parked session's own window bit");
+
+    // The settle: only now do both projections go away (the window is
+    // destroyed inside it, and the parked session is taken after it).
+    let mut done = false;
+    for now in 22..40 {
+        if poll_uri_release(&mut session, &token, now) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the delayed release settles on a later poll");
+    assert!(!session.window_live(), "the settle destroyed the window");
+    assert_eq!(parked_which(None::<&TestSession>), None, "settle taken: no engine");
+    assert!(
+        !uri_surface_bound(None::<&TestSession>, None::<&TestSession>),
+        "settle taken: the surface bit clears with the window"
+    );
+
+    // Adapter half: `pa.which()` over the adapter's own parked slot. The host
+    // transport releases at once, so the parked state is installed directly
+    // (the projection under test does not care how the session got parked).
+    let mut pa = PlayerAdapter::new(mt());
+    assert_eq!(pa.which(), None, "empty slot, nothing parked");
+    let mut prod: UriPlayback = UriSession::new(
+        nj_platform::tv::uri::DefaultTransport::default(),
+        SinkExportedWindow::new(),
+    );
+    prod.begin(
+        "http://tv.local:8096/Videos/x/stream.mkv".into(),
+        "app",
+        None,
+        None,
+        90_000_000_000,
+        "mkv",
+        "hevc",
+        0,
+        0,
+        None,
+        uri_now_ms(),
+    );
+    prod.stop(uri_now_ms());
+    pa.park_uri_release(prod);
+    assert!(pa.has_pending_uri_release(), "premise: a release is parked");
+    assert_eq!(
+        pa.which(),
+        Some(super::uri_route::Which::Uri),
+        "parked: the badge stays TV while the release is owed"
+    );
+    assert!(
+        pa.poll_pending_uri_release_once(uri_now_ms()),
+        "the host transport's release settles in one poll"
+    );
+    let _ = pa.take_pending_uri_release();
+    assert_eq!(pa.which(), None, "settle taken: the badge goes absent with the window");
+    assert!(!pa.uri_surface_bound(), "settle taken: no URI window bounds the surface");
 }
 
 /// The conformance scenario (plan v5 D8): start → seek → track change → end of

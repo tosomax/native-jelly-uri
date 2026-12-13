@@ -304,13 +304,42 @@ impl PlayerAdapter {
     /// never a stored flag that could drift from it. Its consumer is
     /// `player::observe_video_plane`, which republishes it into the render
     /// path's `SHARED.dg_engine_kind` mirror (plan R1; `engine_badge`).
+    ///
+    /// An empty live slot is not the whole truth while a URI release is PARKED
+    /// (`pending_uri_release`): teardown emptied the slot, but the parked
+    /// session's exported window is still live until its settle destroys it (up
+    /// to the session's `RELEASE_ALLOWANCE_MS`), and the TV player is still the
+    /// engine on the panel. Answering `None` there made the badge vanish and
+    /// the opaque-surface bit drop over a video still playing, with no log
+    /// line. The parked session therefore projects `Uri` too — the same
+    /// engine identity the live arm reports before its window exists — and
+    /// the projection returns to `None` only when the settle has taken the
+    /// parked session (window destroyed).
     #[inline]
     pub(crate) fn which(&self) -> Option<Which> {
         match self.session {
             Some(Session::Feed(_)) => Some(Which::Feed),
             Some(Session::Uri { .. }) => Some(Which::Uri),
-            None => None,
+            None => super::uri_route::parked_which(
+                self.pending_uri_release.as_ref().map(|p| &p.session),
+            ),
         }
+    }
+
+    /// Is a URI window live on the panel — the live session's, or the PARKED
+    /// release's while its settle is still owed (see [`which`](Self::which)):
+    /// the window outlives the slot it was emptied from, so the opaque-surface
+    /// bit must follow the window, not the slot. `observe_video_plane` is the
+    /// consumer.
+    pub(crate) fn uri_surface_bound(&self) -> bool {
+        let live = match &self.session {
+            Some(Session::Uri { session, .. }) => Some(session),
+            _ => None,
+        };
+        super::uri_route::uri_surface_bound(
+            live,
+            self.pending_uri_release.as_ref().map(|p| &p.session),
+        )
     }
 
     /// Is a session live? Distinct from [`engine`](Self::engine) because it answers without taking

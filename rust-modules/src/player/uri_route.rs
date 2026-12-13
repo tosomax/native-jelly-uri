@@ -125,6 +125,33 @@ pub(crate) fn surface_bound<T: UriMedia, W: ExportedWindow>(u: &UriSession<T, W>
     u.window_live()
 }
 
+/// The engine a PARKED URI release still projects: `Uri` while the parked
+/// session exists, `None` once it has been taken after its settle. Teardown
+/// empties the live slot before the bus release confirms, but the parked
+/// session's window is still live in that interval (destroyed only inside the
+/// settle), so the badge must keep naming the TV player until the settle —
+/// answering `None` for an empty slot took the badge away over a live
+/// picture. Generic over the session's transport/window so the host tests
+/// can drive it with the scripted fake; the production caller is
+/// `PlayerAdapter::which`.
+pub(crate) fn parked_which<T: UriMedia, W: ExportedWindow>(
+    parked: Option<&UriSession<T, W>>,
+) -> Option<Which> {
+    parked.map(|_| Which::Uri)
+}
+
+/// Whether ANY URI session that still owns the panel has a live window: the
+/// live session's, or a parked release's while its settle is still owed and
+/// its window not yet destroyed. The opaque-surface bit follows the window,
+/// not the slot it was emptied from. Generic for the same reason as
+/// [`parked_which`]; the production caller is `PlayerAdapter::uri_surface_bound`.
+pub(crate) fn uri_surface_bound<T: UriMedia, W: ExportedWindow>(
+    live: Option<&UriSession<T, W>>,
+    parked: Option<&UriSession<T, W>>,
+) -> bool {
+    live.is_some_and(surface_bound) || parked.is_some_and(surface_bound)
+}
+
 /// Process-monotonic milliseconds for every URI deadline: one clock for `begin`,
 /// the pump's `poll`, pause/resume/seek sends and teardown drives, so a deadline
 /// measured at send time is the one checked at poll time.
