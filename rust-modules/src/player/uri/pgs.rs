@@ -719,6 +719,7 @@ pub(crate) fn install(raw: Vec<u8>, identity: SourceIdentity) -> Result<usize, P
 /// one was installed. Idempotent — the pump and teardown paths call it on
 /// every frame/teardown and only the first finds anything to free.
 pub(crate) fn stop() -> bool {
+    SEEK_LANDED.store(false, Ordering::Relaxed);
     cancel_pending();
     let was = lock_active().take().is_some();
     if was {
@@ -929,7 +930,7 @@ mod tests {
         assert_eq!(index[1].pcs_state, 0x80, "the cue opens an epoch");
         assert_eq!(index[1].num_objects, 1);
         let stripped = index[0].stripped_from(&raw);
-        assert_eq!(&stripped[..3], &[SEG_PCS, 0, 11], "type+size prefix, PG header gone");
+        assert_eq!(stripped[..3].to_vec(), vec![SEG_PCS, 0, 11], "type+size prefix, PG header gone");
         assert!(stripped.ends_with(&[SEG_END, 0, 0]));
         assert_eq!(first_at_or_after(&index, 0), 0);
         assert_eq!(first_at_or_after(&index, index[0].pts_ns), 0);
@@ -997,6 +998,7 @@ mod tests {
 
     #[test]
     fn advance_decodes_due_sets_only_once_in_order() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
         // First sighting positions the cursor; everything within AHEAD is due.
         let (seen, repositions, n) = recorded(&mut source, 0);
@@ -1014,6 +1016,7 @@ mod tests {
 
     #[test]
     fn seek_back_repositions_to_the_cue_in_progress() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
         let (seen, _, _) = recorded(&mut source, 10 * SEC_NS);
         assert_eq!(seen, vec![3 * SEC_NS], "mid-gap: the 3 s cue is in progress");
@@ -1024,6 +1027,7 @@ mod tests {
 
     #[test]
     fn seek_past_the_last_content_set_publishes_nothing() {
+        let _serial = nj_base::testlock::serial();
         // Last set is a cue with no following CLEAR: a playhead beyond it must
         // not re-decode (and re-show) it forever.
         let mut source = PgsSource::new(stream_at(&[1, 2]), test_identity(7)).unwrap();
@@ -1046,6 +1050,7 @@ mod tests {
 
     #[test]
     fn seek_walks_back_to_an_epoch_start_set() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(epoch_stream(), test_identity(7)).unwrap();
         // Seeking into the 3 s partial set starts decoding at the 1 s epoch
         // start, so palette state is re-established in order.
@@ -1062,6 +1067,7 @@ mod tests {
 
     #[test]
     fn small_backward_seek_repositions_at_the_landing_not_the_send() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
         let _ = recorded(&mut source, 3 * SEC_NS);
         // A 1 s backward seek is SENT while the clock is frozen at 3 s: the
@@ -1082,6 +1088,7 @@ mod tests {
 
     #[test]
     fn pending_seek_also_lands_by_playhead_motion() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
         let _ = recorded(&mut source, 3 * SEC_NS);
         source.note_seek(2 * SEC_NS);
@@ -1145,6 +1152,7 @@ mod tests {
 
     #[test]
     fn stale_pending_seek_is_dropped_and_jump_detection_resumes() {
+        let _serial = nj_base::testlock::serial();
         let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
         let _ = recorded(&mut source, 3 * SEC_NS);
         source.note_seek(90 * SEC_NS);
