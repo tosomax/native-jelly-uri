@@ -2471,7 +2471,7 @@ mod tests {
         session.client_mut().transport().queue(
             sub,
             "subscribe",
-            r#"{"audioInfo":{"track":1,"tracks":[{"index":3,"codec":"AAC","channels":2},{"index":4,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+            r#"{"audioInfo":{"track":8,"tracks":[{"index":7,"codec":"AAC","channels":2},{"index":8,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
         );
         tick(&mut session, 103);
         assert!(!session.tracks_follow_source(), "the explicit list is not fused");

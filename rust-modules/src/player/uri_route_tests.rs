@@ -1950,6 +1950,14 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
         .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 33);
     assert_eq!(session.selected_audio(), Some(1), "the first claimed switch landed");
+    // The confirmation resumed play; the service's `playing` returns the
+    // session to Playing, where the next claim is serviced.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 34);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing again");
     SHARED.desired_audio_idx.store(2, Relaxed);
     crate::route::request_user_route_intent(
         &ps,
@@ -1957,7 +1965,7 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
     );
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    let outcome = pump(&mut ps, &mut session, &mut glue, 34);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 35);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the second claim is serviced in place");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
@@ -1978,20 +1986,28 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
         .client_mut()
         .transport()
         .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
-    pump(&mut ps, &mut session, &mut glue, 35);
+    pump(&mut ps, &mut session, &mut glue, 36);
     session
         .client_mut()
         .transport()
         .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
-    pump(&mut ps, &mut session, &mut glue, 36);
+    pump(&mut ps, &mut session, &mut glue, 37);
     assert_eq!(session.selected_audio(), Some(2), "the second claimed switch landed");
+    // As after the first landing, the resumed play reports `playing` before
+    // the next claim is serviced.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 38);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing again");
     // A different route action is still claimable after the URI claims (and
     // is rejected by this lane, settling straight back to Stable).
     SHARED.desired_audio_idx.store(-1, Relaxed);
     crate::route::request_user_route_intent(&ps, crate::route::UserRouteIntent::Retranscode);
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    let outcome = pump(&mut ps, &mut session, &mut glue, 37);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 39);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the other claim is serviced too");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
@@ -2016,7 +2032,7 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
     );
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    let outcome = pump(&mut ps, &mut session, &mut glue, 38);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 40);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the out-of-range claim closes in place");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
@@ -2040,7 +2056,7 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
     );
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    let outcome = pump(&mut ps, &mut session, &mut glue, 39);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 41);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the unset claim closes quietly");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
@@ -2353,13 +2369,21 @@ fn fused_same_descriptor_switch_sends_by_ordinal_and_confirms() {
         .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 103);
     assert_eq!(session.selected_audio(), Some(1), "trackSelected landed AC3 #1");
+    // The confirmation resumed the play; the service's `playing` puts the
+    // session back in Playing, where a further switch is selectable.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 104);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing again");
     // AC3 #1 (1) -> AC3 #2 (2): SAME descriptor. On the fused list this sends
     // index 2 and confirms by the attributed index — the switch the device
     // file always needed and the same-descriptor veto used to swallow.
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
     assert_eq!(
-        switch_audio_uri(&ps, &mut session, 2, 104),
+        switch_audio_uri(&ps, &mut session, 2, 105),
         Ok(super::uri_route::AudioSwitchOutcome::Sent),
         "the same-descriptor fused row is sent, not skipped"
     );
@@ -2384,13 +2408,13 @@ fn fused_same_descriptor_switch_sends_by_ordinal_and_confirms() {
         .client_mut()
         .transport()
         .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
-    pump(&mut ps, &mut session, &mut glue, 105);
+    pump(&mut ps, &mut session, &mut glue, 106);
     let before_log = eventlog_len();
     session
         .client_mut()
         .transport()
         .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
-    pump(&mut ps, &mut session, &mut glue, 106);
+    pump(&mut ps, &mut session, &mut glue, 107);
     assert_eq!(session.selected_audio(), Some(2), "trackSelected landed AC3 #2 by index");
     let tail = eventlog_tail_from(before_log);
     assert!(
