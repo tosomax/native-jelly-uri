@@ -2131,7 +2131,7 @@ fn claim_double_pick_decline_restores_landed_track_projection() {
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
     let outcome = pump(&mut ps, &mut session, &mut glue, 32);
-    assert!(matches!(outcome, UriPump Outcome::Live));
+    assert!(matches!(outcome, UriPumpOutcome::Live));
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
         !sent.iter().any(|(_, m, _)| m == "selectTrack"),
