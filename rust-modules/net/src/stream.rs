@@ -2082,7 +2082,13 @@ fn hs_chunk_size_line_ready(hs: &HttpStream) -> bool {
     buf[i..].contains(&b'\n')
 }
 
-fn hs_body_incomplete(hs: &HttpStream) -> bool {
+/// Whether the transport cannot prove this response body is whole: not
+/// finished, and either chunked (terminator never seen) or sized short of its
+/// `Content-Length`. A close-delimited body at clean EOF is complete by this
+/// measure (there is nothing to fall short of). `pub` for `crate::http`'s
+/// bounded-probe arm, which must refuse a truncated body instead of handing
+/// back a partial answer.
+pub fn hs_body_incomplete(hs: &HttpStream) -> bool {
     if hs.body_done != 0 {
         return false;
     }

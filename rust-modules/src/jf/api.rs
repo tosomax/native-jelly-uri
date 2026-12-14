@@ -1343,6 +1343,161 @@ mod tests {
         super::super::seat::forget(&origin);
     }
 
+    /// Two complete display sets as a minimal valid `.sup` prefix/suffix pair
+    /// (PCS+WDS+END each) — only their byte lengths matter to the transport
+    /// tests: a body cut after the first set ends exactly on a set boundary.
+    fn two_pgs_sets() -> Vec<u8> {
+        fn seg(out: &mut Vec<u8>, typ: u8, payload: &[u8]) {
+            out.extend_from_slice(b"PG");
+            out.extend_from_slice(&90_000u32.to_be_bytes());
+            out.extend_from_slice(&90_000u32.to_be_bytes());
+            out.push(typ);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            seg(&mut out, 0x16, &[0u8; 11]);
+            seg(&mut out, 0x17, &[0u8; 10]);
+            seg(&mut out, 0x80, &[]);
+        }
+        out
+    }
+
+    #[test]
+    fn raw_fetch_truncated_bodies_are_none_never_partial_streams() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // Declared length covers both sets; the server sends only the first
+        // complete set and closes. A parser would accept that prefix as a
+        // valid (partial) PGS stream — the TRANSPORT must refuse it, so no
+        // partial track can ever install.
+        let full = two_pgs_sets();
+        let half = full.len() / 2;
+        let (origin, server) = one_shot_raw_server({
+            let part = full[..half].to_vec();
+            move |s: &mut std::net::TcpStream| {
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = s.write_all(&part);
+            }
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(
+            client.subtitle_stream_raw(RAW_KEY, "pgs"),
+            None,
+            "short Content-Length at a clean set boundary is still truncated"
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // Chunked and truncated: valid chunks, then close before the
+        // terminating zero chunk.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+            );
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "unterminated chunked body");
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // Chunked and complete DOES ride back whole.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            );
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs").as_deref(), Some(b"hello".as_slice()));
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_slow_drip_body_hits_the_total_deadline() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // One byte every 50 ms under a huge declared length: every single recv
+        // is well inside any per-read inactivity timeout, so only the TOTAL
+        // deadline can end this fetch.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n");
+            for _ in 0..200 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        let client = raw_test_client(&origin);
+        let j = client.jf().expect("a registered seat");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            j.subtitle_stream_raw_limited(RAW_KEY, "pgs", 1024, 1),
+            None,
+            "a slow-drip body is refused at the total deadline"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the fetch ended at its deadline ({:?}), not the server's pace",
+            started.elapsed()
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_never_follows_a_redirect_and_carries_the_auth_header() {
+        let _g = nj_base::testlock::serial();
+        use std::io::{Read, Write};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+        let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
+        let server = std::thread::spawn(move || {
+            let mut head = String::new();
+            let mut accepts = 0usize;
+            // Serve the first request with a redirect, then keep accepting
+            // briefly: a following client would show up as a second accept.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                match srv.accept() {
+                    Ok((mut s, _)) => {
+                        accepts += 1;
+                        if accepts == 1 {
+                            let mut req = [0u8; 8192];
+                            let n = s.read(&mut req).unwrap_or(0);
+                            head = String::from_utf8_lossy(&req[..n]).into_owned();
+                            let _ = s.write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            (head, accepts)
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "a redirect is no stream");
+        let (head, accepts) = server.join().unwrap();
+        assert_eq!(accepts, 1, "the redirect was not followed: {head:?}");
+        assert!(head.contains("Authorization: MediaBrowser"), "auth rides the header: {head:?}");
+        assert!(head.contains("/Stream.pgs"), "and the .pgs path verbatim: {head:?}");
+        super::super::seat::forget(&origin);
+    }
+
     #[test]
     fn raw_fetch_cap_aborts_the_body_in_flight() {
         let _g = nj_base::testlock::serial();
