@@ -777,7 +777,10 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
 /// list) has arrived: map the carried container ordinal to a service index and
 /// let the session's verified select path apply it. A mapping that cannot be
 /// forced (duplicates, count mismatch) stops the play into its one handoff — the
-/// viewer hears the wrong track or the feed, never a guess.
+/// viewer hears the wrong track or the feed, never a guess. The decline settles
+/// the choice too (`startup_audio_done`), so the stop it sends is never
+/// re-derived — one T6 decline, one stop — on every poll until the release
+/// lands.
 fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
     ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -814,6 +817,11 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
             glue.startup_audio_done = true;
         }
         Err(e) => {
+            // Settled, declined — before the stop below: never re-run the
+            // settle for this attempt. Without this the stop left the session
+            // in a state this function re-entered every poll, re-emitting the
+            // T6 decline (and this line) until the release settled.
+            glue.startup_audio_done = true;
             super::log(&format!(
                 "player: TV-player audio track mapping declined ({})",
                 e.as_log_reason().wire()
@@ -981,9 +989,26 @@ fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
 /// Map a container audio ordinal to its service index and select it, verified by
 /// the session (`audioInfo` agreement / attributed `trackSelected`). The mapping
 /// input is the service's own `sourceInfo` track list — the container-side facts
-/// the load itself reported — against its `audioInfo` list. `Err` is a mapping
-/// refusal (`Ambiguous` for duplicate descriptors, never a guessed order), and
-/// every refusal emits its T6 line before returning.
+/// the load itself reported — against its `audioInfo` list (normalized by the
+/// session: a single current-track `audioInfo` is expanded onto the
+/// `sourceInfo` rows, so the two lists line up and the map over them is the
+/// identity). `Err` is a mapping refusal (`Ambiguous` for duplicate
+/// descriptors, never a guessed order), and every refusal emits its T6 line
+/// before returning.
+///
+/// Fast path (the Plyn hypothesis, not yet confirmed by the service): the
+/// index `selectTrack` takes is assumed to be the track's ordinal in the file,
+/// so the session's reported selected index is compared against the requested
+/// track before any mapping. In the fused device lists the `sourceInfo`
+/// rows carry fallback indices `0..n`, so the requested ordinal's own index
+/// *is* the ordinal (`selected_audio() == Some(container_ordinal)`); with an
+/// explicit service-indexed `sourceInfo` list the row's stated index is the
+/// same comparison in the service's own numbering. When they already agree
+/// there is nothing to select or verify, and duplicate descriptors cannot
+/// decline the track the service itself is already playing. A switch to a
+/// *different* ordinal still goes through the forced mapping below and sends
+/// `selectTrack` with the mapped index — the device's `trackSelected` / next
+/// `audioInfo` remains the confirmation that the hypothesis holds on the set.
 pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     _ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -995,6 +1020,16 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     if service.is_empty() || source.is_empty() {
         emit_map_declined(u, service.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
+    }
+    // Already playing the requested track (fast path, doc above): in the fused
+    // lists the requested row's index is the container ordinal itself, so this
+    // is `selected_audio() == Some(container_ordinal)` there. Nothing to map,
+    // select or verify — duplicate descriptors do not decline the service's
+    // own current track.
+    if let Some(want) = source.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) {
+        if u.selected_audio() == Some(want.index) {
+            return Ok(());
+        }
     }
     let container: Vec<ContainerTrack> = source
         .iter()

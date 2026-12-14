@@ -1142,6 +1142,179 @@ fn a_track_map_decline_names_its_real_reason_on_the_info_line() {
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
+/// The captured on-device shape that used to decline every multi-audio file:
+/// `audioInfo` names only the current track (`{"track":0,"mediaId":"m1"}`, no
+/// codec or channels) while `sourceInfo.programInfo[].audioTrackInfo` lists
+/// all three. The session expands the single report onto the programme rows,
+/// so the carried pick (ordinal 0, the service's own current track) settles
+/// in place — no `selectTrack`, no stop, no handoff.
+#[test]
+fn single_audio_info_and_programme_source_tracks_settle_without_handoff() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}],"mediaId":"m1"}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    SHARED.desired_audio_idx.store(0, Relaxed);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "settled in place, no handoff");
+    assert_eq!(session.tracks().len(), 3, "premise: the single report expanded");
+    assert!(session.tracks()[0].selected, "track 0 is the reported current track");
+    assert_eq!(session.selected_audio(), Some(0));
+    assert!(
+        !session
+            .client_mut()
+            .transport()
+            .sent
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack" || m == "unload"),
+        "already selected: no selectTrack and no stop"
+    );
+    // A direct switch to the same ordinal is likewise Ok, sending nothing.
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 0, 100).expect("already-selected ordinal settles");
+    assert!(
+        !session.client_mut().transport().sent[before..]
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack"),
+        "nothing sent for the already-selected ordinal"
+    );
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+/// Switching away from the current track on a fused list: the `sourceInfo`
+/// rows carry fallback indices `0..n` (no `index` field on the device), so
+/// the identity map sends ordinal 1 as service index 1 — the Plyn
+/// index == ordinal hypothesis — and the switch lands only on the service's
+/// `trackSelected` agreement. Here the source list arrives a poll *after*
+/// the single-track `audioInfo` and the expansion still applies.
+#[test]
+fn fused_switch_to_another_ordinal_selects_its_index_and_verifies() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert_eq!(session.tracks().len(), 3, "premise: late sourceInfo expanded the single report");
+    assert!(session.tracks()[0].selected);
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 1, 100).expect("identity map over the fused lists");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "ordinal 1 selects service index 1: {sent:?}"
+    );
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.selected_audio(), Some(0), "the ack alone does not land it");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    assert_eq!(session.selected_audio(), Some(1), "trackSelected confirms the fused-index switch");
+}
+
+/// Duplicate descriptors decline a switch to the *other* duplicate (above,
+/// still `Ambiguous`) — but never the track the service already reports as
+/// selected: that ordinal settles Ok with nothing sent, map or no map.
+#[test]
+fn duplicate_descriptors_already_selected_ordinal_is_ok_other_still_declines() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"AAC","channels":2,"language":"en"},{"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert_eq!(session.tracks().len(), 2, "premise: expanded onto the duplicate rows");
+    assert!(session.tracks()[0].selected);
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 0, 100)
+        .expect("already-selected ordinal, duplicates or not");
+    assert!(
+        !session.client_mut().transport().sent[before..]
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack"),
+        "nothing sent for the already-selected ordinal"
+    );
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 1, 100),
+        Err(TrackMapError::Ambiguous),
+        "the other duplicate is genuinely ambiguous and still declines"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..]
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack"),
+        "a declined switch sends nothing"
+    );
+}
+
+/// The startup decline used to repeat every poll until the release settled
+/// (the `map declined` spam on the device log): the settle is done once the
+/// first decline stops the play, so one attempt emits exactly one T6 line
+/// and sends exactly one stop.
+#[test]
+fn a_startup_map_decline_emits_one_t6_and_one_stop() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    let attempt = session.attempt();
+    let before = eventlog_len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the decline stops the play this frame");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(
+        matches!(outcome, UriPumpOutcome::HandedOff { reason: RuntimeReason::MapAmbiguous, .. }),
+        "the one handoff carries the precise reason"
+    );
+    // Further polls must not re-decline or re-stop.
+    let _ = pump(&mut ps, &mut session, &mut glue, 32);
+    let _ = pump(&mut ps, &mut session, &mut glue, 33);
+    let tail = eventlog_tail_from(before);
+    let needle = format!("uri#{attempt}: map declined");
+    assert_eq!(
+        tail.matches(needle.as_str()).count(),
+        1,
+        "exactly one T6 decline per attempt: {tail:?}"
+    );
+    assert_eq!(
+        session
+            .client_mut()
+            .transport()
+            .sent
+            .iter()
+            .filter(|(_, m, _)| m == "unload")
+            .count(),
+        1,
+        "exactly one stop per attempt"
+    );
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
 /// The T15 basis is gathered from measured facts only: the patch marker and
 /// the sound output's class. EDID stays unclaimed (`edid=n`) until a measured
 /// signal exists — the serializer refuses to print otherwise.
