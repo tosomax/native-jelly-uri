@@ -749,13 +749,35 @@ fn synthetic_pgs() -> Vec<u8> {
         out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         out.extend_from_slice(payload);
     }
-    let mut out = Vec::new();
-    for seconds in [1_u32, 2, 3] {
-        // A PCS payload of the measured size (19 bytes), contents irrelevant here.
-        seg(&mut out, seconds * 90_000, 0x14, &[0u8; 19]);
-        seg(&mut out, seconds * 90_000, 0x80, &[]);
+    fn cue_set(out: &mut Vec<u8>, pts_tick: u32) {
+        seg(out, pts_tick, 0x16, &[0u8; 19]); // PCS
+        seg(out, pts_tick, 0x17, &[0u8; 10]); // WDS
+        seg(out, pts_tick, 0x14, &[0xAA; 8]); // PDS
+        seg(out, pts_tick, 0x15, &[0xBB; 8]); // ODS
+        seg(out, pts_tick, 0x80, &[]); // END
     }
+    fn clear_set(out: &mut Vec<u8>, pts_tick: u32) {
+        seg(out, pts_tick, 0x16, &[0u8; 11]); // PCS, empty composition
+        seg(out, pts_tick, 0x17, &[0u8; 10]); // WDS
+        seg(out, pts_tick, 0x80, &[]); // END
+    }
+    let mut out = Vec::new();
+    cue_set(&mut out, 1 * 90_000);
+    clear_set(&mut out, 2 * 90_000);
+    cue_set(&mut out, 3 * 90_000);
     out
+}
+
+/// The identity `prepare_uri_subtitles` builds for an `embedded_sub_session`
+/// pick (server unset in these fixtures, item/source GUIDs as built there).
+fn pgs_id(index: i64, sid: i64) -> super::uri::pgs::SourceIdentity {
+    super::uri::pgs::SourceIdentity {
+        server: crate::catalog::ServerId::UNSET,
+        item: SUB_ITEM.into(),
+        media_source: SUB_SOURCE.into(),
+        stream_index: index,
+        sid,
+    }
 }
 
 fn installed_sidecar_script() -> String {
@@ -1136,25 +1158,26 @@ fn pgs_bitmap_subtitle_is_carried_by_the_uri_lane() {
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())],
         "the planned .pgs key is asked verbatim, never rewritten to .srt"
     );
-    assert!(!super::uri::pgs::is_installed_for(6), "nothing installed on failure");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "nothing installed on failure");
 
     let calls = Rc::new(RefCell::new(Vec::new()));
-    let prepared = super::uri_route::prepare_uri_subtitles_with(
+    let prepared = super::uri_route::prepare_uri_subtitles_seamed(
         &ps,
         recording_fetch(calls.clone(), Some(synthetic_pgs())),
+        || true,
     );
     assert_eq!(prepared, Ok(()), "a fetched PGS track is carried on the TV-player lane");
     assert_eq!(
         calls.borrow().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())]
     );
-    assert!(super::uri::pgs::is_installed_for(6), "the overlay source is installed for the pick");
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "the overlay source is installed for the pick");
     assert!(!super::sidecar::selected(), "no text renderer selection shadows the bitmap source");
 
-    // The pump's step hands every due set to the decoder hook exactly once
-    // (host builds have no libavcodec, so the hook is a no-op — the count and
-    // the cursor are the lane's half of the contract; the decode itself is
-    // device-verified).
+    // The pump's step hands every due set to the decoder hook exactly once.
+    // On the host the hook is ABI-gated off (no libavcodec bound), so the
+    // count and the cursor are the lane's half of the contract here; the
+    // C decode + rendering are exercised only on device.
     crate::player::request_subtitle(0);
     assert_eq!(super::uri::pgs::advance(0), 3, "the 1s/2s/3s sets are due at playhead 0");
     assert_eq!(super::uri::pgs::advance(0), 0, "and are not handed over twice");
@@ -1188,7 +1211,7 @@ fn vobsub_and_dvb_bitmap_subtitles_still_decline() {
         );
         assert!(calls.borrow().is_empty(), "a {codec} track is never fetched for a play that declines");
         assert!(
-            !super::uri::pgs::is_installed_for(index + 1),
+            !super::uri::pgs::is_installed_for(&pgs_id(index, index + 1)),
             "no overlay source installed for {codec}"
         );
     }
@@ -3192,19 +3215,20 @@ fn embedded_pgs_hot_switch_installs_without_stopping_the_play() {
     assert_eq!(crate::player::desired_sub_idx(), 1, "premise: the render ordinal is set");
 
     let calls = Rc::new(RefCell::new(Vec::new()));
-    super::uri_route::check_embedded_hot_switch_with(
+    super::uri_route::check_embedded_hot_switch_seamed(
         &ps,
         &mut session,
         &mut glue,
         100,
         recording_fetch(calls.clone(), Some(synthetic_pgs())),
+        || true,
     );
     assert_eq!(
         calls.borrow().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.pgs"), "pgs".to_string())],
         "B fetched by its own planned raw .pgs key"
     );
-    assert!(super::uri::pgs::is_installed_for(5), "the overlay source holds B");
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "the overlay source holds B");
     assert_eq!(super::sidecar::selected_stream_id(), None, "no text source shadows B");
     assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
     assert!(
@@ -3239,13 +3263,14 @@ fn pgs_source_stops_on_off_and_on_teardown() {
     super::uri::pgs::stop();
     let ps = embedded_sub_session(5, "pgs"); // sid 6
     assert_eq!(
-        super::uri_route::prepare_uri_subtitles_with(
+        super::uri_route::prepare_uri_subtitles_seamed(
             &ps,
             recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+            || true,
         ),
         Ok(())
     );
-    assert!(super::uri::pgs::is_installed_for(6), "premise: installed before play");
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: installed before play");
 
     // Off mid-play: commit the Off pick, then one pump frame.
     let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
@@ -3253,21 +3278,22 @@ fn pgs_source_stops_on_off_and_on_teardown() {
     assert_eq!(crate::route::cur_sub_sid(&ps), 0, "premise: the pick is Off");
     let outcome = pump(&mut ps, &mut session, &mut glue, 100);
     assert!(matches!(outcome, UriPumpOutcome::Live), "Off never disturbs the play");
-    assert!(!super::uri::pgs::is_installed_for(6), "Off freed the overlay source");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "Off freed the overlay source");
 
     // Teardown: reinstall, then the teardown's reporter take frees it.
     let ps = embedded_sub_session(5, "pgs");
     assert_eq!(
-        super::uri_route::prepare_uri_subtitles_with(
+        super::uri_route::prepare_uri_subtitles_seamed(
             &ps,
             recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+            || true,
         ),
         Ok(())
     );
-    assert!(super::uri::pgs::is_installed_for(6), "premise: reinstalled");
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: reinstalled");
     let mut glue = UriGlue::default();
     let _ = super::uri_route::take_reporter(&mut glue);
-    assert!(!super::uri::pgs::is_installed_for(6), "teardown freed the overlay source");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "teardown freed the overlay source");
     super::sidecar::reset();
 }
 

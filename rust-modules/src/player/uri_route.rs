@@ -334,6 +334,26 @@ fn subtitle_item_id(url_item: &str, rk: &str) -> String {
 /// below is then the verification, and a server that cannot extract the track
 /// fails that fetch and the play declines to the feed, exactly as a
 /// `ServerRefused` plan would have declined it before.
+/// The full identity of the session's selected embedded subtitle as a PGS
+/// source key (`pgs::SourceIdentity`): server + item + media source + stream
+/// index + sid, from the same carried facts [`uri_subtitle_stream`] reads.
+/// `None` exactly when that stream view is unavailable (no carried facts for
+/// the pick) — the installed-for guard then simply never matches.
+fn current_pgs_identity(ps: &crate::route::PlaybackSession) -> Option<pgs::SourceIdentity> {
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 {
+        return None;
+    }
+    let stream = uri_subtitle_stream(ps)?;
+    Some(pgs::SourceIdentity {
+        server: crate::route::cur_sid(ps),
+        item: stream.item_id,
+        media_source: stream.media_source_id,
+        stream_index: stream.index,
+        sid,
+    })
+}
+
 fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
     let carried = crate::route::cur_sub(ps)?;
     if carried.sid != crate::route::cur_sub_sid(ps) {
@@ -426,6 +446,17 @@ pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
     ps: &crate::route::PlaybackSession,
     fetch: F,
 ) -> Result<(), SubtitleDecline> {
+    prepare_uri_subtitles_seamed(ps, fetch, crate::ff::reset_pgs_decoder)
+}
+
+/// [`prepare_uri_subtitles_with`] over an injected PGS decoder opener too —
+/// the seam that lets host tests install a PGS source without libavcodec
+/// (and lets one test make the decoder unavailable and watch the decline).
+pub(crate) fn prepare_uri_subtitles_seamed<F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    fetch: F,
+    opener: pgs::DecoderOpener,
+) -> Result<(), SubtitleDecline> {
     let sid = crate::route::cur_sub_sid(ps);
     if sid == 0 {
         // Off needs no cues — and any PGS source a previous pick installed is
@@ -462,11 +493,18 @@ pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
             // A failed fetch or an unparseable stream declines exactly like a
             // text fetch failure (the feed draws the track); the key itself
             // never reaches a log line.
+            let identity = pgs::SourceIdentity {
+                server: crate::route::cur_sid(ps),
+                item: stream.item_id.clone(),
+                media_source: stream.media_source_id.clone(),
+                stream_index: stream.index,
+                sid,
+            };
             let installed = fetch(url, "pgs")
                 .filter(|b| !b.is_empty())
                 .and_then(|bytes| {
                     super::sidecar::deselect();
-                    pgs::install(bytes, sid).ok()
+                    pgs::install_with(bytes, identity, opener).ok()
                 });
             return match installed {
                 Some(count) => {
@@ -892,6 +930,10 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
         && !u.clock().awaiting_anchor()
     {
         glue.seek_in_flight = false;
+        // The PGS overlay repositions at THIS landing (not at the send): its
+        // target was recorded by `on_seek`, and the frozen frame kept its cue
+        // for the whole flight.
+        pgs::on_seek_landed();
         // The landing commits the user's seek in the route epoch too (as the
         // feed pump does at the same point): without it a claim after a
         // handoff could still adopt this seek's stale target.
@@ -1076,6 +1118,18 @@ pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: 
     now_ms: u64,
     fetch: F,
 ) {
+    check_embedded_hot_switch_seamed(ps, u, glue, now_ms, fetch, crate::ff::reset_pgs_decoder);
+}
+
+/// [`check_embedded_hot_switch_with`] over an injected PGS decoder opener too.
+pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    fetch: F,
+    opener: pgs::DecoderOpener,
+) {
     if glue.handoff_reason.is_some() {
         return;
     }
@@ -1088,13 +1142,13 @@ pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: 
     if super::sidecar::selected_stream_id() == Some(sid) {
         return;
     }
-    if pgs::is_installed_for(sid) {
+    if current_pgs_identity(ps).is_some_and(|id| pgs::is_installed_for(&id)) {
         // The PGS source this pick installed is already the active one: the
         // guard that keeps the pump from re-fetching the whole `.pgs` stream
         // on every frame (the bitmap analogue of the sidecar guard above).
         return;
     }
-    match prepare_uri_subtitles_with(ps, fetch) {
+    match prepare_uri_subtitles_seamed(ps, fetch, opener) {
         Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
         Err(decline) => {
             super::log(&decline.log_line());
