@@ -592,6 +592,12 @@ pub(crate) fn start_uri_inner(
         Some(expectation_basis()),
         uri_now_ms(),
     );
+    // Arm the startup handshake: the session's own poll runs before this
+    // glue's settle between polls, so without it the `loadCompleted` poll
+    // sent `play` before the mapping below ever ran. The settle closes it in
+    // every outcome (`mark_startup_audio_settled`); a sent selection still
+    // gates `play` through the session's `pending_select`.
+    session.require_startup_audio_settle();
     // The coded raster for this play's subtitle placement, from the route's measured
     // source raster (see `publish_uri_video_raster`); published before the session is
     // installed so no cue can be placed against the (0, 0) fallback.
@@ -710,6 +716,14 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
         }
         _ => {}
     }
+    // Closing: a terminal is pending (the release may still be in flight
+    // while the state still reads live) or a stop-shaped handoff is already
+    // decided. The glue must not act on a closing session — no claims, no
+    // seeks, no second settle — only the state publication below.
+    if u.is_closing() || glue.handoff_reason.is_some() {
+        publish_state(u);
+        return UriPumpOutcome::Live;
+    }
     service_route_claim(ps, u, now_ms);
     consume_seek(u, glue, now_ms);
     settle_startup_audio(ps, u, glue, now_ms);
@@ -777,7 +791,13 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
 /// list) has arrived: map the carried container ordinal to a service index and
 /// let the session's verified select path apply it. A mapping that cannot be
 /// forced (duplicates, count mismatch) stops the play into its one handoff — the
-/// viewer hears the wrong track or the feed, never a guess.
+/// viewer hears the wrong track or the feed, never a guess. The decline settles
+/// the choice too (`startup_audio_done`), so the stop it sends is never
+/// re-derived — one T6 decline, one stop — on every poll until the release
+/// lands. Every concluded outcome also closes the session's startup
+/// handshake (`mark_startup_audio_settled`): `play` waits on it inside the
+/// session's poll, which runs before this settle between polls — without
+/// the handshake the `loadCompleted` poll sent `play` first.
 fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
     ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -787,15 +807,19 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
     if glue.startup_audio_done {
         return;
     }
+    if u.is_closing() || glue.handoff_reason.is_some() {
+        // The play is already stopping (or a stop-shaped handoff decided):
+        // never re-derive the settle — one decline, one stop per attempt.
+        return;
+    }
     if !matches!(
         u.state(),
         SessionState::Loaded | SessionState::Mapped | SessionState::Selected | SessionState::Playing
     ) {
         return;
     }
-    if u.tracks().is_empty() || u.source_tracks().is_empty() {
-        // The facts the mapping reads have not arrived yet; the session's own
-        // deadlines own that wait (an audioInfo that never comes fails there).
+    if u.tracks().is_empty() {
+        // No `audioInfo` yet: the session's own deadline owns that wait.
         return;
     }
     // A user switch staged before this settles wins over the carried pick: its
@@ -803,17 +827,41 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
     let staged = i64::from(SHARED.desired_audio_idx.load(Relaxed));
     let ordinal = if staged >= 0 { staged } else { crate::route::cur_audio_ordinal(ps) };
     if ordinal < 0 {
-        // Server default: whatever the service selected stands.
-        glue.startup_audio_done = true;
+        // Server default: whatever the service selected stands — no mapping
+        // to do, so the startup handshake closes even if `sourceInfo` never
+        // arrives (the `audioInfo` list, or its source-expanded form, is all
+        // a default play needs). The glue stays open until `sourceInfo` has
+        // landed, so a pick staged later in the startup window still maps.
+        u.mark_startup_audio_settled();
+        if !u.source_tracks().is_empty() {
+            glue.startup_audio_done = true;
+        }
+        return;
+    }
+    if u.source_tracks().is_empty() {
+        // A carried pick cannot map without the `sourceInfo` list: wait. The
+        // session's awaiting-startup deadline (`PLAY_TIMEOUT_MS` from
+        // loaded) bounds the wait — a `play-timeout` handoff, never a hang
+        // and never an unmapped default-track play.
         return;
     }
     match switch_audio_uri(ps, u, ordinal, now_ms) {
         Ok(()) => {
             // Sent (verification is the session's — a mismatch fails there into
             // the handoff), already selected, or same-descriptor kept: settled.
+            // A sent selection still gates `play` via the session's
+            // `pending_select`; closing the handshake here only releases the
+            // startup gate the `play` was waiting on behind it.
             glue.startup_audio_done = true;
+            u.mark_startup_audio_settled();
         }
         Err(e) => {
+            // Settled, declined — before the stop below: never re-run the
+            // settle for this attempt. Without this the stop left the session
+            // in a state this function re-entered every poll, re-emitting the
+            // T6 decline (and this line) until the release settled.
+            glue.startup_audio_done = true;
+            u.mark_startup_audio_settled();
             super::log(&format!(
                 "player: TV-player audio track mapping declined ({})",
                 e.as_log_reason().wire()
@@ -981,9 +1029,26 @@ fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
 /// Map a container audio ordinal to its service index and select it, verified by
 /// the session (`audioInfo` agreement / attributed `trackSelected`). The mapping
 /// input is the service's own `sourceInfo` track list — the container-side facts
-/// the load itself reported — against its `audioInfo` list. `Err` is a mapping
-/// refusal (`Ambiguous` for duplicate descriptors, never a guessed order), and
-/// every refusal emits its T6 line before returning.
+/// the load itself reported — against its `audioInfo` list (normalized by the
+/// session: a single current-track `audioInfo` is expanded onto the
+/// `sourceInfo` rows, so the two lists line up and the map over them is the
+/// identity). `Err` is a mapping refusal (`Ambiguous` for duplicate
+/// descriptors, never a guessed order), and every refusal emits its T6 line
+/// before returning.
+///
+/// Fast path (the Plyn hypothesis, not yet confirmed by the service): the
+/// index `selectTrack` takes is assumed to be the track's ordinal in the file,
+/// so the session's reported selected index is compared against the requested
+/// track before any mapping. In the fused device lists the `sourceInfo`
+/// rows carry fallback indices `0..n`, so the requested ordinal's own index
+/// *is* the ordinal (`selected_audio() == Some(container_ordinal)`); with an
+/// explicit service-indexed `sourceInfo` list the row's stated index is the
+/// same comparison in the service's own numbering. When they already agree
+/// there is nothing to select or verify, and duplicate descriptors cannot
+/// decline the track the service itself is already playing. A switch to a
+/// *different* ordinal still goes through the forced mapping below and sends
+/// `selectTrack` with the mapped index — the device's `trackSelected` / next
+/// `audioInfo` remains the confirmation that the hypothesis holds on the set.
 pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     _ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -995,6 +1060,16 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     if service.is_empty() || source.is_empty() {
         emit_map_declined(u, service.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
+    }
+    // Already playing the requested track (fast path, doc above): in the fused
+    // lists the requested row's index is the container ordinal itself, so this
+    // is `selected_audio() == Some(container_ordinal)` there. Nothing to map,
+    // select or verify — duplicate descriptors do not decline the service's
+    // own current track.
+    if let Some(want) = source.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) {
+        if u.selected_audio() == Some(want.index) {
+            return Ok(());
+        }
     }
     let container: Vec<ContainerTrack> = source
         .iter()
@@ -1021,11 +1096,29 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     if service.iter().any(|t| t.index == target && t.selected) {
         return Ok(());
     }
-    // A same-descriptor switch is refused by the session (nothing can verify
-    // which of two identical tracks it took): keeping the current track is the
-    // settled outcome, so a refusal still reads Ok to the caller.
-    let _ = u.select_audio(target, now_ms);
-    Ok(())
+    // Send the selection through the session's verified path — and read its
+    // answer. A same-descriptor refusal (T7 skipped: nothing can verify
+    // which of two identical tracks was taken, so keeping the current track
+    // IS the settled outcome) reads Ok. Any other refusal — busy (a
+    // selection for another track in flight, a state that cannot select),
+    // not-ready, transport refused — is NOT settled: declaring it resolved
+    // here left the startup settle believing the requested track was in
+    // place while the session still held the old one. It declines instead,
+    // with the existing closed `NoMatch` reason and its T6 line.
+    match u.select_audio(target, now_ms) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let same_descriptor = u
+                .selected_audio()
+                .is_some_and(|current| u.same_audio_descriptor(current, target));
+            if same_descriptor {
+                Ok(())
+            } else {
+                emit_map_declined(u, container.len() as u32, TrackMapError::NoMatch);
+                Err(TrackMapError::NoMatch)
+            }
+        }
+    }
 }
 
 /// The one handoff of a play (plan: at most once, URI → feed, at the current
