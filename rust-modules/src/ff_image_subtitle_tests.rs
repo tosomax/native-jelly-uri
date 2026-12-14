@@ -231,3 +231,78 @@ fn legacy_subrip_packets_decode_using_the_container_language() {
         assert_eq!(cues, ["你好，世界！这是中文字幕。", "简体中文测试"]);
     }
 }
+
+/// **The URI lane's PGS overlay decode path, end to end on the real decoder.**
+///
+/// `decode_pgs_display_set` (the entry `player::uri::pgs::advance` calls) must
+/// turn the packet form the overlay parser strips from a `.sup` stream —
+/// segments as type+size+payload — into a bitmap-store cue, and a CLEAR set
+/// (normal-state PCS, zero objects) must close it. The sets built here mirror
+/// `make_fixtures.pgs_build` (epoch-start cue, then a clear), trimmed to a
+/// 4x2 solid object so the bytes stay auditable.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg — run by `make check-ffmpeg`"]
+fn pgs_overlay_display_sets_decode_and_clear() {
+    let _guard = nj_base::testlock::serial();
+    bind_host_ffmpeg();
+    // The overlay entry points gate on the ABI table `boot()` normally sets;
+    // this test IS the boot for them.
+    ABI_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::player::clear_subtitle_bitmaps();
+    crate::player::request_subtitle(0);
+    assert!(reset_pgs_decoder(), "pgssubdec must open from the staged build");
+
+    fn seg(out: &mut Vec<u8>, typ: u8, payload: &[u8]) {
+        out.push(typ);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    fn pcs(state: u8, num_objects: u8) -> Vec<u8> {
+        let mut p = vec![0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, state, 0, 0, num_objects];
+        for i in 0..num_objects {
+            p.extend_from_slice(&[0, i, 0, 0, 0x02, 0x58, 0x01, 0x68]);
+        }
+        p
+    }
+    let wds: [u8; 10] = [1, 0, 0x02, 0x58, 0x01, 0x68, 0, 4, 0, 2];
+    let pds: [u8; 12] = [0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255];
+    let mut ods_body = vec![0, 4, 0, 2];
+    for _ in 0..2 {
+        ods_body.extend_from_slice(&[0x00, 0x84, 0x01, 0x00, 0x00]);
+    }
+    let mut ods = vec![0, 0, 0, 0xC0];
+    ods.extend_from_slice(&ods_body.len().to_be_bytes()[1..]);
+    ods.extend_from_slice(&ods_body);
+
+    let mut cue = Vec::new();
+    seg(&mut cue, 0x16, &pcs(0x80, 1));
+    seg(&mut cue, 0x17, &wds);
+    seg(&mut cue, 0x14, &pds);
+    seg(&mut cue, 0x15, &ods);
+    seg(&mut cue, 0x80, &[]);
+    decode_pgs_display_set(&cue, 1_000_000_000, 0);
+    {
+        let store = crate::player::SHARED.sub_bitmaps.lock().unwrap();
+        assert_eq!(store.len(), 1, "the cue reached the bitmap store");
+        assert_eq!(store[0].track, 0);
+        assert_eq!(store[0].start_ns, 1_000_000_000);
+        assert!(!store[0].rects.is_empty(), "pgssubdec produced a rect");
+        assert_eq!(store[0].rects[0].w, 4);
+        assert_eq!(store[0].rects[0].h, 2);
+    }
+
+    let mut clear = Vec::new();
+    seg(&mut clear, 0x16, &pcs(0x00, 0));
+    seg(&mut clear, 0x17, &wds);
+    seg(&mut clear, 0x80, &[]);
+    decode_pgs_display_set(&clear, 2_000_000_000, 0);
+    {
+        let store = crate::player::SHARED.sub_bitmaps.lock().unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store[0].end_ns, 2_000_000_000, "the CLEAR closed the cue at its instant");
+    }
+    close_pgs_decoder();
+    crate::player::request_subtitle(-1);
+    crate::player::clear_subtitle_bitmaps();
+    ABI_OK.store(false, std::sync::atomic::Ordering::Relaxed);
+}

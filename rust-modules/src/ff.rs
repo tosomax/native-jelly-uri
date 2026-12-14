@@ -1650,23 +1650,6 @@ pub(crate) fn reset_pgs_decoder() -> bool {
     }
 }
 
-/// Flush the URI lane's PGS decoder (a seek/resume reposition): drops any
-/// palette/object state the previous position left behind, so the first set
-/// decoded at the new position cannot reference them. The context itself stays
-/// open — flush, not reopen, is the seek primitive; a fresh source resets.
-pub(crate) fn flush_pgs_decoder() {
-    if !abi_ok() {
-        return;
-    }
-    unsafe {
-        PGS_DECODER.with(|cell| {
-            let dec = *cell.borrow();
-            if !dec.is_null() {
-                avcodec_flush_buffers(dec);
-            }
-        });
-    }
-}
 
 /// Close the URI lane's PGS decoder (source stopped / track switched / teardown).
 pub(crate) fn close_pgs_decoder() {

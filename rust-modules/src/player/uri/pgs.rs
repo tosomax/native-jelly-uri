@@ -23,8 +23,8 @@
 //!   through `ff::decode_pgs_display_set` into the same bitmap store the feed
 //!   demuxer feeds, tagged with the render ordinal
 //!   (`player::desired_sub_idx`) — never the Jellyfin index. A reposition
-//!   (first sighting/resume, a playhead jump, a URI seek landing) flushes the
-//!   decoder, clears stale bitmaps and walks the cursor back to an
+//!   (first sighting/resume, a playhead jump, a URI seek landing) reopens
+//!   the decoder, clears stale bitmaps and walks the cursor back to an
 //!   epoch-start set (a complete PCS+WDS+PDS+ODS cue, or a CLEAR — the sets
 //!   that reference no earlier palette/object state), so streams that reuse
 //!   PDS/ODS across sets still decode correctly after a mid-film seek.
@@ -38,6 +38,7 @@
 //! opening: no decoder, no install (the caller declines to the feed).
 //! Only the selected track's file is ever held or decoded.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// How far ahead of the playhead display sets are decoded: enough that a cue
@@ -56,6 +57,11 @@ const MAX_DECODE_PER_ADVANCE: usize = 16;
 /// Normal playback advances the display clock smoothly and pause freezes it,
 /// so 2 s of slack never fires spuriously.
 const SEEK_TOLERANCE_NS: i64 = 2 * 1_000_000_000;
+/// How long a recorded-but-unlanded seek may stay pending (in playhead terms)
+/// before it is dropped as stale and ordinary jump detection takes over
+/// again: a seek the service accepted and then silently dropped must not
+/// disable jump detection forever.
+const PENDING_SEEK_TIMEOUT_NS: i64 = 30 * 1_000_000_000;
 /// The raw-stream bound shared with the fetch layer: install refuses more.
 const MAX_RAW_BYTES: usize = crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES;
 /// One `.sup` segment header: `PG` + PTS + DTS + type + u16 size.
@@ -93,8 +99,8 @@ pub(crate) struct SourceIdentity {
 pub(crate) type DecoderOpener = fn() -> bool;
 
 /// One display set in the index: its presentation time, where its raw segments
-/// (headers included) lie in the source bytes, and which segment kinds it
-/// carried (the flags the epoch-start walk-back reads).
+/// (headers included) lie in the source bytes, which segment kinds it carried,
+/// and the two PCS fields the epoch walk-back reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DisplaySet {
     pub pts_ns: i64,
@@ -104,17 +110,30 @@ pub(crate) struct DisplaySet {
     pub has_wds: bool,
     pub has_pds: bool,
     pub has_ods: bool,
-    /// An empty composition (PCS with no ODS): decoding it closes the open cue
-    /// and references no palette/object state.
+    /// The PCS composition-state byte: bit `0x80` = epoch start, bit `0x40` =
+    /// acquisition point (the class is `byte >> 6`: 0 normal, 1 acquisition,
+    /// 2 epoch start).
+    pub pcs_state: u8,
+    /// Objects this set's composition references (PCS byte 10).
+    pub num_objects: u8,
+    /// An empty composition: `num_objects == 0` and no ODS of its own —
+    /// decoding it closes the open cue and references no palette/object
+    /// state. (NOT merely "no ODS": a set with `num_objects > 0` but no ODS
+    /// of its own references objects defined earlier in the epoch.)
     pub is_clear: bool,
 }
 
 impl DisplaySet {
-    /// A set a freshly flushed decoder can start from without depending on
-    /// palette/object state from earlier sets: a complete cue
-    /// (PCS+WDS+PDS+ODS) or a CLEAR (PCS+WDS, nothing to reference).
+    /// A set a freshly reopened decoder can start from without depending on
+    /// palette/object state from earlier sets: a PCS epoch-start set
+    /// (`state & 0x80`), a CLEAR (nothing to reference), or — the fallback
+    /// when no epoch boundary is near — a complete cue carrying its own
+    /// PCS+WDS+PDS+ODS.
     fn is_epoch_start(&self) -> bool {
-        self.has_pcs && self.has_wds && ((self.has_pds && self.has_ods) || self.is_clear)
+        self.has_pcs
+            && ((self.pcs_state & 0x80) != 0
+                || self.is_clear
+                || (self.has_wds && self.has_pds && self.has_ods))
     }
 
     /// This set's segments in the form pgssubdec consumes — each segment as
@@ -157,6 +176,9 @@ pub(crate) enum ParseError {
     /// A display set whose first segment is not a PCS (offset given) — every
     /// real display set opens with one; a file of bare ENDs is malformed.
     MissingPcs(usize),
+    /// A PCS too short to carry the composition fields this lane reads
+    /// (state/num_objects need 11 payload bytes; offset given).
+    BadPcs(usize),
     /// A display set's presentation time precedes its predecessor's: the file
     /// order the decoder must see and the time order the index binary-searches
     /// disagree, so the stream is refused rather than reordered.
@@ -196,7 +218,8 @@ pub(crate) fn parse_index(bytes: &[u8]) -> Result<Vec<DisplaySet>, ParseError> {
     }
     let mut sets = Vec::new();
     let mut pos = 0usize;
-    let mut open: Option<(usize, i64, Flags)> = None; // (offset, pts_ns, flags)
+    // (offset, pts_ns, flags, pcs_state, num_objects) of the unclosed set.
+    let mut open: Option<(usize, i64, Flags, u8, u8)> = None;
     let mut last_pts_ns: Option<i64> = None;
     while pos < bytes.len() {
         if bytes.len() - pos < SEG_HEADER_LEN {
@@ -221,6 +244,14 @@ pub(crate) fn parse_index(bytes: &[u8]) -> Result<Vec<DisplaySet>, ParseError> {
             if typ != SEG_PCS {
                 return Err(ParseError::MissingPcs(pos));
             }
+            // The PCS payload opens width(2) height(2) frame_rate(1)
+            // composition_number(2) composition_state(1) palette_update(1)
+            // palette_id(1) num_objects(1) — state/num_objects sit at payload
+            // bytes 7 and 10; anything shorter cannot be classified.
+            if size < 11 {
+                return Err(ParseError::BadPcs(pos));
+            }
+            let payload = &bytes[pos + SEG_HEADER_LEN..seg_end];
             let pts_ns = ticks_to_ns(pts_tick);
             if let Some(prev) = last_pts_ns {
                 if pts_ns < prev {
@@ -228,9 +259,9 @@ pub(crate) fn parse_index(bytes: &[u8]) -> Result<Vec<DisplaySet>, ParseError> {
                 }
             }
             last_pts_ns = Some(pts_ns);
-            open = Some((pos, pts_ns, Flags::default()));
+            open = Some((pos, pts_ns, Flags::default(), payload[7], payload[10]));
         }
-        if let Some((_, _, flags)) = open.as_mut() {
+        if let Some((_, _, flags, _, _)) = open.as_mut() {
             match typ {
                 SEG_PCS => flags.pcs = true,
                 SEG_WDS => flags.wds = true,
@@ -241,7 +272,7 @@ pub(crate) fn parse_index(bytes: &[u8]) -> Result<Vec<DisplaySet>, ParseError> {
         }
         pos = seg_end;
         if typ == SEG_END {
-            if let Some((offset, pts_ns, flags)) = open.take() {
+            if let Some((offset, pts_ns, flags, pcs_state, num_objects)) = open.take() {
                 sets.push(DisplaySet {
                     pts_ns,
                     offset,
@@ -250,12 +281,14 @@ pub(crate) fn parse_index(bytes: &[u8]) -> Result<Vec<DisplaySet>, ParseError> {
                     has_wds: flags.wds,
                     has_pds: flags.pds,
                     has_ods: flags.ods,
-                    is_clear: flags.pcs && !flags.ods,
+                    pcs_state,
+                    num_objects,
+                    is_clear: flags.pcs && num_objects == 0 && !flags.ods,
                 });
             }
         }
     }
-    if let Some((offset, _, _)) = open {
+    if let Some((offset, _, _, _, _)) = open {
         return Err(ParseError::Unterminated(offset));
     }
     if sets.is_empty() {
@@ -338,7 +371,7 @@ impl PgsSource {
     /// Reposition the cursor for a playhead at `playhead_ns`: start at the
     /// set in progress there (the last set at or before it), walked back to
     /// the nearest epoch-start set (see [`DisplaySet::is_epoch_start`]) so a
-    /// flushed decoder sees complete palette/object state before any partial
+    /// reopened decoder sees complete palette/object state before any partial
     /// set that references it. Past the final content set there is nothing to
     /// publish: the cursor parks at the end instead of re-decoding (and
     /// re-showing) an open-ended last cue forever.
@@ -403,6 +436,18 @@ impl PgsSource {
     /// a playhead that jumps AWAY from a pending target drops the stale
     /// pending seek and falls through to jump detection.
     fn seek_if_needed(&mut self, playhead_ns: i64) -> bool {
+        // A landing recorded while no (or a since-replaced) source was active:
+        // this source repositions at its next step whatever the playhead says
+        // — the hot-switch-during-a-seek case, where the pending target lived
+        // in the stopped source and a sub-tolerance landing would otherwise
+        // go undetected.
+        if SEEK_LANDED.swap(false, Ordering::Relaxed) && self.last_playhead_ns.is_some() {
+            self.pending_seek_ns = None;
+            self.pending_from_ns = None;
+            self.seek_landed = false;
+            self.seek_to(playhead_ns);
+            return true;
+        }
         if self.pending_seek_ns.is_some() {
             if self.pending_from_ns.is_none() {
                 // Seek sent before the first advance: the frozen position is
@@ -420,7 +465,8 @@ impl PgsSource {
             let from = self.pending_from_ns.unwrap();
             let moved_away = (target > from && playhead_ns < from - SEEK_TOLERANCE_NS)
                 || (target < from && playhead_ns > from + SEEK_TOLERANCE_NS);
-            if !moved_away {
+            let stale = (playhead_ns - from).abs() > PENDING_SEEK_TIMEOUT_NS;
+            if !moved_away && !stale {
                 return false;
             }
             self.pending_seek_ns = None;
@@ -465,7 +511,7 @@ impl PgsSource {
     }
 
     /// One pump step: reposition if the playhead says so (invoking `on_seek`
-    /// so the caller drops stale bitmaps and flushes the decoder), then hand
+    /// so the caller drops stale bitmaps and reopens the decoder), then hand
     /// every due set to `decode(data, pts_ns, track)` in order. Returns how
     /// many sets were handed over. `track` is the render ordinal the bitmap
     /// store keys on.
@@ -492,6 +538,136 @@ static ACTIVE: Mutex<Option<PgsSource>> = Mutex::new(None);
 
 fn lock_active() -> std::sync::MutexGuard<'static, Option<PgsSource>> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A seek landing was reported (possibly while no source was installed, or
+/// the source it targeted has since been replaced): the next `advance` step
+/// of whatever source is active repositions at its playhead. Consumed by
+/// [`PgsSource::seek_if_needed`] via swap.
+static SEEK_LANDED: AtomicBool = AtomicBool::new(false);
+
+/// One in-flight PGS fetch (pre-play or hot-switch), running on its worker:
+/// the worker sends the fetched+parsed stream (or `None` for any fetch/parse
+/// failure) exactly once. Kept in this module's single pending slot — never
+/// in the URI glue — because the pre-play fetch starts before any session
+/// (and therefore any glue) exists; `start_pending` replaces the slot, so at
+/// most one fetch is ever pending from the lane's point of view (a superseded
+/// worker keeps running until its bounded fetch ends — the transport's total
+/// deadline bounds it — but its result can no longer install).
+pub(crate) struct PendingFetch {
+    epoch: u64,
+    identity: SourceIdentity,
+    opener: DecoderOpener,
+    rx: std::sync::mpsc::Receiver<Option<(Vec<u8>, Vec<DisplaySet>)>>,
+}
+
+static PENDING: Mutex<Option<PendingFetch>> = Mutex::new(None);
+static PENDING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn lock_pending() -> std::sync::MutexGuard<'static, Option<PendingFetch>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a PGS fetch is currently in flight.
+pub(crate) fn has_pending() -> bool {
+    lock_pending().is_some()
+}
+
+/// Start the (single) pending fetch for `identity` on a detached worker:
+/// HTTP + parse + index off the calling thread; installation happens in
+/// [`poll_pending`] on the pump thread. Replaces any previous pending fetch
+/// (its receiver is dropped, so its result can never install). `false` only
+/// when the worker could not be spawned.
+pub(crate) fn start_pending<F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
+    fetch: F,
+    opener: DecoderOpener,
+    identity: SourceIdentity,
+    url: String,
+) -> bool {
+    let epoch = PENDING_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = nj_base::task::spawn("uri-pgs-fetch", move || {
+        let message = fetch(&url, "pgs")
+            .filter(|b| !b.is_empty())
+            .and_then(|bytes| parse_index(&bytes).ok().map(|index| (bytes, index)));
+        let _ = tx.send(message);
+    });
+    if spawned.is_none() {
+        return false;
+    }
+    *lock_pending() = Some(PendingFetch {
+        epoch,
+        identity,
+        opener,
+        rx,
+    });
+    true
+}
+
+/// Cancel the pending fetch, if any: its receiver is dropped (the worker's
+/// send then fails silently) and its epoch is superseded.
+pub(crate) fn cancel_pending() {
+    if lock_pending().take().is_some() {
+        PENDING_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What one poll of the pending fetch decided.
+pub(crate) enum PendingPoll {
+    /// Installed `n` display sets for `current`.
+    Installed(usize),
+    /// The fetch for `current` failed (or the decoder refused): decline once.
+    Failed,
+    /// Still fetching for `current`.
+    StillPending,
+    /// No fetch applies to `current` (none pending, or a superseded one).
+    None_,
+}
+
+/// Poll the pending fetch once for the pick `current` (the full identity, or
+/// `None` when the pick has no carried facts / is Off): installs on this
+/// thread when the worker landed for exactly this pick, reports failure
+/// once, or drops a superseded result.
+pub(crate) fn poll_pending(current: Option<&SourceIdentity>) -> PendingPoll {
+    let Some(pending) = lock_pending().take() else {
+        return PendingPoll::None_;
+    };
+    let still_current = pending.epoch == PENDING_EPOCH.load(Ordering::Relaxed)
+        && current == Some(&pending.identity);
+    match pending.rx.try_recv() {
+        Ok(message) => {
+            PENDING_EPOCH.fetch_add(1, Ordering::Relaxed);
+            if !still_current {
+                return PendingPoll::None_;
+            }
+            match message {
+                Some((bytes, index)) => {
+                    match install_indexed_with(bytes, index, pending.identity.clone(), pending.opener) {
+                        Ok(count) => PendingPoll::Installed(count),
+                        Err(_) => PendingPoll::Failed,
+                    }
+                }
+                None => PendingPoll::Failed,
+            }
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            PENDING_EPOCH.fetch_add(1, Ordering::Relaxed);
+            if still_current {
+                PendingPoll::Failed
+            } else {
+                PendingPoll::None_
+            }
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            if still_current {
+                *lock_pending() = Some(pending);
+                PendingPoll::StillPending
+            } else {
+                PENDING_EPOCH.fetch_add(1, Ordering::Relaxed);
+                PendingPoll::None_
+            }
+        }
+    }
 }
 
 /// Install `bytes` as THE active PGS source for `identity`, replacing any
@@ -528,6 +704,8 @@ pub(crate) fn install_indexed_with(
     let count = index.len();
     let source = PgsSource::from_indexed(raw, index, identity);
     *lock_active() = Some(source);
+    // A synchronous install supersedes any in-flight fetch for an older pick.
+    cancel_pending();
     crate::player::clear_subtitle_bitmaps();
     Ok(count)
 }
@@ -541,6 +719,7 @@ pub(crate) fn install(raw: Vec<u8>, identity: SourceIdentity) -> Result<usize, P
 /// one was installed. Idempotent — the pump and teardown paths call it on
 /// every frame/teardown and only the first finds anything to free.
 pub(crate) fn stop() -> bool {
+    cancel_pending();
     let was = lock_active().take().is_some();
     if was {
         crate::player::clear_subtitle_bitmaps();
@@ -559,7 +738,7 @@ pub(crate) fn is_installed_for(identity: &SourceIdentity) -> bool {
 
 /// A URI seek to `new_position_ms` was SENT: record the target only. Nothing
 /// repositions or clears here — the frozen pre-landing frame keeps its cue;
-/// the reposition (with bitmap clear + decoder flush) happens at the landing
+/// the reposition (with bitmap clear + decoder reopen) happens at the landing
 /// ([`on_seek_landed`], or the playhead arriving at the target). No source,
 /// no-op.
 pub(crate) fn on_seek(new_position_ms: u64) {
@@ -570,8 +749,12 @@ pub(crate) fn on_seek(new_position_ms: u64) {
 }
 
 /// The session reports a seek landed: the next [`advance`] repositions at
-/// its playhead even for a sub-tolerance seek.
+/// its playhead even for a sub-tolerance seek. Recorded globally as well as
+/// on the active source, so a landing that happens while a hot-switch fetch
+/// is in flight (the seek's pending target died with the stopped source) is
+/// still honoured by the next source's first steps.
 pub(crate) fn on_seek_landed() {
+    SEEK_LANDED.store(true, Ordering::Relaxed);
     if let Some(source) = lock_active().as_mut() {
         source.note_seek_landed();
     }
@@ -580,8 +763,10 @@ pub(crate) fn on_seek_landed() {
 /// One pump frame's PGS step: decode every display set due at `playhead_ns`
 /// for the currently selected render ordinal. Subtitles Off
 /// (`desired_sub_idx() < 0`) or no source installed decodes nothing. A
-/// reposition clears stale bitmaps and flushes the decoder before the new
-/// position's sets decode.
+/// reposition clears stale bitmaps and REOPENS the decoder before the new
+/// position's sets decode (pgssubdec has no flush callback — palette/object
+/// cache survives `avcodec_flush_buffers`, so only a fresh context is a
+/// clean slate).
 pub(crate) fn advance(playhead_ns: i64) -> usize {
     let track = crate::player::desired_sub_idx();
     if track < 0 {
@@ -597,7 +782,7 @@ pub(crate) fn advance(playhead_ns: i64) -> usize {
         |data, pts_ns, track| crate::ff::decode_pgs_display_set(data, pts_ns, track),
         || {
             crate::player::clear_subtitle_bitmaps();
-            crate::ff::flush_pgs_decoder();
+            let _ = crate::ff::reset_pgs_decoder();
         },
     )
 }
@@ -628,29 +813,62 @@ mod tests {
         out.extend_from_slice(payload);
     }
 
+    /// A realistic PCS payload: 1920x1080 canvas, composition `state` byte,
+    /// `num_objects` 8-byte object descriptors (id/window/cropped/x/y).
+    fn pcs(state: u8, num_objects: u8) -> Vec<u8> {
+        let mut p = vec![0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, state, 0, 0, num_objects];
+        for i in 0..num_objects {
+            p.extend_from_slice(&[0, i, 0, 0, 0x02, 0x58, 0x01, 0x68]);
+        }
+        p
+    }
+
+    /// A realistic WDS payload: one window at (600, 360) of 100x50.
+    fn wds() -> [u8; 10] {
+        [1, 0, 0x02, 0x58, 0x01, 0x68, 0, 100, 0, 50]
+    }
+
+    /// A PDS payload: palette 0 with entries 0 (transparent) and 1 (white).
+    fn pds() -> Vec<u8> {
+        vec![0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255]
+    }
+
+    /// An ODS payload for a 100x50 solid index-1 object (RLE runs + EOLs).
+    fn ods() -> Vec<u8> {
+        let mut body = vec![0, 100, 0, 50];
+        for _ in 0..50 {
+            body.extend_from_slice(&[0x00, 0xC0, 100, 0x01, 0x00, 0x00]);
+        }
+        let mut out = vec![0, 0, 0, 0xC0];
+        out.extend_from_slice(&body.len().to_be_bytes()[1..]);
+        out.extend_from_slice(&body);
+        out
+    }
+
     /// A complete cue display set at `pts_tick`, the measured file's shape:
-    /// PCS (19 B) + WDS (10 B) + PDS + ODS + END.
+    /// PCS (epoch-start state 0x80, 1 object) + WDS + PDS + ODS + END.
     fn cue_set(out: &mut Vec<u8>, pts_tick: u32) {
-        seg(out, pts_tick, SEG_PCS, &[0u8; 19]);
-        seg(out, pts_tick, SEG_WDS, &[0u8; 10]);
-        seg(out, pts_tick, SEG_PDS, &[0xAA; 8]);
-        seg(out, pts_tick, SEG_ODS, &[0xBB; 8]);
+        seg(out, pts_tick, SEG_PCS, &pcs(0x80, 1));
+        seg(out, pts_tick, SEG_WDS, &wds());
+        seg(out, pts_tick, SEG_PDS, &pds());
+        seg(out, pts_tick, SEG_ODS, &ods());
         seg(out, pts_tick, SEG_END, &[]);
     }
 
-    /// A CLEAR display set: PCS (11 B) + WDS (10 B) + END, no objects.
+    /// A CLEAR display set: PCS (normal state 0x00, 0 objects) + WDS + END.
     fn clear_set(out: &mut Vec<u8>, pts_tick: u32) {
-        seg(out, pts_tick, SEG_PCS, &[0u8; 11]);
-        seg(out, pts_tick, SEG_WDS, &[0u8; 10]);
+        seg(out, pts_tick, SEG_PCS, &pcs(0x00, 0));
+        seg(out, pts_tick, SEG_WDS, &wds());
         seg(out, pts_tick, SEG_END, &[]);
     }
 
-    /// A partial set referencing earlier palette state: PCS + WDS + ODS, no
-    /// PDS of its own — not an epoch start, not a CLEAR.
+    /// A partial set referencing earlier palette/object state: PCS (normal
+    /// state, 1 object) + WDS + ODS, no PDS of its own — not an epoch start
+    /// by state, not complete, and (carrying an object) not a CLEAR.
     fn partial_set(out: &mut Vec<u8>, pts_tick: u32) {
-        seg(out, pts_tick, SEG_PCS, &[0u8; 19]);
-        seg(out, pts_tick, SEG_WDS, &[0u8; 10]);
-        seg(out, pts_tick, SEG_ODS, &[0xBB; 8]);
+        seg(out, pts_tick, SEG_PCS, &pcs(0x00, 1));
+        seg(out, pts_tick, SEG_WDS, &wds());
+        seg(out, pts_tick, SEG_ODS, &ods());
         seg(out, pts_tick, SEG_END, &[]);
     }
 
@@ -688,8 +906,8 @@ mod tests {
     #[test]
     fn parses_display_sets_and_strips_segment_prefixes() {
         let mut raw = Vec::new();
-        seg(&mut raw, 17_770_230, SEG_PCS, &[1, 2, 3]);
-        seg(&mut raw, 17_770_230, SEG_WDS, &[9]);
+        seg(&mut raw, 17_770_230, SEG_PCS, &pcs(0x00, 0));
+        seg(&mut raw, 17_770_230, SEG_WDS, &wds());
         seg(&mut raw, 17_770_230, SEG_END, &[]);
         cue_set(&mut raw, 18_000_000);
 
@@ -706,10 +924,13 @@ mod tests {
         assert!(index[1].has_pds && index[1].has_ods && !index[1].is_clear && index[1].is_epoch_start());
         // Packet form: type+size+payload per segment, PG headers gone. This is
         // byte-for-byte what a Matroska PGS packet carries.
-        assert_eq!(
-            index[0].stripped_from(&raw),
-            vec![SEG_PCS, 0, 3, 1, 2, 3, SEG_WDS, 0, 1, 9, SEG_END, 0, 0]
-        );
+        assert_eq!(index[0].pcs_state, 0x00);
+        assert_eq!(index[0].num_objects, 0);
+        assert_eq!(index[1].pcs_state, 0x80, "the cue opens an epoch");
+        assert_eq!(index[1].num_objects, 1);
+        let stripped = index[0].stripped_from(&raw);
+        assert_eq!(&stripped[..3], &[SEG_PCS, 0, 11], "type+size prefix, PG header gone");
+        assert!(stripped.ends_with(&[SEG_END, 0, 0]));
         assert_eq!(first_at_or_after(&index, 0), 0);
         assert_eq!(first_at_or_after(&index, index[0].pts_ns), 0);
         assert_eq!(first_at_or_after(&index, index[0].pts_ns + 1), 1);
@@ -721,7 +942,7 @@ mod tests {
         // Later segments repeating the header with other timestamps (and any
         // DTS) do not move the set's time — it is the PCS's PTS.
         let mut raw = Vec::new();
-        seg(&mut raw, 1 * SEC_TICKS, SEG_PCS, &[0u8; 19]);
+        seg(&mut raw, 1 * SEC_TICKS, SEG_PCS, &pcs(0x80, 1));
         seg(&mut raw, 9 * SEC_TICKS, SEG_WDS, &[0u8; 10]);
         seg(&mut raw, 9 * SEC_TICKS, SEG_END, &[]);
         let index = parse_index(&raw).unwrap();
@@ -881,6 +1102,76 @@ mod tests {
         let rest = source.take_due(10 * SEC_NS);
         assert_eq!(rest.len(), 20 - MAX_DECODE_PER_ADVANCE, "the backlog drains next step");
         assert!(source.take_due(10 * SEC_NS).is_empty(), "due sets are handed over once");
+    }
+
+    #[test]
+    fn pcs_state_and_object_count_drive_clear_and_epoch_classification() {
+        // A set with no ODS but num_objects > 0 REFERENCES objects defined
+        // earlier in its epoch: not a CLEAR, not an epoch start.
+        let mut raw = Vec::new();
+        seg(&mut raw, SEC_TICKS, SEG_PCS, &pcs(0x00, 1));
+        seg(&mut raw, SEC_TICKS, SEG_WDS, &wds());
+        seg(&mut raw, SEC_TICKS, SEG_END, &[]);
+        // An acquisition-point complete cue (state 0x40): epoch-safe by the
+        // complete-set fallback.
+        seg(&mut raw, 2 * SEC_TICKS, SEG_PCS, &pcs(0x40, 1));
+        seg(&mut raw, 2 * SEC_TICKS, SEG_WDS, &wds());
+        seg(&mut raw, 2 * SEC_TICKS, SEG_PDS, &pds());
+        seg(&mut raw, 2 * SEC_TICKS, SEG_ODS, &ods());
+        seg(&mut raw, 2 * SEC_TICKS, SEG_END, &[]);
+        // A palette-only epoch set (state 0x80, 0 objects): a CLEAR that also
+        // opens an epoch.
+        seg(&mut raw, 3 * SEC_TICKS, SEG_PCS, &pcs(0x80, 0));
+        seg(&mut raw, 3 * SEC_TICKS, SEG_WDS, &wds());
+        seg(&mut raw, 3 * SEC_TICKS, SEG_PDS, &pds());
+        seg(&mut raw, 3 * SEC_TICKS, SEG_END, &[]);
+
+        let index = parse_index(&raw).unwrap();
+        assert_eq!(index.len(), 3);
+        assert_eq!((index[0].pcs_state, index[0].num_objects), (0x00, 1));
+        assert!(!index[0].is_clear, "referencing objects is never a CLEAR");
+        assert!(!index[0].is_epoch_start(), "normal state, incomplete: not an epoch start");
+        assert_eq!((index[1].pcs_state, index[1].num_objects), (0x40, 1));
+        assert!(!index[1].is_clear && index[1].is_epoch_start(), "complete cue: epoch fallback");
+        assert_eq!((index[2].pcs_state, index[2].num_objects), (0x80, 0));
+        assert!(index[2].is_clear && index[2].is_epoch_start(), "epoch bit + empty composition");
+
+        // A PCS too short to carry state/num_objects is refused outright.
+        let mut short = Vec::new();
+        seg(&mut short, SEC_TICKS, SEG_PCS, &[0u8; 5]);
+        seg(&mut short, SEC_TICKS, SEG_END, &[]);
+        assert_eq!(parse_index(&short), Err(ParseError::BadPcs(0)));
+    }
+
+    #[test]
+    fn stale_pending_seek_is_dropped_and_jump_detection_resumes() {
+        let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
+        let _ = recorded(&mut source, 3 * SEC_NS);
+        source.note_seek(90 * SEC_NS);
+        // Playhead resumes advancing normally without ever landing at 90 s:
+        // inside the pending window nothing repositions…
+        let (seen, repositions, _) = recorded(&mut source, 4 * SEC_NS);
+        assert!(seen.is_empty() && repositions == 0, "pending still holds the cursor");
+        // …past the pending timeout the stale seek drops and the ordinary
+        // jump detection repositions at the new playhead.
+        let (seen, repositions, _) = recorded(&mut source, 35 * SEC_NS);
+        assert_eq!(repositions, 1, "stale pending dropped, jump detected");
+        assert_eq!(source.pending_seek_ns, None);
+        assert_eq!(seen, vec![3 * SEC_NS], "repositioned at the cue in progress at 35 s");
+    }
+
+    #[test]
+    fn landing_recorded_without_a_source_repositions_the_next_one() {
+        let _serial = nj_base::testlock::serial();
+        let mut source = PgsSource::new(stream_at(&[1, 2, 3, 100]), test_identity(7)).unwrap();
+        let _ = recorded(&mut source, 3 * SEC_NS);
+        // The landing fires while THIS source has no pending seek recorded
+        // (it landed on a predecessor): the global flag still forces the
+        // reposition at the next step, sub-tolerance move or not.
+        on_seek_landed();
+        let (seen, repositions, _) = recorded(&mut source, 3 * SEC_NS + SEC_NS / 2);
+        assert_eq!(repositions, 1, "the landed flag repositions without any pending target");
+        assert_eq!(seen, vec![3 * SEC_NS]);
     }
 
     #[test]
