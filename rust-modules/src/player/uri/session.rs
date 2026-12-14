@@ -227,6 +227,11 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     selected_audio: Option<i64>,
     tracks: Vec<ServiceTrack>,
     source_tracks: Vec<ServiceTrack>,
+    /// The selected index the latest `audioInfo` named (`audioInfo.track`), kept
+    /// so a `sourceInfo` list that lands after that `audioInfo` can still expand
+    /// the single current-track report (see `fuse_single_audio_info`). `None`
+    /// when the last `audioInfo` named no selected track.
+    audio_info_selected: Option<i64>,
     resume_ms: Option<u64>,
     duration_ns: i64,
     startup_seek_done: bool,
@@ -275,6 +280,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             selected_audio: None,
             tracks: Vec::new(),
             source_tracks: Vec::new(),
+            audio_info_selected: None,
             resume_ms: None,
             duration_ns: 0,
             startup_seek_done: false,
@@ -323,8 +329,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.selected_audio
     }
 
-    /// The service's `audioInfo` list as last seen (with `selected` derived from
-    /// `audioInfo.track`).
+    /// The service's track list as last seen, with `selected` derived from
+    /// `audioInfo.track`. On the device a single-track `audioInfo` names only
+    /// the current track, so when `sourceInfo` listed more tracks this is that
+    /// fuller list normalized onto the `sourceInfo` descriptors with the
+    /// reported current track marked selected (see `fuse_single_audio_info`);
+    /// an explicit multi-track `audioInfo` is kept exactly as sent.
     pub fn tracks(&self) -> &[ServiceTrack] {
         &self.tracks
     }
@@ -428,6 +438,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.selected_audio = None;
         self.tracks.clear();
         self.source_tracks.clear();
+        self.audio_info_selected = None;
         self.resume_ms = resume_ms;
         self.duration_ns = duration_ns;
         crate::player::SHARED.duration_ns.store(duration_ns, Relaxed);
@@ -492,6 +503,38 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             .map(|t| (codec_class_token(&t.codec), t.channels))
     }
 
+    /// Expand a one-track `audioInfo` report onto the `sourceInfo` list.
+    ///
+    /// On the device `audioInfo` carries only the track currently in use
+    /// (`{"track":0,"mediaId":…}` — often with no codec or channels at all, so
+    /// its descriptor reads `other/n`), while `sourceInfo`'s
+    /// `programInfo[].audioTrackInfo` lists every audio track in the file.
+    /// When the last `audioInfo` was that single current-track report and
+    /// `sourceInfo` has more than one track, rebuild `tracks` from the
+    /// `sourceInfo` rows (codec / channels / language / PID), marking the
+    /// reported current index selected (none when `audioInfo` named none).
+    /// An explicit multi-track `audioInfo`, or a `sourceInfo` list of zero or
+    /// one, is left exactly as sent — and the rebuilt list is never re-fused,
+    /// so the operation is idempotent once `tracks` holds the full list.
+    fn fuse_single_audio_info(&mut self) {
+        if self.tracks.len() != 1 || self.source_tracks.len() <= 1 {
+            return;
+        }
+        let current = self.audio_info_selected;
+        self.tracks = self
+            .source_tracks
+            .iter()
+            .map(|t| ServiceTrack {
+                index: t.index,
+                codec: t.codec.clone(),
+                channels: t.channels,
+                lang: t.lang.clone(),
+                pid: t.pid,
+                selected: current.is_some_and(|index| index == t.index),
+            })
+            .collect();
+    }
+
     /// T15, once per play, immediately after the audio selection is confirmed.
     /// There is no positive bitstream outcome anywhere: this states an expectation.
     fn emit_expectation(&mut self) {
@@ -534,6 +577,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if !self.client.last_source_info_tracks().is_empty() {
             self.source_tracks = self.client.last_source_info_tracks().to_vec();
         }
+        // A `sourceInfo` list that landed after the `audioInfo` still expands
+        // a single current-track report before this poll's events (and the
+        // route glue's startup settle between polls) read the track list.
+        self.fuse_single_audio_info();
         if self.terminal.is_some() {
             self.settle_terminal(now_ms, mt, &mut effects);
             return effects;
@@ -632,6 +679,19 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             UriEvent::AudioInfo { tracks } => {
                 self.audio_info_this_poll = true;
                 self.tracks = tracks;
+                // Remember the current-track index `audioInfo` named before
+                // any fusion rebuilds the list from `sourceInfo`, so a
+                // `sourceInfo` landing in a later poll can still expand this
+                // report (see `fuse_single_audio_info`).
+                self.audio_info_selected = self
+                    .tracks
+                    .iter()
+                    .find(|track| track.selected)
+                    .map(|track| track.index);
+                // Fuse BEFORE choosing `selected_audio` or emitting the T8/T15
+                // lines below, so their descriptors are the `sourceInfo` rows'
+                // (e.g. `dts-x/7.1`), never the single report's `other/n`.
+                self.fuse_single_audio_info();
                 if self.state == SessionState::Loaded {
                     self.state = SessionState::Mapped;
                 }
@@ -2063,6 +2123,143 @@ mod tests {
             tail.contains("expectation audio=dts basis=patch=y,edid=n,out=earc"),
             "the T15 line missing from the log tail: {tail:?}"
         );
+    }
+
+    /// On the device `audioInfo` names only the current track — here without
+    /// codec or channels, so its own descriptor would read `other/n` — while
+    /// `sourceInfo.programInfo[].audioTrackInfo` lists all three tracks. The
+    /// session expands the single report onto the `sourceInfo` rows BEFORE
+    /// confirming, so T8/T15 carry the fused row's descriptor, never `other/n`.
+    #[test]
+    fn single_audio_info_merges_programme_source_tracks_before_confirming() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}],"mediaId":"m1"}}"#,
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+        );
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        tick(&mut session, 100);
+        assert_eq!(session.tracks().len(), 3, "the single report expanded onto sourceInfo");
+        assert_eq!(session.tracks()[0].codec, "DTS:X");
+        assert_eq!(session.tracks()[0].channels, 8);
+        assert!(session.tracks()[0].selected, "track 0 is the reported current track");
+        assert!(!session.tracks()[1].selected);
+        assert!(!session.tracks()[2].selected);
+        assert_eq!(session.selected_audio(), Some(0));
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("audio confirmed index=0 want=dts-x/7.1 got=dts-x/7.1 via=audioinfo"),
+            "T8 must carry the fused descriptor: {tail:?}"
+        );
+        assert!(
+            tail.contains("expectation audio=dts-x basis=patch=y,edid=n,out=earc"),
+            "T15 must carry the fused descriptor: {tail:?}"
+        );
+        assert!(!tail.contains("other/n"), "never the bare report's descriptor: {tail:?}");
+    }
+
+    /// The `sourceInfo` list can land in a later poll than the `audioInfo`:
+    /// the remembered current-track index still expands the single report on
+    /// the next poll, and a further poll does not re-fuse or lose `selected`.
+    #[test]
+    fn source_tracks_arriving_after_audio_info_still_expand_it_next_poll() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        assert_eq!(session.tracks().len(), 1, "premise: sourceInfo has not landed yet");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+        );
+        tick(&mut session, 101);
+        assert_eq!(session.tracks().len(), 3, "the late sourceInfo expanded the single report");
+        assert_eq!(session.tracks()[0].codec, "DTS:X");
+        assert!(session.tracks()[0].selected);
+        assert_eq!(session.selected_audio(), Some(0));
+        tick(&mut session, 102);
+        assert_eq!(session.tracks().len(), 3, "idempotent: a full list is never re-fused");
+        assert!(session.tracks()[0].selected, "selected survives the later polls");
+        assert_eq!(session.selected_audio(), Some(0));
+    }
+
+    /// An explicit multi-track `audioInfo` is kept exactly as sent even when
+    /// `sourceInfo` lists a different number of tracks: fusion is only for
+    /// the single current-track report.
+    #[test]
+    fn explicit_audio_info_list_is_not_fused_onto_source_tracks() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":1,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        assert_eq!(session.tracks().len(), 2, "the explicit list stands as sent");
+        assert_eq!(session.tracks()[1].codec, "DTS");
+        assert!(session.tracks()[1].selected);
+        assert_eq!(session.selected_audio(), Some(1));
+    }
+
+    /// A single-track `audioInfo` that names no current track (the array
+    /// shape carries no `audioInfo.track`) still expands onto `sourceInfo`,
+    /// with no track selected — as before, nothing is confirmed from it.
+    #[test]
+    fn single_audio_info_without_a_current_index_fuses_with_none_selected() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":[{"codec":"DTS:X","channels":8,"mediaId":"m1"}]}"#,
+        );
+        tick(&mut session, 100);
+        assert_eq!(session.tracks().len(), 3, "expanded onto the sourceInfo rows");
+        assert!(
+            session.tracks().iter().all(|t| !t.selected),
+            "no valid current index: no track selected"
+        );
+        assert_eq!(session.selected_audio(), None);
     }
 
     #[test]

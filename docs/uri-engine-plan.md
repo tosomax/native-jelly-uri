@@ -363,7 +363,11 @@ An independent brainstorming pass (different model, same inputs) produced four c
 one alternative worth recording.
 
 **1. Audio identity is richer than we assumed.** The service's `sourceInfo` carries
-`audioTrackInfo` (codec, PID, language, channels) and `audioInfo` names the *selected* track. A PID,
+`audioTrackInfo` (codec, PID, language, channels) and `audioInfo` names the *selected* track. On the
+device an `audioInfo` report carries only that one current track (often no codec or channels at all):
+the session expands it onto the `sourceInfo` rows — marking the reported index selected — before
+confirming or mapping, so the service list and the source list line up (an explicit multi-track
+`audioInfo`, where a firmware sends one, is kept exactly as sent). A PID,
 where present, is an exact key: when both sides have one, the map is decided by PID and the
 descriptor matching only covers tracks without it. That turns "identical descriptors" from a guess
 into a rarity. `ContainerTrack` and `ServiceTrackView` therefore grow `pid: Option<i64>`, and the
