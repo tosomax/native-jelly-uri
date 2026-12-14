@@ -1175,6 +1175,7 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     pump(&mut ps, &mut session, &mut glue, 30);
     assert_eq!(session.source_tracks().len(), 2, "premise: sourceInfo landed");
     assert_eq!(session.tracks().len(), 2, "premise: audioInfo landed");
+    assert!(!session.tracks_follow_source(), "premise: explicit list, forced map");
     // Scripted-service consistency: sourceInfo lists tracks in FILE order
     // (DTS, AAC) with each entry's "index" naming its SERVICE index (AAC=0,
     // DTS=1), exactly as the merged core verifies them (got_descriptor_of);
@@ -1365,6 +1366,7 @@ fn single_audio_info_and_programme_source_tracks_settle_without_handoff() {
     let outcome = pump(&mut ps, &mut session, &mut glue, 30);
     assert!(matches!(outcome, UriPumpOutcome::Live), "settled in place, no handoff");
     assert_eq!(session.tracks().len(), 3, "premise: the single report expanded");
+    assert!(session.tracks_follow_source(), "premise: the fused list");
     assert!(session.tracks()[0].selected, "track 0 is the reported current track");
     assert_eq!(session.selected_audio(), Some(0));
     assert!(
@@ -1407,6 +1409,7 @@ fn fused_switch_to_another_ordinal_selects_its_index_and_verifies() {
     );
     pump(&mut ps, &mut session, &mut glue, 30);
     assert_eq!(session.tracks().len(), 3, "premise: late sourceInfo expanded the single report");
+    assert!(session.tracks_follow_source(), "premise: the fused list");
     assert!(session.tracks()[0].selected);
     let before = session.client_mut().transport().sent.len();
     switch_audio_uri(&ps, &mut session, 1, 100).expect("identity map over the fused lists");
@@ -1429,6 +1432,294 @@ fn fused_switch_to_another_ordinal_selects_its_index_and_verifies() {
         .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
     pump(&mut ps, &mut session, &mut glue, 102);
     assert_eq!(session.selected_audio(), Some(1), "trackSelected confirms the fused-index switch");
+}
+
+/// The on-device mid-play refusal: a 3-track file whose `sourceInfo` rows
+/// repeat one PID. The two lists are identical (the service list is rebuilt
+/// from the source rows), so the old forced map declined `NoMatch` on the
+/// duplicate PID and no `selectTrack` was ever sent. Over the fused list the
+/// switch is identity: ordinal 1 sends `selectTrack` index 1 and lands only
+/// on the service's `trackSelected`. A later single-track `audioInfo` keeps
+/// the 3-row list with the selection moved, and an out-of-range ordinal
+/// declines `NoMatch` exactly once.
+#[test]
+fn fused_duplicate_pid_switch_sends_by_ordinal_and_confirms() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":257},{"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.tracks().len(), 3, "premise: three source rows");
+    assert_eq!(session.selected_audio(), Some(0), "premise: track 0 playing");
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 1, 100).expect("identity map over the fused lists");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "ordinal 1 selects service index 1 despite the duplicate PIDs: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select sent kind=audio index=1")),
+        "T7 sent by ordinal: {tail:?}"
+    );
+    assert!(!tail.contains("map declined"), "no map decline over the fused list: {tail:?}");
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    assert_eq!(session.selected_audio(), Some(0), "the ack alone does not land it");
+    let before_log = eventlog_len();
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    assert_eq!(session.selected_audio(), Some(1), "trackSelected confirms the switch");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=1 want=ac3/5.1 got=ac3/5.1 via=trackselected"),
+        "T8 confirmed on the fused descriptor: {tail:?}"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff stop for a fused switch"
+    );
+    // A later single-track audioInfo naming the new current track keeps the
+    // fused list whole and moves only the selected flag.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"audioInfo":{"track":1,"mediaId":"m1"}}"#);
+    pump(&mut ps, &mut session, &mut glue, 103);
+    assert!(session.tracks_follow_source(), "still fused after the update");
+    assert_eq!(session.tracks().len(), 3, "the update did not shrink tracks");
+    assert!(!session.tracks()[0].selected && session.tracks()[1].selected);
+    assert_eq!(session.selected_audio(), Some(1));
+    // Out of range declines once, in the closed vocabulary, sending nothing.
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 5, 104),
+        Err(TrackMapError::NoMatch),
+        "ordinal 5 is outside the fused list"
+    );
+    let tail = eventlog_tail_from(before_log);
+    let needle = format!("uri#{attempt}: map declined tracks=3 reason=no-match");
+    assert_eq!(
+        tail.matches(needle.as_str()).count(),
+        1,
+        "exactly one T6 decline: {tail:?}"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..]
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack"),
+        "an out-of-range switch sends nothing"
+    );
+    assert_eq!(session.selected_audio(), Some(1), "the decline changed nothing");
+}
+
+/// Duplicate descriptors on the fused list (two identical AAC rows, no PIDs
+/// stated) declined `Ambiguous` under the forced map. Identity sends
+/// ordinal 1 — a descriptor distinct from the playing DTS row — as
+/// `selectTrack` index 1, with no map decline.
+#[test]
+fn fused_duplicate_descriptors_switch_sends_by_ordinal() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en"},{"codec":"AAC","channels":2,"language":"en"},{"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.tracks().len(), 3, "premise: three source rows");
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 1, 100).expect("identity map over the fused lists");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "ordinal 1 selects service index 1 despite the duplicate descriptors: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select sent kind=audio index=1")),
+        "T7 sent by ordinal: {tail:?}"
+    );
+    assert!(!tail.contains("map declined"), "no map decline over the fused list: {tail:?}");
+}
+
+/// The bypass is only for fused lists: an explicit multi-track `audioInfo`
+/// keeps the forced map, and duplicate PIDs there still decline `NoMatch`
+/// with nothing sent.
+#[test]
+fn explicit_list_duplicate_pid_still_declines_no_match() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en","pid":256},{"index":1,"codec":"DTS","channels":6,"language":"en","pid":256}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2,"pid":256},{"index":1,"codec":"DTS","channels":6,"pid":256}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list, not fused");
+    assert_eq!(session.tracks().len(), 2, "premise: the explicit list stands");
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 1, 100),
+        Err(TrackMapError::NoMatch),
+        "duplicate PIDs on an explicit list still decline"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..]
+            .iter()
+            .any(|(_, m, _)| m == "selectTrack"),
+        "a declined explicit switch sends nothing"
+    );
+}
+
+/// Startup settle over fused lists: a pre-play pick of ordinal 1 (duplicate
+/// PIDs in `sourceInfo`, the shape that used to decline `NoMatch` and stop
+/// into the handoff) sends `selectTrack` index 1 through the glue's settle
+/// and lands on `trackSelected` — no decline, no stop.
+#[test]
+fn fused_startup_pick_sends_select_by_ordinal_without_declining() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::reset_player_control_for_test(&ps);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":257},{"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "settled by sending, no handoff stop");
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "the startup settle selects service index 1: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop for a fused startup pick"
+    );
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 31);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 32);
+    assert_eq!(session.selected_audio(), Some(1), "the startup pick lands on agreement");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a fused startup pick"
+    );
+}
+
+/// Hot switch through the pump's route claim over fused lists: a staged
+/// `NativeAudioReload` with the mailbox at ordinal 1 sends `selectTrack`
+/// index 1, speaks the switch-sent line and closes the claim `Prepared`
+/// (no further action claimable). The same claim with the mailbox unset
+/// (-1) sends nothing and declines nothing.
+#[test]
+fn hot_switch_claim_sends_by_ordinal_over_fused_lists_and_ignores_unset_pick() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":257},{"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing");
+    assert_eq!(session.selected_audio(), Some(0), "premise: track 0 playing");
+    crate::route::reset_player_control_for_test(&ps);
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    crate::route::request_user_route_intent(
+        &ps,
+        crate::route::UserRouteIntent::NativeAudioReload,
+    );
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the claim is serviced in place");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "the claimed hot switch selects service index 1: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player audio switch sent"),
+        "the switch-sent line: {tail:?}"
+    );
+    assert_eq!(
+        SHARED.desired_audio_idx.load(Relaxed),
+        1,
+        "no displaced pick rewrote the mailbox"
+    );
+    assert!(
+        crate::route::pending_route_start().is_some(),
+        "the claim settled Prepared"
+    );
+    assert!(
+        crate::route::claim_route_action().is_none(),
+        "no further action is claimable while Prepared"
+    );
+    // Same claim, mailbox unset: nothing sent, nothing declined.
+    crate::route::reset_player_control_for_test(&ps);
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+    crate::route::request_user_route_intent(
+        &ps,
+        crate::route::UserRouteIntent::NativeAudioReload,
+    );
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 32);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the unset claim closes quietly");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "an unset pick sends no selectTrack: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(!tail.contains("audio switch sent"), "no sent line: {tail:?}");
+    assert!(!tail.contains("mapping declined"), "no spurious decline: {tail:?}");
+    assert!(!tail.contains("map declined"), "no T6 decline: {tail:?}");
+    assert_eq!(session.selected_audio(), Some(0), "the unconfirmed first select still stands");
+    crate::route::reset_player_control_for_test(&ps);
+    SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
 /// The device sequence (§1.1): `sourceInfo` + single-track `audioInfo` land
@@ -1651,11 +1942,14 @@ fn refused_select_audio_declines_unless_same_descriptor() {
     );
 }
 
-/// Duplicate descriptors decline a switch to the *other* duplicate (above,
-/// still `Ambiguous`) — but never the track the service already reports as
-/// selected: that ordinal settles Ok with nothing sent, map or no map.
+/// Duplicate descriptors on a FUSED list (single-track `audioInfo` expanded
+/// onto the `sourceInfo` rows): neither duplicate declines. The ordinal the
+/// service already reports as selected settles Ok with nothing sent, and the
+/// other duplicate settles the same way — its descriptor is the current
+/// track's, so the verified select path skips it (T7 `same-descriptor`) and
+/// keeping the current track is the settled outcome.
 #[test]
-fn duplicate_descriptors_already_selected_ordinal_is_ok_other_still_declines() {
+fn duplicate_descriptors_on_fused_list_settle_without_sending() {
     let _serial = nj_base::testlock::serial();
     reset_shared();
     let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
@@ -1666,6 +1960,7 @@ fn duplicate_descriptors_already_selected_ordinal_is_ok_other_still_declines() {
     );
     pump(&mut ps, &mut session, &mut glue, 30);
     assert_eq!(session.tracks().len(), 2, "premise: expanded onto the duplicate rows");
+    assert!(session.tracks_follow_source(), "premise: the fused list");
     assert!(session.tracks()[0].selected);
     let before = session.client_mut().transport().sent.len();
     switch_audio_uri(&ps, &mut session, 0, 100)
@@ -1676,18 +1971,25 @@ fn duplicate_descriptors_already_selected_ordinal_is_ok_other_still_declines() {
             .any(|(_, m, _)| m == "selectTrack"),
         "nothing sent for the already-selected ordinal"
     );
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    assert_eq!(
-        switch_audio_uri(&ps, &mut session, 1, 100),
-        Err(TrackMapError::Ambiguous),
-        "the other duplicate is genuinely ambiguous and still declines"
-    );
+    switch_audio_uri(&ps, &mut session, 1, 100)
+        .expect("the other duplicate settles as same-descriptor keep-current");
     assert!(
         !session.client_mut().transport().sent[before..]
             .iter()
             .any(|(_, m, _)| m == "selectTrack"),
-        "a declined switch sends nothing"
+        "a same-descriptor switch sends nothing"
     );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!(
+            "uri#{attempt}: select skipped kind=audio index=1 reason=same-descriptor"
+        )),
+        "T7 skipped names the settlement: {tail:?}"
+    );
+    assert!(!tail.contains("map declined"), "no map decline over the fused list: {tail:?}");
 }
 
 /// The startup decline used to repeat every poll until the release settled
