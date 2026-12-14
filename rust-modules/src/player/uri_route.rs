@@ -530,6 +530,9 @@ fn fetch_planned_subtitle(
 
 /// [`prepare_uri_subtitles`] over an injected fetch — the seam its tests drive
 /// (the production fetch is the catalog client's synchronous subtitle GET).
+/// Production itself uses the async prepare (below); this synchronous seam
+/// remains for the text path's tests and the seamed variant's own callers.
+#[allow(dead_code)]
 pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
     ps: &crate::route::PlaybackSession,
     fetch: F,
