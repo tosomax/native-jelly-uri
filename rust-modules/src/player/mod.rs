@@ -1689,6 +1689,7 @@ pub(crate) fn reset_audio_track() {
 /// instead of silently turning subtitles off.
 pub(crate) fn reset_subtitle() {
     SHARED.desired_sub_idx.store(-1, Relaxed);
+    uri::pgs::stop(); // …and the previous item's PGS overlay source with it
     sidecar::reset(); // …and the previous item's external subtitle file with it
     SUBTITLE_OFFSET_MS.store(0, Relaxed); // …and the timing offset tuned against that file
 }
