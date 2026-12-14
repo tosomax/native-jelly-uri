@@ -3160,17 +3160,17 @@ fn embedded_hot_switch_with_decimal_rating_key_fetches_the_guid_endpoint() {
     assert_eq!(crate::route::cur_rk(&ps), rk, "premise: the decimal key is installed");
     hot_switch_to_embedded_b(&mut ps, true);
 
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo decimal rk\n";
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
         &mut glue,
         100,
-        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+        recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
     assert_eq!(
-        calls.borrow().as_slice(),
+        calls.lock().unwrap().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
         "the hot-switch fetch rides the URL GUID, never the decimal cur_rk"
     );
