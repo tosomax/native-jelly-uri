@@ -1022,6 +1022,45 @@ fn audio_switch_waits_for_audioinfo_agreement() {
     );
 }
 
+/// The captured on-device shape: `sourceInfo` lists its audio tracks under
+/// `programInfo[].audioTrackInfo`, not under a direct `audioTrackInfo` key, and
+/// carries the media id itself. The session's source list must land from the
+/// programme list exactly as from the direct shape — while it stayed empty,
+/// `settle_startup_audio` returned early and `switch_audio_uri` refused with
+/// `TrackMapError::NoMatch`. Same scripted-service consistency as
+/// `audio_switch_waits_for_audioinfo_agreement`: the programme lists tracks in
+/// file order (DTS, AAC) with each entry's `index` naming its service index,
+/// and `audioInfo` lists them in service order.
+#[test]
+fn programme_source_info_tracks_feed_the_map_not_no_match() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"duration":90000,"audioTrackInfo":[{"index":1,"codec":"DTS","channels":6,"language":"en","pid":257},{"index":0,"codec":"AAC","channels":2,"language":"en","pid":258}]}],"mediaId":"m1"}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert_eq!(
+        session.source_tracks().len(),
+        2,
+        "premise: programme sourceInfo landed, not an empty list"
+    );
+    assert_eq!(session.source_tracks()[0].pid, Some(257));
+    assert_eq!(session.tracks().len(), 2, "premise: audioInfo landed");
+    // Container ordinal 0 is DTS, which the service lists second: the mapper
+    // must find service index 1 and send its selectTrack — with an empty
+    // source list this switch was refused as NoMatch before sending anything.
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 0, 100).expect("programme tracks reach the mapper");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "{sent:?}"
+    );
+}
+
 /// A mapping refusal speaks in the closed T6 vocabulary on the event log —
 /// `map declined reason=…` is how a track-pick decline is diagnosable without
 /// reading the code (it was previously never emitted at all).
