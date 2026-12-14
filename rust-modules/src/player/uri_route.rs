@@ -269,33 +269,91 @@ fn subtitle_is_text_codec(codec: &str) -> bool {
     )
 }
 
+/// The Jellyfin GUID segment `segment` names, when it names one: 32 hex digits
+/// after normalisation (`jf::ids::normalize` — dashed/upper-case spellings of a
+/// GUID are the same id). A decimal ratingKey is all digits, normalises to
+/// itself, and is a different length, so it never passes here.
+fn guid_segment(segment: &str) -> Option<String> {
+    let normalized = crate::jf::ids::normalize(segment);
+    (normalized.len() == 32).then_some(normalized)
+}
+
+/// The item id the subtitle endpoint (`/Videos/{item}/…`) is built from: always
+/// a Jellyfin GUID, never the session's decimal ratingKey.
+///
+/// Preference order: the GUID the play URL itself names (`/Videos/{guid}/…` —
+/// a GUID in the URL wins over a decimal `cur_rk` every time); a decimal key in
+/// either the URL segment or `cur_rk` resolved back through
+/// `jf::ids::guid_of_key` (the only ratingKey→GUID map this process has — a key
+/// it minted from a server answer resolves, an unminted one does not); a GUID
+/// carried as `rk` itself (a synthetic/dev play). When none of those names a
+/// GUID the answer is empty: `cues::plan` then declines
+/// `ExternalUnavailable` and the play falls through to the feed, instead of
+/// fetching `/Videos/{decimal}/…` — a path whose item segment is not a GUID
+/// and which the server answers 404 (the measured defect: `cur_rk` is the
+/// decimal key `jf::ids::rating_key` minted, `route/decision.rs` installs it
+/// as such, and it was being used as the endpoint's `item_id` verbatim).
+fn subtitle_item_id(url_item: &str, rk: &str) -> String {
+    if let Some(guid) = guid_segment(url_item) {
+        return guid;
+    }
+    if let Some(guid) = crate::jf::ids::guid_of_key(url_item) {
+        return guid;
+    }
+    if let Some(guid) = crate::jf::ids::guid_of_key(rk) {
+        return guid;
+    }
+    guid_segment(rk).unwrap_or_default()
+}
+
 /// The [`JfStream`] view of the session's selected embedded subtitle, for
 /// `cues::plan` — built only from facts the session carries (its frozen
 /// [`crate::route::cur_sub`] snapshot, checked against the current pick, the
-/// item id, and the media source the play URL names). `None` when no snapshot
+/// item GUID [`subtitle_item_id`] resolves, the media source the play URL
+/// names, and the negotiated subtitle delivery). `None` when no snapshot
 /// names the current selection: the caller declines, because a codec guessed
 /// here could fetch the wrong track.
 ///
-/// `supports_external_stream` is asked optimistically (`true`): the metadata
-/// projection a resolve fetched does not carry Jellyfin's
-/// `SupportsExternalStream`, so the session cannot know it — and does not need
-/// to, because the pre-play fetch below is the verification. A server that
-/// cannot extract the track fails that fetch and the play declines to the
-/// feed, exactly as a `ServerRefused` plan would have declined it before.
+/// The server's delivery verdict for this play is propagated, not forced: the
+/// route carries it as [`crate::route::cur_sub_delivery`] (the
+/// `MediaStream.DeliveryMethod`/`DeliveryUrl` answer `jf::playback` folded
+/// into `SubtitleDelivery`), so a burned delivery plans as
+/// `supports_external_stream: false` + `Encode` — `cues::plan`'s
+/// `ServerRefused`, a decline before any fetch — and an external delivery
+/// plans from the server's own path. Only `None` (direct play: the server
+/// stated no method for this play, and neither `metadata::Stream` nor
+/// `CarriedSubtitle` carries `SupportsExternalStream` — no field is invented
+/// here to pretend otherwise) keeps the optimistic `true`: the pre-play fetch
+/// below is then the verification, and a server that cannot extract the track
+/// fails that fetch and the play declines to the feed, exactly as a
+/// `ServerRefused` plan would have declined it before.
 fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
     let carried = crate::route::cur_sub(ps)?;
     if carried.sid != crate::route::cur_sub_sid(ps) {
         return None;
     }
     let url = crate::route::url(ps);
-    // The item the play URL names, when the session's rating key is empty
-    // (a synthetic/dev play): `/Videos/{item}/…`.
+    // The item segment the play URL names, when it names one:
+    // `/Videos/{item}/…`.
     let url_item = url
         .split("/Videos/")
         .nth(1)
         .and_then(|rest| rest.split('/').next())
         .unwrap_or_default();
     let rk = crate::route::cur_rk(ps);
+    let (supports_external_stream, delivery_method, delivery_url) =
+        match crate::route::cur_sub_delivery(ps) {
+            Some(crate::catalog::SubtitleDelivery::Burned) => {
+                (false, Some("Encode".to_string()), None)
+            }
+            Some(crate::catalog::SubtitleDelivery::External { path, .. }) => {
+                (true, Some("External".to_string()), Some(path))
+            }
+            Some(crate::catalog::SubtitleDelivery::Embedded) => {
+                (true, Some("Embed".to_string()), None)
+            }
+            None => (true, None, None),
+        };
     Some(JfStream {
         index: carried.index,
         kind: "Subtitle".into(),
@@ -303,10 +361,10 @@ fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
         language: carried.lang,
         is_external: false,
         is_text: subtitle_is_text_codec(&carried.codec),
-        supports_external_stream: true,
-        delivery_method: None,
-        delivery_url: None,
-        item_id: if rk.is_empty() { url_item.to_string() } else { rk },
+        supports_external_stream,
+        delivery_method,
+        delivery_url,
+        item_id: subtitle_item_id(url_item, &rk),
         media_source_id: crate::jf::convert::media_source_id(&url)
             .unwrap_or_default()
             .to_string(),
