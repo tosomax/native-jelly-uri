@@ -3998,6 +3998,13 @@ fn recover_original_direct(
         s.stream_dovi = candidate.dovi;
         s.stream_dv_decision = candidate.dv_decision;
         s.stream_immersive = candidate.audio.as_ref().is_some_and(|a| a.immersive);
+        // The delivery verdict describes the CONVERSION being left (`None` on
+        // direct play by the field's own contract): a stale Burned/External
+        // from that negotiation must not be read as this direct play's, or
+        // the URI lane would decline (or mis-fetch) a track the file itself
+        // carries. The subtitle SELECTION facts (sid/sidecar/carried) stay —
+        // they describe the stream, which did not change.
+        s.cur_sub_delivery = None;
     } };
     crate::player::set_audio_track(
         candidate.audio.as_ref().map_or(-1, |a| a.ordinal),

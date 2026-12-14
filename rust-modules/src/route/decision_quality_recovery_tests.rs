@@ -796,6 +796,63 @@ fn hls_recovery_restores_the_exact_direct_source_and_rearms_its_watchdog() {
     crate::player::reset_subtitle();
 }
 
+/// A conversion's subtitle delivery verdict must not survive the recovery to
+/// direct play: `cur_sub_delivery` is `None` on direct play by its own
+/// contract, and the URI lane now CONSUMES the field — a stale `Burned` from
+/// the HLS negotiation would decline a direct URI play whose embedded track
+/// the client draws itself, and a stale `External` would fetch the old
+/// conversion's path. Recovery to direct clears it (the subtitle selection
+/// facts, which describe the stream, stay).
+#[test]
+fn original_recovery_clears_the_stale_subtitle_delivery() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    restore_quality(Quality::Auto);
+    apply_plan(&mut ps,
+        Plan {
+            url: "https://example.invalid/hls/master.m3u8".into(),
+            tsession: "encoder-1".into(),
+            contract: crate::catalog::EncodeContract {
+                delivery: crate::catalog::TranscodeDelivery::FixedHls {
+                seconds_per_segment: 2,
+            },
+                ceiling: Some(crate::abr::Rung::P1080High.ceiling()),
+                ..Default::default()
+            },
+            transport_kbps: 28_000,
+            auto_original: Some(test_original_candidate(Some(2))),
+            ..Default::default()
+        },
+        "rk-auto",
+    );
+    // The HLS negotiation's verdict for the selected subtitle, as `apply_plan`
+    // would have installed it from a burned/external conversion.
+    set_subtitle_delivery_for_test(
+        &mut ps,
+        Some(crate::catalog::SubtitleDelivery::Burned),
+    );
+    assert_eq!(
+        cur_sub_delivery(&ps),
+        Some(crate::catalog::SubtitleDelivery::Burned),
+        "premise: the conversion's verdict is installed"
+    );
+    assert_eq!(
+        recover_auto_to_original(&mut ps, 120),
+        Some(AutoOriginalReload::Direct)
+    );
+    assert!(!is_transcoding(&ps), "premise: the recovery landed direct play");
+    assert_eq!(
+        cur_sub_delivery(&ps),
+        None,
+        "direct play carries no conversion delivery verdict"
+    );
+    restore_quality(Quality::Original);
+    reset_session(&mut ps);
+    install_active_encoder("");
+    crate::player::reset_audio_track();
+    crate::player::reset_subtitle();
+}
+
 /// **The evidence that authorises a recovery is not the evidence that it WORKED, and the
 /// recovery was spending the old route before finding out.** (Device, 2026-08-29 — the
 /// reported failure, in its own sequence.)
