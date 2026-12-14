@@ -830,9 +830,11 @@ mod tests {
         // start, so palette state is re-established in order.
         let (seen, _, _) = recorded(&mut source, 3 * SEC_NS + SEC_NS / 2);
         assert_eq!(seen[0], SEC_NS, "decode resumes at the epoch start, not mid-epoch");
-        // Seeking into the 4 s complete set starts there (its own epoch).
+        // Seeking exactly onto the 4 s complete set starts there (its own
+        // epoch) — a playhead past it would park at the end instead (the
+        // last-set rule in `seek_to`).
         let mut source = PgsSource::new(epoch_stream(), test_identity(7)).unwrap();
-        let (seen, repositions, _) = recorded(&mut source, 4 * SEC_NS + SEC_NS / 2);
+        let (seen, repositions, _) = recorded(&mut source, 4 * SEC_NS);
         assert_eq!(seen, vec![4 * SEC_NS]);
         assert_eq!(repositions, 1);
     }
