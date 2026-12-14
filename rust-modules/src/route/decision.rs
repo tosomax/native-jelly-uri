@@ -3978,6 +3978,13 @@ fn recover_original_direct(
     // decoded frames confirmation stops only the physical encoder; final teardown takes this
     // id and performs the full resource close.
     replace_active_encoder_for(expected, expected_encoder)?;
+    // Whether the selection being restored to direct play IS a sidecar pick:
+    // an embedded ordinal on the candidate, or frozen embedded facts beside
+    // the sid, both name an embedded track. Anything else with a sid is the
+    // sidecar pick (stored ordinal-less on the candidate); no sid is Off.
+    let direct_sidecar_pick = candidate.subtitle_ordinal.is_none()
+        && ps.cur_sub.is_none()
+        && ps.cur_sub_sid != 0;
     // **Taken before anything is overwritten.** A raw Part request has no replacement
     // encoder; the empty marker tells rollback there is nothing new to retire.
     { let s = &mut *ps; {
@@ -4002,10 +4009,21 @@ fn recover_original_direct(
         // direct play by the field's own contract): a stale Burned/External
         // from that negotiation must not be read as this direct play's, or
         // the URI lane would decline (or mis-fetch) a track the file itself
-        // carries. The subtitle SELECTION facts (sid/sidecar/carried) stay —
-        // they describe the stream, which did not change.
+        // carries. `cur_sub_sidecar` is a delivery fact too, not a selection
+        // fact: `adopt_subtitle_delivery` derived it (and the renderer-side
+        // sidecar selection) from that same External verdict, so leaving it
+        // set would keep the URI lane on the sidecar branch for a track the
+        // file carries embedded. It is recomputed from the selection the
+        // candidate carries: an embedded ordinal (or frozen embedded facts)
+        // and Off are not sidecars; only a pick with a sid but no embedded
+        // ordinal/facts is the sidecar pick the candidate cannot name
+        // (`retarget_subtitle` stores it as `None`), and that one stands.
         s.cur_sub_delivery = None;
+        s.cur_sub_sidecar = direct_sidecar_pick;
     } };
+    if !direct_sidecar_pick {
+        crate::player::sidecar::deselect();
+    }
     crate::player::set_audio_track(
         candidate.audio.as_ref().map_or(-1, |a| a.ordinal),
     );
