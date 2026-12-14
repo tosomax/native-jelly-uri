@@ -640,8 +640,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             attempt: self.attempt,
             outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
             index: selected,
-            want: descriptor,
-            got: descriptor,
+            want: Some(descriptor),
+            got: Some(descriptor),
             via: "audioinfo",
         }
         .emit();
