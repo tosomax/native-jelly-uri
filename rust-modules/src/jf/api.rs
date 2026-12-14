@@ -1272,13 +1272,7 @@ mod tests {
 
     fn raw_test_client(origin: &crate::catalog::Origin) -> Client {
         super::super::seat::register(origin);
-        Client::new(
-            crate::catalog::ServerId::UNSET,
-            "fixture",
-            origin.clone(),
-            "",
-            "cid",
-        )
+        crate::catalog::unregistered_client(origin.clone(), "", "cid")
     }
 
     const RAW_KEY: &str = "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs";
