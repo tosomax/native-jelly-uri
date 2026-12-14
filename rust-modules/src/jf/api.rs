@@ -924,6 +924,39 @@ impl<'a> Jf<'a> {
         let r = self.send(&path, Method::Get, None)?;
         (r.ok() && !r.body.is_empty() && r.body.len() <= crate::catalog::SIDECAR_MAX_BYTES).then_some(r.body)
     }
+
+    /// A subtitle stream fetched RAW: the server path exactly as planned, format
+    /// extension preserved — a `.pgs` key is asked as `.pgs`, NEVER rewritten to
+    /// `.srt` the way [`Self::sidecar_subtitle`] rewrites every non-ASS sidecar
+    /// (the server answers `Stream.srt` for a PGS track with an error, and the
+    /// bitmap bytes are the whole point of this fetch). The caller owns the
+    /// planned key (`uri::cues::plan`'s `CueSource::Bitmap` url); `codec` rides
+    /// the signature for symmetry with `sidecar_subtitle` and is deliberately not
+    /// consulted — the key already names the format asked for. Bounded by the
+    /// dedicated raw cap ([`crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES`]),
+    /// not the 4 MiB text cap: a whole-film PGS track is tens of megabytes.
+    pub fn subtitle_stream_raw(&self, key: &str, codec: &str) -> Option<Vec<u8>> {
+        let _ = codec; // the key's extension is the format; never rewrite it here
+        let path = subtitle_stream_raw_path(key)?;
+        let r = self.send(&path, Method::Get, None)?;
+        (r.ok() && raw_body_accepted(&r.body)).then_some(r.body)
+    }
+}
+
+/// The path a raw subtitle fetch may ask for: a `/Videos/…/Subtitles/…` server path,
+/// verbatim (extension kept — `.pgs` stays `.pgs`), and nothing else. A traversal
+/// segment or a bare file URL is refused before any request leaves the client.
+fn subtitle_stream_raw_path(key: &str) -> Option<String> {
+    if !key.starts_with("/Videos/") || !key.contains("/Subtitles/") || key.contains("..") {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// Whether a raw subtitle body is within the raw cap and non-empty — the predicate
+/// the fetch applies (split out so the cap is testable without a server).
+fn raw_body_accepted(body: &[u8]) -> bool {
+    !body.is_empty() && body.len() <= crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES
 }
 
 /// A person search hit as the search shelf's tag row.
@@ -1086,6 +1119,36 @@ mod tests {
         assert_eq!(Q::new("/Items").s("searchTerm", "tom & jerry").s("ParentId", "").i("Limit", 5).build(),
             "/Items?searchTerm=tom%20%26%20jerry&Limit=5");
         assert_eq!(Q::new("/x?a=1").b("Recursive", true).build(), "/x?a=1&Recursive=true");
+    }
+
+    #[test]
+    fn raw_subtitle_path_keeps_the_pgs_extension_and_refuses_non_server_paths() {
+        // The measured case: the plan's `.pgs` key rides verbatim — the raw fetch
+        // must never rewrite it to `.srt` the way the text sidecar fetch does.
+        let key = "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs";
+        assert_eq!(subtitle_stream_raw_path(key).as_deref(), Some(key));
+        // Not a server subtitle path, and no traversal smuggled into one.
+        assert_eq!(subtitle_stream_raw_path("/library/streams/42"), None);
+        assert_eq!(subtitle_stream_raw_path("http://elsewhere/Subtitles/4/0/Stream.pgs"), None);
+        assert_eq!(
+            subtitle_stream_raw_path("/Videos/x/Subtitles/../../identity/Stream.pgs"),
+            None
+        );
+    }
+
+    #[test]
+    fn raw_subtitle_cap_is_the_bitmap_cap_not_the_text_cap() {
+        // A PGS body larger than the 4 MiB text cap is accepted here; past the
+        // dedicated raw cap (and empty bodies) are refused.
+        let over_text_cap = vec![0u8; crate::catalog::SIDECAR_MAX_BYTES + 1];
+        assert!(raw_body_accepted(&over_text_cap), "a whole-film PGS exceeds the text cap");
+        assert!(!raw_body_accepted(&[]), "an empty body is no subtitle");
+        let over_raw_cap = vec![0u8; crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES + 1];
+        assert!(!raw_body_accepted(&over_raw_cap), "past the raw cap refuses");
+        assert!(
+            crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES > crate::catalog::SIDECAR_MAX_BYTES,
+            "the dedicated raw cap must stay above the text cap it replaces for bitmaps"
+        );
     }
 
     #[test]

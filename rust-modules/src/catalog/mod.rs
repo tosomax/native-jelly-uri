@@ -33,6 +33,11 @@ pub(crate) mod collections;
 pub(crate) mod hub_title;
 /// Whole-file text subtitles are bounded before transport allocation and parsing.
 pub(crate) const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A whole bitmap-subtitle stream fetched RAW (`Stream.pgs` for the URI lane's PGS
+/// overlay): a feature film's PGS track measured 27 MB on a live server
+/// (2,718 display sets), so the text sidecar cap above cannot carry it. 64 MiB is the
+/// dedicated bound for the raw path only — never applied to text sidecars.
+pub(crate) const SUBTITLE_STREAM_RAW_MAX_BYTES: usize = 64 * 1024 * 1024;
 mod timeline;
 pub(crate) mod capabilities; // what this client plays: device decoders ∩ pipeline limits, beneath the DeviceProfile
 mod transcoder;
