@@ -584,6 +584,13 @@ impl<T: UriMedia> UriClient<T> {
     /// waiting for `loadCompleted` first would deadlock until the load timeout; the
     /// phase stays `Loading` until `loadCompleted` arrives. Idempotent via
     /// `subscribed`: whichever call site sends first, the other is a no-op.
+    ///
+    /// A synchronous transport refusal (worker gone, session closed) never marks
+    /// `subscribed` and is never swallowed: it queues the same `UriEvent::Error`
+    /// the async `refused()` branch emits, drained at the next `poll`. This is a
+    /// single attempt — only the load-reply / `LoadCompleted` triggers above call
+    /// this, and neither repeats on an empty poll, so a failed send cannot spin;
+    /// the session fails on the queued error instead of waiting out the timeout.
     fn maybe_subscribe(&mut self, now_ms: u64) {
         if self.subscribed || !matches!(self.phase, ClientPhase::Loading | ClientPhase::Loaded) {
             return;
@@ -591,13 +598,21 @@ impl<T: UriMedia> UriClient<T> {
         let (Some(session), Some(media)) = (self.session, self.media_id.clone()) else {
             return;
         };
-        self.subscribed = true;
         let request = self.alloc();
-        if self
+        let sent = self
             .transport
-            .call(session, request, "subscribe", &subscribe_payload(&media))
-            .is_err()
-        {}
+            .call(session, request, "subscribe", &subscribe_payload(&media));
+        match sent {
+            Ok(()) => {
+                self.subscribed = true;
+            }
+            Err(err) => {
+                self.queued_error = Some(UriEvent::Error {
+                    code: -1,
+                    text: err.reason().into(),
+                });
+            }
+        }
         let _ = now_ms;
     }
 
@@ -1411,13 +1426,16 @@ mod tests {
     /// messages are pushed by the test, and `close` proves its release at once
     /// unless `slow_release` is set — then the release is withheld until
     /// [`finish_release`](Self::finish_release), modelling the real worker's
-    /// ~300 ms linger between `close` and unregister.
+    /// ~300 ms linger between `close` and unregister. With `subscribe_call_fails`
+    /// set, a `subscribe` call is recorded and then refused synchronously with
+    /// `Gone` (the worker is dead: nothing reached the service).
     #[derive(Default)]
     pub struct FakeTransport {
         pub register_results: VecDeque<Result<SessionId, TransportError>>,
         pub sent: Vec<(SessionId, RequestId, String, String)>,
         pub log: Vec<String>,
         pub slow_release: bool,
+        pub subscribe_call_fails: bool,
         inbound: VecDeque<Inbound>,
         released_sessions: Vec<SessionId>,
         closing_sessions: Vec<SessionId>,
@@ -1475,6 +1493,9 @@ mod tests {
         ) -> Result<(), TransportError> {
             self.log.push(format!("call:{method}"));
             self.sent.push((session, request, method.into(), payload.into()));
+            if method == "subscribe" && self.subscribe_call_fails {
+                return Err(TransportError::Gone);
+            }
             Ok(())
         }
         fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
@@ -1692,6 +1713,46 @@ mod tests {
             }],
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn subscribe_send_failure_queues_an_error_and_does_not_retry_on_poll() {
+        // A synchronous transport refusal on `subscribe` (worker gone, session
+        // closed) must neither mark `subscribed` nor be swallowed: it queues the
+        // same `UriEvent::Error` shape as the async `refused()` branch, surfaced
+        // on the next poll. `maybe_subscribe` is only triggered by the load reply
+        // / a `LoadCompleted` receipt — neither repeats on an empty poll — so the
+        // failed send is a single attempt (no retry loop), and the session fails
+        // on the queued error instead of waiting out the load timeout.
+        let mut client = registered_named();
+        client.transport().subscribe_call_fails = true;
+        let request = client.send_load(Some("win1".into()), 2).unwrap();
+        client.transport().queue(
+            request,
+            "load",
+            r#"{"errorCode":0,"returnValue":true,"errorText":"No Error","mediaId":"m1"}"#,
+        );
+        let events = client.poll(3);
+        assert!(events.is_empty(), "the failure is queued for the next poll: {events:?}");
+        assert_eq!(
+            client.transport().sent_methods(),
+            ["load", "subscribe"],
+            "exactly one recorded subscribe attempt"
+        );
+        assert_eq!(client.phase(), ClientPhase::Loading);
+        let events = client.poll(4);
+        assert_eq!(
+            events,
+            [UriEvent::Error {
+                code: -1,
+                text: "gone".into()
+            }],
+            "{events:?}"
+        );
+        // Subsequent polls retry nothing: no events, no further subscribe attempts.
+        assert!(client.poll(5).is_empty());
+        assert!(client.poll(6).is_empty());
+        assert_eq!(client.transport().sent_methods(), ["load", "subscribe"]);
     }
 
     #[test]
