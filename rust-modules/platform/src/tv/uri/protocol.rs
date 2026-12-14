@@ -251,9 +251,10 @@ pub struct Decoded {
     pub events: Vec<UriEvent>,
     pub error_code: Option<i64>,
     pub error_text: Option<String>,
-    /// `sourceInfo.audioTrackInfo` when the message carried it: the richer identity
-    /// (codec / PID / language / channels) the mapping prefers (plan v3 §1). Exposed
-    /// beside the events, not as one — it is metadata about the list, not an event.
+    /// `sourceInfo.programInfo[].audioTrackInfo` (or the direct / top-level shapes)
+    /// when the message carried it: the richer identity (codec / PID / language /
+    /// channels) the mapping prefers (plan v3 §1). Exposed beside the events, not as
+    /// one — it is metadata about the list, not an event.
     pub source_tracks: Vec<ServiceTrack>,
     /// Outer and nested identities disagreed, or an identity was not a string: the whole
     /// message is untrustworthy and carries no media id either.
@@ -389,22 +390,66 @@ fn service_tracks(info: &Value) -> Vec<ServiceTrack> {
     }
 }
 
-/// `sourceInfo.audioTrackInfo` (or a top-level `audioTrackInfo`) as [`ServiceTrack`]s,
-/// PID included when the service sends one.
+/// The service's audio list as [`ServiceTrack`]s, PID included when the service
+/// sends one. The shape captured from a real set nests the list per programme —
+/// `sourceInfo.programInfo[].audioTrackInfo`, with the media id inside `sourceInfo`
+/// itself — so every programme's list is unioned here in programme-then-track
+/// order. The older direct `sourceInfo.audioTrackInfo` and top-level
+/// `audioTrackInfo` shapes remain as fallbacks: the first shape that yields a
+/// track wins, so an absent, empty or malformed `programInfo` (or a direct list
+/// that yields nothing) never masks a later shape, and a service listing the same
+/// tracks in two shapes at once is not double-counted. An entry without an
+/// `index` takes its position in the list it was read from (across programmes,
+/// for the unioned shape) as its fallback index, exactly as the single-list
+/// shapes enumerated theirs. The nested `sourceInfo.mediaId` is not an identity
+/// and is never read here: identity stays with [`decode`]'s `IDENTITY_KEYS` loop,
+/// so this reader cannot change it or invent events.
 fn source_tracks_of(object: &Map<String, Value>) -> Vec<ServiceTrack> {
-    let list = object
-        .get("sourceInfo")
+    fn collect(lists: &[&[Value]]) -> Vec<ServiceTrack> {
+        let mut tracks = Vec::new();
+        let mut fallback = 0_i64;
+        for entry in lists.iter().flat_map(|list| list.iter()) {
+            if let Some(track) = track_from(entry, fallback, None) {
+                tracks.push(track);
+            }
+            fallback += 1;
+        }
+        tracks
+    }
+
+    let source_info = object.get("sourceInfo");
+    let programmes: Vec<&[Value]> = source_info
+        .and_then(|info| info.get("programInfo"))
+        .and_then(Value::as_array)
+        .map(|programs| {
+            programs
+                .iter()
+                .filter_map(|program| {
+                    program
+                        .get("audioTrackInfo")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let programme_tracks = collect(&programmes);
+    if !programme_tracks.is_empty() {
+        return programme_tracks;
+    }
+    let direct = source_info
         .and_then(|info| info.get("audioTrackInfo"))
         .and_then(Value::as_array)
-        .or_else(|| object.get("audioTrackInfo").and_then(Value::as_array));
-    match list {
-        Some(list) => list
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| track_from(entry, i as i64, None))
-            .collect(),
-        None => Vec::new(),
+        .map(|list| collect(&[list.as_slice()]))
+        .unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
     }
+    object
+        .get("audioTrackInfo")
+        .and_then(Value::as_array)
+        .map(|list| collect(&[list.as_slice()]))
+        .unwrap_or_default()
 }
 
 /// Keys whose nested `mediaId`, when present, must agree with the message's own.
@@ -808,6 +853,114 @@ mod tests {
             r#"{"returnValue":false,"sourceInfo":{"audioTrackInfo":[{"index":0,"pid":257}]}}"#,
         );
         assert!(refused.source_tracks.is_empty());
+    }
+
+    #[test]
+    fn captured_source_info_programme_tracks_land_without_events_or_identity() {
+        // The exact subscription message captured on the 4.5 set: the track list
+        // sits in `sourceInfo.programInfo[0].audioTrackInfo`, the entry carries no
+        // `index`, and the media id is nested inside `sourceInfo` itself.
+        const CAPTURED_SOURCE_INFO: &str = r#"{"sourceInfo":{"numPrograms":1,"seekable":true,"trickable":true,"startDate":-1,"rotation":0,"programInfo":[{"duration":90000,"numAudioTracks":1,"audioTrackInfo":[{"bitRate":0,"codec":"aac","profile":"lc","level":2,"sampleRate":48,"channels":1,"pid":257,"ctag":-1,"audioType":0,"trackId":-1,"immersive":"none","periodStart":0}],"numVideoTracks":1,"videoTrackInfo":[{"angleNumber":0,"codec":"h264","profile":"high","level":4.1,"frameRate":24,"pid":256,"ctag":-1,"trackId":-1,"orgCodec":"h264","width":1280,"height":720,"periodStart":0}],"numSubtitleTracks":0,"subtitleTrackInfo":""}],"mediaId":"m1"}}"#;
+        let d = decode(CAPTURED_SOURCE_INFO);
+        assert_eq!(d.source_tracks.len(), 1);
+        assert_eq!(d.source_tracks[0].codec, "aac");
+        assert_eq!(d.source_tracks[0].channels, 1);
+        assert_eq!(d.source_tracks[0].pid, Some(257));
+        assert_eq!(
+            d.source_tracks[0].index, 0,
+            "no index in the capture: the list position is the fallback"
+        );
+        assert!(!d.source_tracks[0].selected);
+        assert!(
+            d.events.is_empty(),
+            "sourceInfo is metadata, never a playback event: {:?}",
+            d.events
+        );
+        // The nested sourceInfo mediaId is not adopted, and does not conflict.
+        assert!(d.media_id.is_none(), "the nested mediaId stays unread");
+        assert!(!d.identity_conflict);
+        // An outer identity stands untouched beside the nested one.
+        let outer = decode(
+            r#"{"mediaId":"owner","sourceInfo":{"programInfo":[{"audioTrackInfo":[{"codec":"aac","channels":1,"pid":257}]}],"mediaId":"m1"}}"#,
+        );
+        assert_eq!(outer.media_id.as_deref(), Some("owner"));
+        assert!(!outer.identity_conflict);
+        assert_eq!(outer.source_tracks.len(), 1);
+        assert!(outer.events.is_empty(), "{:?}", outer.events);
+        // A refused message keeps none of the programme tracks either.
+        let refused = decode(
+            r#"{"returnValue":false,"sourceInfo":{"programInfo":[{"audioTrackInfo":[{"codec":"aac","channels":1,"pid":257}]}]}}"#,
+        );
+        assert!(refused.refused());
+        assert!(refused.source_tracks.is_empty());
+    }
+
+    #[test]
+    fn programme_tracks_union_in_programme_then_track_order() {
+        let d = decode(
+            r#"{"sourceInfo":{"programInfo":[{"duration":90000,"audioTrackInfo":[{"codec":"ac3","channels":6,"pid":301},{"codec":"aac","channels":2,"pid":302}]},{"duration":90000,"audioTrackInfo":[{"codec":"dts","channels":6,"pid":303}]}]}}"#,
+        );
+        let pids: Vec<Option<i64>> = d.source_tracks.iter().map(|t| t.pid).collect();
+        assert_eq!(pids, [Some(301), Some(302), Some(303)]);
+        let codecs: Vec<&str> = d.source_tracks.iter().map(|t| t.codec.as_str()).collect();
+        assert_eq!(codecs, ["ac3", "aac", "dts"]);
+        let indices: Vec<i64> = d.source_tracks.iter().map(|t| t.index).collect();
+        assert_eq!(
+            indices,
+            [0, 1, 2],
+            "with no index stated, the fallback is the position in the unioned list"
+        );
+        assert!(d.events.is_empty(), "{:?}", d.events);
+    }
+
+    #[test]
+    fn empty_or_malformed_programmes_keep_the_direct_and_top_level_shapes() {
+        let direct = r#"{"index":0,"codec":"DTS","channels":6,"pid":257}"#;
+        for payload in [
+            // No programInfo at all: the pre-existing direct shape, unchanged.
+            format!(r#"{{"sourceInfo":{{"audioTrackInfo":[{direct}]}}}}"#),
+            // Empty programInfo must not mask the direct shape.
+            format!(r#"{{"sourceInfo":{{"programInfo":[],"audioTrackInfo":[{direct}]}}}}"#),
+            // Programmes without a usable list (absent key, empty list, a
+            // non-array list, a non-object programme, a non-object entry)
+            // yield nothing and fall through to the direct shape.
+            format!(r#"{{"sourceInfo":{{"programInfo":[{{}},{{"audioTrackInfo":[]}},{{"audioTrackInfo":"none"}},"junk",{{"audioTrackInfo":[42]}}],"audioTrackInfo":[{direct}]}}}}"#),
+            // A non-array programInfo is ignored the same way.
+            format!(r#"{{"sourceInfo":{{"programInfo":{{"audioTrackInfo":[{{"codec":"AAC","channels":2,"pid":258}}]}},"audioTrackInfo":[{direct}]}}}}"#),
+        ] {
+            let d = decode(&payload);
+            assert_eq!(d.source_tracks.len(), 1, "{payload}");
+            assert_eq!(d.source_tracks[0].codec, "DTS", "{payload}");
+            assert_eq!(d.source_tracks[0].pid, Some(257), "{payload}");
+            assert!(d.events.is_empty(), "{payload}: {:?}", d.events);
+        }
+        // Programme tracks that do yield win over a direct list instead of
+        // double-counting the same tracks in both shapes.
+        let both = decode(
+            r#"{"sourceInfo":{"programInfo":[{"audioTrackInfo":[{"codec":"AAC","channels":2,"pid":301}]}],"audioTrackInfo":[{"codec":"DTS","channels":6,"pid":257}]}}"#,
+        );
+        assert_eq!(both.source_tracks.len(), 1);
+        assert_eq!(both.source_tracks[0].codec, "AAC");
+        assert_eq!(both.source_tracks[0].pid, Some(301));
+        // The top-level shape still serves when neither sourceInfo list yields.
+        for payload in [
+            r#"{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"pid":258}]}"#,
+            r#"{"sourceInfo":{"programInfo":[],"audioTrackInfo":[]},"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"pid":258}]}"#,
+        ] {
+            let d = decode(payload);
+            assert_eq!(d.source_tracks.len(), 1, "{payload}");
+            assert_eq!(d.source_tracks[0].pid, Some(258), "{payload}");
+        }
+        // Nothing usable anywhere: an empty list and no events, never a panic.
+        for payload in [
+            r#"{"sourceInfo":{"programInfo":[{"audioTrackInfo":[]}]}}"#,
+            r#"{"sourceInfo":{"programInfo":"junk"}}"#,
+            r#"{"sourceInfo":"junk"}"#,
+        ] {
+            let d = decode(payload);
+            assert!(d.source_tracks.is_empty(), "{payload}");
+            assert!(d.events.is_empty(), "{payload}: {:?}", d.events);
+        }
     }
 
     #[test]
