@@ -1040,42 +1040,62 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
         crate::route::RouteIntent::User(crate::route::UserRouteIntent::NativeAudioReload) => {
             crate::route::honour_displaced_pick(ps, action.displaced_pick, "NativeAudioReload");
             let ordinal = i64::from(SHARED.desired_audio_idx.load(Relaxed));
-            // An unset mailbox (-1) asked for nothing: select nothing, log
-            // nothing. A staged pick outside the source list is a real
-            // decline, spoken in the existing closed sentence rather than
-            // discarded mutely. The claim closes in place either way: the
-            // select (when sent) already landed in this frame, so there is
-            // no route start to wait for — `Prepared` would strand every
+            // The pick's facts are already staged in `ps` by
+            // `commit_audio_selection`; only a sent select (or a target that
+            // already is / is already becoming the playing track) may commit
+            // them. Every other outcome — decline, out-of-range, an unset
+            // mailbox, a same-descriptor skip that kept the current track —
+            // closes `Rejected`, restoring the previously applied projection
+            // (cur_audio/stream_acodec included) so the menu and the timeline
+            // keep naming the track that is actually playing. Either way the
+            // claim closes in this frame: `Prepared` would strand every
             // later claim for the rest of the play.
-            if ordinal >= 0 {
-                if (ordinal as usize) < u.source_tracks().len() {
-                    match switch_audio_uri(ps, u, ordinal, now_ms) {
-                        // Only a switch this call actually sent is "sent"; a
-                        // kept current track (already selected, or the
-                        // same-descriptor settlement) sent nothing.
-                        Ok(AudioSwitchOutcome::Sent) => {
-                            super::log("player: TV-player audio switch sent")
-                        }
-                        Ok(AudioSwitchOutcome::Kept) => {}
-                        // Ambiguous/NoMatch: keep the current track, no reload (the cost
-                        // of a handoff per switch would dwarf the benefit).
-                        Err(e) => super::log(&format!(
+            let result = if ordinal < 0 {
+                // Unset mailbox: nothing was asked this claim.
+                crate::route::RouteApplyResult::Rejected
+            } else if (ordinal as usize) < u.source_tracks().len() {
+                match switch_audio_uri(ps, u, ordinal, now_ms) {
+                    // Only a switch this call actually sent is "sent"; a
+                    // kept current track sent nothing.
+                    Ok(AudioSwitchOutcome::Sent) => {
+                        super::log("player: TV-player audio switch sent");
+                        crate::route::RouteApplyResult::AppliedInPlace
+                    }
+                    Ok(AudioSwitchOutcome::Kept) => {
+                        crate::route::RouteApplyResult::AppliedInPlace
+                    }
+                    Ok(AudioSwitchOutcome::SkippedSameDescriptor) => {
+                        crate::route::RouteApplyResult::Rejected
+                    }
+                    // Ambiguous/NoMatch: keep the current track, no reload (the cost
+                    // of a handoff per switch would dwarf the benefit).
+                    Err(e) => {
+                        super::log(&format!(
                             "player: TV-player audio track mapping declined ({})",
                             e.as_log_reason().wire()
-                        )),
+                        ));
+                        crate::route::RouteApplyResult::Rejected
                     }
-                } else {
-                    super::log(&format!(
-                        "player: TV-player audio track mapping declined ({})",
-                        TrackMapError::NoMatch.as_log_reason().wire()
-                    ));
                 }
+            } else {
+                // A staged pick outside the source list is a real decline,
+                // spoken in the existing closed sentence rather than
+                // discarded mutely.
+                super::log(&format!(
+                    "player: TV-player audio track mapping declined ({})",
+                    TrackMapError::NoMatch.as_log_reason().wire()
+                ));
+                crate::route::RouteApplyResult::Rejected
+            };
+            let settled = crate::route::finish_route_action(ps, &action, result);
+            if settled && result == crate::route::RouteApplyResult::Rejected {
+                // The projection is back on the playing track; put the
+                // shared mailbox there too, so a later claim or settle can
+                // never re-apply the refused pick.
+                SHARED
+                    .desired_audio_idx
+                    .store(crate::route::cur_audio_ordinal(ps) as i32, Relaxed);
             }
-            crate::route::finish_route_action(
-                ps,
-                &action,
-                crate::route::RouteApplyResult::AppliedInPlace,
-            );
         }
         _ => {
             if crate::route::finish_route_action(
@@ -1109,25 +1129,31 @@ fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
 }
 
 /// What a successful [`switch_audio_uri`] did. `Sent` is literal: a
-/// `selectTrack` left that call. `Kept` sent nothing — the requested track
-/// was already the playing one, or the explicit-list same-descriptor
-/// settlement kept the current track — so callers must not log it as sent.
+/// `selectTrack` left that call. `Kept` sent nothing because the requested
+/// track already is (or is already becoming) the playing one — callers must
+/// not log it as sent, but may commit its projection. `SkippedSameDescriptor`
+/// also sent nothing, yet the current track was KEPT instead of the pick:
+/// a claim must not commit the pick's projection for it (the route layer
+/// reads the played track from there).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AudioSwitchOutcome {
     Sent,
     Kept,
+    SkippedSameDescriptor,
 }
 
 /// Send a mapped service index through the session's verified select path and
-/// read its typed answer. ONLY the same-descriptor skip
+/// read its typed answer. The same-descriptor skip
 /// ([`SelectAudioError::SkippedSameDescriptor`] — explicit lists, and only
-/// with no other selection in flight, which the session checks first) reads
-/// as settled: keeping the current track IS its outcome. `Busy` (another
-/// track's selection in flight, or a state that cannot select) and `Refused`
-/// are real declines even when the current track shares the target's
-/// descriptor — reading them as settled left the startup settle believing
-/// the requested track was in place while a different selection landed.
-/// A decline speaks the existing closed `NoMatch` reason and its T6 line.
+/// with no other selection in flight, which the session checks first) stays
+/// its own outcome: the startup settle may conclude on it (the current track
+/// IS the settled outcome there), but a route claim must not commit the
+/// pick's projection for a track that never started playing. `Busy`
+/// (another track's selection in flight, or a state that cannot select) and
+/// `Refused` are real declines even when the current track shares the
+/// target's descriptor — reading them as settled left the startup settle
+/// believing the requested track was in place while a different selection
+/// landed. A decline speaks the existing closed `NoMatch` reason and its T6.
 fn select_settled<T: UriMedia, W: ExportedWindow>(
     u: &mut UriSession<T, W>,
     target: i64,
@@ -1139,7 +1165,9 @@ fn select_settled<T: UriMedia, W: ExportedWindow>(
         Ok(SelectAudioOutcome::AlreadySelected | SelectAudioOutcome::AlreadyInFlight) => {
             Ok(AudioSwitchOutcome::Kept)
         }
-        Err(SelectAudioError::SkippedSameDescriptor) => Ok(AudioSwitchOutcome::Kept),
+        Err(SelectAudioError::SkippedSameDescriptor) => {
+            Ok(AudioSwitchOutcome::SkippedSameDescriptor)
+        }
         Err(_) => {
             emit_map_declined(u, tracks, TrackMapError::NoMatch);
             Err(TrackMapError::NoMatch)
