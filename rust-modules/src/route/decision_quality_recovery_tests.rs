@@ -853,6 +853,99 @@ fn original_recovery_clears_the_stale_subtitle_delivery() {
     crate::player::reset_subtitle();
 }
 
+/// The `External` half of the same defect: a conversion that delivered its
+/// subtitle as a sidecar file left `cur_sub_sidecar = true` AND a renderer
+/// sidecar selection behind (`adopt_subtitle_delivery`). Recovering to
+/// direct play must clear both — the restored selection is the file's
+/// embedded track (the candidate carries its ordinal), so the URI lane has
+/// to plan the embedded endpoint instead of taking its sidecar branch for
+/// the conversion's file.
+#[test]
+fn original_recovery_from_external_delivery_restores_embedded_sidecar_state() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    restore_quality(Quality::Auto);
+    apply_plan(&mut ps,
+        Plan {
+            url: "https://example.invalid/hls/master.m3u8".into(),
+            tsession: "encoder-1".into(),
+            contract: crate::catalog::EncodeContract {
+                delivery: crate::catalog::TranscodeDelivery::FixedHls {
+                seconds_per_segment: 2,
+            },
+                ceiling: Some(crate::abr::Rung::P1080High.ceiling()),
+                ..Default::default()
+            },
+            transport_kbps: 28_000,
+            auto_original: Some(test_original_candidate(Some(2))),
+            ..Default::default()
+        },
+        "rk-auto",
+    );
+    // The embedded selection (sid 5, demuxer ordinal 2) as the conversion
+    // carried it: frozen embedded facts beside the sid...
+    set_subtitle(&mut ps, 5);
+    set_carried_subtitle_for_test(&mut ps, 5, 2, "srt");
+    // ...delivered by the conversion as its own sidecar file, which is what
+    // set the sidecar flag and selected the renderer file at land time.
+    set_subtitle_delivery_for_test(
+        &mut ps,
+        Some(crate::catalog::SubtitleDelivery::External {
+            path: "/Videos/item/source/Subtitles/2/0/Stream.srt".to_string(),
+            codec: "srt".to_string(),
+        }),
+    );
+    { let s = &mut ps; s.cur_sub_sidecar = true };
+    crate::player::sidecar::reset();
+    crate::player::sidecar::select_without_fetch_for_test(5);
+    assert!(subtitle_is_sidecar(&ps), "premise: the conversion's sidecar state is installed");
+    assert_eq!(crate::player::sidecar::selected_stream_id(), Some(5));
+
+    assert_eq!(
+        recover_auto_to_original(&mut ps, 120),
+        Some(AutoOriginalReload::Direct)
+    );
+    assert!(!is_transcoding(&ps), "premise: the recovery landed direct play");
+    assert_eq!(cur_sub_delivery(&ps), None, "no conversion verdict survives direct play");
+    assert!(
+        !subtitle_is_sidecar(&ps),
+        "the restored embedded selection is not a sidecar"
+    );
+    assert!(
+        !crate::player::sidecar::selected(),
+        "the conversion's sidecar selection was deselected"
+    );
+
+    // And the URI lane now plans the file's embedded track at its endpoint,
+    // instead of taking the sidecar branch above.
+    set_url(
+        &mut ps,
+        "http://tv.local:8096/Videos/0123456789abcdef0123456789abcdef/stream.mkv?static=true&MediaSourceId=fedcba9876543210fedcba9876543210",
+    );
+    let keys = std::cell::RefCell::new(Vec::<String>::new());
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nRecovered embedded cue\n".to_vec();
+    let fetch = |key: &str, _codec: &str| {
+        keys.borrow_mut().push(key.to_string());
+        Some(srt.clone())
+    };
+    assert_eq!(
+        crate::player::uri_route::prepare_uri_subtitles_with(&ps, fetch),
+        Ok(()),
+        "the embedded track is obtainable on the recovered direct play"
+    );
+    assert_eq!(
+        keys.borrow().as_slice(),
+        &["/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/2/0/Stream.srt"],
+        "the endpoint is planned (embedded branch), not the old sidecar path"
+    );
+    crate::player::sidecar::reset();
+    restore_quality(Quality::Original);
+    reset_session(&mut ps);
+    install_active_encoder("");
+    crate::player::reset_audio_track();
+    crate::player::reset_subtitle();
+}
+
 /// **The evidence that authorises a recovery is not the evidence that it WORKED, and the
 /// recovery was spending the old route before finding out.** (Device, 2026-08-29 — the
 /// reported failure, in its own sequence.)

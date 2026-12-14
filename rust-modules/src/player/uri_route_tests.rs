@@ -2072,6 +2072,271 @@ fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
+fn carried_audio(sid: i64, ordinal: i32, codec: &str, channels: i64) -> crate::route::CarriedAudio {
+    crate::route::CarriedAudio {
+        sid,
+        ordinal,
+        codec: codec.to_string(),
+        channels,
+        can_normalize_loudness: false,
+        immersive: false,
+    }
+}
+
+/// Projection honesty, scenario (a): a pick is committed to `ps` by
+/// `commit_audio_selection` BEFORE the claim runs. The first pick (ordinal
+/// 1) is sent and its projection commits; a second pick (ordinal 2) staged
+/// while the first selection is still in flight declines `Busy` — its claim
+/// must close `Rejected`, leaving `ps.cur_audio`, `stream_acodec` and the
+/// shared mailbox on track 1, the track that actually lands.
+#[test]
+fn claim_double_pick_decline_restores_landed_track_projection() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":6,"language":"en","pid":-1},{"codec":"aac","channels":2,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.selected_audio(), Some(0), "premise: track 0 playing");
+    let t0 = carried_audio(10, 0, "ac3", 6);
+    let t1 = carried_audio(11, 1, "aac", 2);
+    let t2 = carried_audio(12, 2, "eac3", 6);
+    // Baseline: track 0 is the applied projection (the pick that queued it is
+    // spent by the reset, its facts stand as the applied ones).
+    crate::route::commit_audio_selection(&mut ps, t0);
+    crate::route::reset_player_control_for_test(&ps);
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 0, "premise: applied track 0");
+    // Pick 1: staged into ps by the commit, then the claim sends it.
+    crate::route::commit_audio_selection(&mut ps, t1);
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 1, "premise: pick 1 staged in ps");
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "pick 1 sent selectTrack index 1: {sent:?}"
+    );
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 1, "a sent pick commits its projection");
+    assert_eq!(crate::route::stream_acodec(&ps), "aac");
+    assert_eq!(SHARED.desired_audio_idx.load(Relaxed), 1);
+    assert!(crate::route::pending_route_start().is_none());
+    // Pick 2 while pick 1 is still in flight: staged in ps, then declined.
+    crate::route::commit_audio_selection(&mut ps, t2);
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 2, "premise: pick 2 staged in ps");
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 32);
+    assert!(matches!(outcome, UriPump Outcome::Live));
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "the busy pick 2 sent nothing: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player audio track mapping declined (no-match)"),
+        "the decline is spoken: {tail:?}"
+    );
+    assert_eq!(
+        crate::route::cur_audio_ordinal(&ps),
+        1,
+        "the refused pick's projection was restored to the in-flight track"
+    );
+    assert_eq!(crate::route::stream_acodec(&ps), "aac", "stream_acodec restored with it");
+    assert_eq!(
+        SHARED.desired_audio_idx.load(Relaxed),
+        1,
+        "the mailbox is back on the track actually playing"
+    );
+    assert!(crate::route::pending_route_start().is_none());
+    // Track 1 is what lands.
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 33);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 34);
+    assert_eq!(session.selected_audio(), Some(1), "track 1 is playing");
+    assert_eq!(
+        crate::route::cur_audio_ordinal(&ps),
+        1,
+        "menu/timeline name the track that actually landed"
+    );
+}
+
+/// Scenario (b): a same-descriptor pick on an EXPLICIT list is skipped by
+/// the verified select (nothing sent, current track kept). Its claim must
+/// close `Rejected` — `ps.cur_audio` stays on the track still playing, not
+/// on the skipped target the commit staged.
+#[test]
+fn claim_same_descriptor_skip_on_explicit_list_restores_current_audio() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en","pid":256},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2,"pid":256},{"index":1,"codec":"AAC","channels":2,"pid":257}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list");
+    let t0 = carried_audio(20, 0, "aac", 2);
+    let t1 = carried_audio(21, 1, "aac", 2);
+    crate::route::commit_audio_selection(&mut ps, t0);
+    crate::route::reset_player_control_for_test(&ps);
+    crate::route::commit_audio_selection(&mut ps, t1);
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 1, "premise: pick 1 staged in ps");
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "the same-descriptor skip sent nothing: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(!tail.contains("audio switch sent"), "a skip is never logged sent: {tail:?}");
+    assert_eq!(
+        crate::route::cur_audio_ordinal(&ps),
+        0,
+        "the skipped pick's projection was restored to the playing track"
+    );
+    assert_eq!(SHARED.desired_audio_idx.load(Relaxed), 0, "the mailbox followed");
+    assert_eq!(session.selected_audio(), Some(0), "track 0 is still the playing one");
+    assert!(crate::route::pending_route_start().is_none());
+}
+
+/// Scenario (c) end-to-end through the claim: on a FUSED list, picking the
+/// second of two identical-descriptor tracks (the device's AC3 pair) sends
+/// by ordinal through `service_route_claim`, logs the sent line, commits
+/// the pick's projection, and lands on `trackSelected`.
+#[test]
+fn claim_fused_same_descriptor_pick_commits_and_sends() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    let t0 = carried_audio(30, 0, "ac3", 6);
+    let t1 = carried_audio(31, 1, "aac", 2);
+    let t2 = carried_audio(32, 2, "aac", 2);
+    crate::route::commit_audio_selection(&mut ps, t0);
+    crate::route::reset_player_control_for_test(&ps);
+    // Pick AC3 #1 through the claim.
+    crate::route::commit_audio_selection(&mut ps, t1);
+    let before = session.client_mut().transport().sent.len();
+    pump(&mut ps, &mut session, &mut glue, 31);
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "claim 1 sent selectTrack index 1: {sent:?}"
+    );
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 1, "claim 1 committed track 1");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 32);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 33);
+    assert_eq!(session.selected_audio(), Some(1));
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 34);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing AC3 #1");
+    // Pick AC3 #2 (same descriptor) through the claim: sent, committed, landed.
+    crate::route::commit_audio_selection(&mut ps, t2);
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    pump(&mut ps, &mut session, &mut glue, 35);
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":2")),
+        "the fused same-descriptor claim sent selectTrack index 2: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player audio switch sent"),
+        "the sent line spoken for the real send: {tail:?}"
+    );
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 2, "claim 2 committed track 2");
+    assert!(crate::route::pending_route_start().is_none());
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 36);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 37);
+    assert_eq!(session.selected_audio(), Some(2), "AC3 #2 landed by index");
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 2);
+}
+
+/// Scenario (d): the mailbox names the track already playing. The claim
+/// closes in place (`Kept` commits, since the target IS the playing track),
+/// sends nothing, logs no sent line, and leaves the projection coherent.
+#[test]
+fn claim_already_selected_pick_commits_without_sending() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":6,"language":"en","pid":-1},{"codec":"aac","channels":2,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    let t0 = carried_audio(40, 0, "ac3", 6);
+    crate::route::commit_audio_selection(&mut ps, t0.clone());
+    crate::route::reset_player_control_for_test(&ps);
+    // Re-pick the very track that is playing.
+    crate::route::commit_audio_selection(&mut ps, t0);
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "an already-selected pick sends nothing: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(!tail.contains("audio switch sent"), "no sent line for a kept track: {tail:?}");
+    assert_eq!(crate::route::cur_audio_ordinal(&ps), 0, "the playing track stands");
+    assert_eq!(SHARED.desired_audio_idx.load(Relaxed), 0);
+    assert_eq!(session.selected_audio(), Some(0));
+    assert!(crate::route::pending_route_start().is_none(), "closed in place");
+}
+
 /// The device sequence (§1.1): `sourceInfo` + single-track `audioInfo` land
 /// in a poll *before* `loadCompleted`, with the startup handshake armed.
 /// The `loadCompleted` poll must not send `play` (the glue settles between
@@ -2290,8 +2555,8 @@ fn refused_select_audio_declines_unless_same_descriptor() {
     let before = dup.client_mut().transport().sent.len();
     assert_eq!(
         switch_audio_uri(&ps2, &mut dup, 1, 100),
-        Ok(super::uri_route::AudioSwitchOutcome::Kept),
-        "same-descriptor skip settles as Kept on an explicit list"
+        Ok(super::uri_route::AudioSwitchOutcome::SkippedSameDescriptor),
+        "the same-descriptor skip is its own outcome on an explicit list"
     );
     assert!(
         !dup.client_mut().transport().sent[before..]
