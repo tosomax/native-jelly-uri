@@ -1629,11 +1629,13 @@ unsafe fn free_pgs_decoder() {
 }
 
 /// (Re)open the URI lane's PGS decoder: frees the previous source's context and
-/// opens a fresh one, called when a PGS source is installed. One log line on
-/// failure (this runs once per source, never per cue).
-pub(crate) fn reset_pgs_decoder() {
+/// opens a fresh one, called when a PGS source is installed. Returns whether a
+/// decoder is actually open afterwards — the installation gate: a source must
+/// DECLINE (feed draws the track) rather than install into an overlay that can
+/// never decode. One log line on failure (once per source, never per cue).
+pub(crate) fn reset_pgs_decoder() -> bool {
     if !abi_ok() {
-        return;
+        return false;
     }
     unsafe {
         free_pgs_decoder();
@@ -1641,7 +1643,28 @@ pub(crate) fn reset_pgs_decoder() {
         PGS_DECODER.with(|cell| *cell.borrow_mut() = dec);
         if dec.is_null() {
             crate::player::log("ff: PGS subtitle decoder unavailable");
+            false
+        } else {
+            true
         }
+    }
+}
+
+/// Flush the URI lane's PGS decoder (a seek/resume reposition): drops any
+/// palette/object state the previous position left behind, so the first set
+/// decoded at the new position cannot reference them. The context itself stays
+/// open — flush, not reopen, is the seek primitive; a fresh source resets.
+pub(crate) fn flush_pgs_decoder() {
+    if !abi_ok() {
+        return;
+    }
+    unsafe {
+        PGS_DECODER.with(|cell| {
+            let dec = *cell.borrow();
+            if !dec.is_null() {
+                avcodec_flush_buffers(dec);
+            }
+        });
     }
 }
 

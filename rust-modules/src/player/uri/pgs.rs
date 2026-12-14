@@ -312,7 +312,7 @@ pub(crate) fn install(raw: Vec<u8>, sid: i64) -> Result<usize, ParseError> {
     let count = source.index.len();
     *lock_active() = Some(source);
     crate::player::clear_subtitle_bitmaps();
-    crate::ff::reset_pgs_decoder();
+    let _ = crate::ff::reset_pgs_decoder();
     Ok(count)
 }
 
