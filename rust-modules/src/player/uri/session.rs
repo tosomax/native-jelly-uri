@@ -240,6 +240,15 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     /// `tracks` is (re)built from `source_tracks` whenever that list is
     /// fuller — at the report itself and on every later poll.
     last_audio_info_single: bool,
+    /// Whether `tracks` currently IS the fused list rebuilt from
+    /// `source_tracks` (see `rebuild_tracks_from_source`): the service list
+    /// and the container list are then the same rows by construction, so a
+    /// container ordinal maps to a service index identically (`selectTrack`
+    /// takes the row's stated index) and no descriptor/PID mapping over the
+    /// two lists is meaningful. `false` for an explicit multi-track
+    /// `audioInfo` (kept exactly as sent), before any fuller `sourceInfo`
+    /// lands, and at `begin`.
+    tracks_follow_source: bool,
     resume_ms: Option<u64>,
     duration_ns: i64,
     startup_seek_done: bool,
@@ -303,6 +312,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             audio_info_selected: None,
             audio_info_seen: false,
             last_audio_info_single: false,
+            tracks_follow_source: false,
             resume_ms: None,
             duration_ns: 0,
             startup_seek_done: false,
@@ -398,6 +408,17 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// The latest `sourceInfo.audioTrackInfo` list (PID identity), for `map_tracks`.
     pub fn source_tracks(&self) -> &[ServiceTrack] {
         &self.source_tracks
+    }
+
+    /// Whether `tracks` is the fused list derived from `source_tracks` (see
+    /// `rebuild_tracks_from_source`): on those lists a container ordinal
+    /// maps identically to the source row's stated service index, so the
+    /// route glue selects by ordinal and never runs `map_tracks` over two
+    /// identical lists (whose duplicate PIDs/descriptors would decline a
+    /// mapping that is identity by construction). An explicit multi-track
+    /// `audioInfo` reads `false` and still goes through `map_tracks`.
+    pub fn tracks_follow_source(&self) -> bool {
+        self.tracks_follow_source
     }
 
     pub fn duration_ns(&self) -> i64 {
@@ -497,6 +518,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.audio_info_selected = None;
         self.audio_info_seen = false;
         self.last_audio_info_single = false;
+        self.tracks_follow_source = false;
         self.awaiting_startup_audio = false;
         self.audio_confirmed_sent = false;
         self.resume_ms = resume_ms;
@@ -579,9 +601,16 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// an already-full list just refreshes those flags — idempotent in
     /// shape. An explicit multi-track `audioInfo` (`last_audio_info_single`
     /// false), or a `sourceInfo` list of zero or one, is left exactly as
-    /// sent.
+    /// sent. While a rebuild stands, `tracks_follow_source` is true (the
+    /// two lists are then identical by construction — the route glue's
+    /// identity map); any round that does not rebuild clears it.
     fn rebuild_tracks_from_source(&mut self) {
         if !self.last_audio_info_single || self.source_tracks.len() <= 1 {
+            // Not fused: either the last report was an explicit list kept as
+            // sent, or no fuller `sourceInfo` list exists yet to fuse onto.
+            // `poll` calls this every round, so re-asserting `false` here
+            // keeps the flag true only while the rebuilt list actually stands.
+            self.tracks_follow_source = false;
             return;
         }
         let current = self.audio_info_selected;
@@ -597,6 +626,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 selected: current.is_some_and(|index| index == t.index),
             })
             .collect();
+        self.tracks_follow_source = true;
     }
 
     /// The deferred T8 `audio confirmed via=audioinfo` (+ T15 with it), once
@@ -2337,6 +2367,7 @@ mod tests {
         let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
         tick(&mut session, 100);
         assert_eq!(session.tracks().len(), 3, "the single report expanded onto sourceInfo");
+        assert!(session.tracks_follow_source(), "premise: tracks is the fused source list");
         assert_eq!(session.tracks()[0].codec, "DTS:X");
         assert_eq!(session.tracks()[0].channels, 8);
         assert!(session.tracks()[0].selected, "track 0 is the reported current track");
@@ -2376,6 +2407,7 @@ mod tests {
         );
         tick(&mut session, 100);
         assert_eq!(session.tracks().len(), 1, "premise: sourceInfo has not landed yet");
+        assert!(!session.tracks_follow_source(), "nothing fused yet: one bare report row");
         session.client_mut().transport().queue(
             sub,
             "subscribe",
@@ -2383,10 +2415,12 @@ mod tests {
         );
         tick(&mut session, 101);
         assert_eq!(session.tracks().len(), 3, "the late sourceInfo expanded the single report");
+        assert!(session.tracks_follow_source(), "the late list fused the single report");
         assert_eq!(session.tracks()[0].codec, "DTS:X");
         assert!(session.tracks()[0].selected);
         assert_eq!(session.selected_audio(), Some(0));
         tick(&mut session, 102);
+        assert!(session.tracks_follow_source(), "still fused on the next poll");
         assert_eq!(session.tracks().len(), 3, "idempotent: a full list is never re-fused");
         assert!(session.tracks()[0].selected, "selected survives the later polls");
         assert_eq!(session.selected_audio(), Some(0));
@@ -2413,6 +2447,7 @@ mod tests {
             r#"{"audioInfo":{"track":1,"tracks":[{"index":0,"codec":"AAC","channels":2},{"index":1,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
         );
         tick(&mut session, 100);
+        assert!(!session.tracks_follow_source(), "an explicit list never reads as fused");
         assert_eq!(session.tracks().len(), 2, "the explicit list stands as sent");
         assert_eq!(session.tracks()[1].codec, "DTS");
         assert!(session.tracks()[1].selected);

@@ -1038,14 +1038,20 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
         crate::route::RouteIntent::User(crate::route::UserRouteIntent::NativeAudioReload) => {
             crate::route::honour_displaced_pick(ps, action.displaced_pick, "NativeAudioReload");
             let ordinal = i64::from(SHARED.desired_audio_idx.load(Relaxed));
-            match switch_audio_uri(ps, u, ordinal, now_ms) {
-                Ok(()) => super::log("player: TV-player audio switch sent"),
-                // Ambiguous/NoMatch: keep the current track, no reload (the cost
-                // of a handoff per switch would dwarf the benefit).
-                Err(e) => super::log(&format!(
-                    "player: TV-player audio track mapping declined ({})",
-                    e.as_log_reason().wire()
-                )),
+            // An unset (-1) or out-of-range mailbox pick selects nothing:
+            // never send an invalid ordinal to the mapping (it would decline
+            // spuriously) and never read it as a sent switch. The claim
+            // still closes below, whatever the mailbox held.
+            if ordinal >= 0 && (ordinal as usize) < u.source_tracks().len() {
+                match switch_audio_uri(ps, u, ordinal, now_ms) {
+                    Ok(()) => super::log("player: TV-player audio switch sent"),
+                    // Ambiguous/NoMatch: keep the current track, no reload (the cost
+                    // of a handoff per switch would dwarf the benefit).
+                    Err(e) => super::log(&format!(
+                        "player: TV-player audio track mapping declined ({})",
+                        e.as_log_reason().wire()
+                    )),
+                }
             }
             crate::route::finish_route_action(
                 ps,
@@ -1084,29 +1090,65 @@ fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
     .emit();
 }
 
+/// Send a mapped service index through the session's verified select path and
+/// read its answer. A same-descriptor refusal (T7 skipped: nothing can verify
+/// which of two identical tracks was taken, so keeping the current track IS
+/// the settled outcome) reads Ok. Any other refusal — busy (a selection for
+/// another track in flight, a state that cannot select), not-ready, transport
+/// refused — is NOT settled: declaring it resolved here left the startup
+/// settle believing the requested track was in place while the session still
+/// held the old one. It declines instead, with the existing closed `NoMatch`
+/// reason and its T6 line.
+fn select_settled<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    target: i64,
+    now_ms: u64,
+    tracks: u32,
+) -> Result<(), TrackMapError> {
+    match u.select_audio(target, now_ms) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let same_descriptor = u
+                .selected_audio()
+                .is_some_and(|current| u.same_audio_descriptor(current, target));
+            if same_descriptor {
+                Ok(())
+            } else {
+                emit_map_declined(u, tracks, TrackMapError::NoMatch);
+                Err(TrackMapError::NoMatch)
+            }
+        }
+    }
+}
+
 /// Map a container audio ordinal to its service index and select it, verified by
-/// the session (`audioInfo` agreement / attributed `trackSelected`). The mapping
-/// input is the service's own `sourceInfo` track list — the container-side facts
-/// the load itself reported — against its `audioInfo` list (normalized by the
-/// session: a single current-track `audioInfo` is expanded onto the
-/// `sourceInfo` rows, so the two lists line up and the map over them is the
-/// identity). `Err` is a mapping refusal (`Ambiguous` for duplicate
-/// descriptors, never a guessed order), and every refusal emits its T6 line
-/// before returning.
+/// the session (`audioInfo` agreement / attributed `trackSelected`). Two list
+/// regimes:
 ///
-/// Fast path (the Plyn hypothesis, not yet confirmed by the service): the
-/// index `selectTrack` takes is assumed to be the track's ordinal in the file,
-/// so the session's reported selected index is compared against the requested
-/// track before any mapping. In the fused device lists the `sourceInfo`
-/// rows carry fallback indices `0..n`, so the requested ordinal's own index
-/// *is* the ordinal (`selected_audio() == Some(container_ordinal)`); with an
-/// explicit service-indexed `sourceInfo` list the row's stated index is the
-/// same comparison in the service's own numbering. When they already agree
-/// there is nothing to select or verify, and duplicate descriptors cannot
-/// decline the track the service itself is already playing. A switch to a
-/// *different* ordinal still goes through the forced mapping below and sends
-/// `selectTrack` with the mapped index — the device's `trackSelected` / next
-/// `audioInfo` remains the confirmation that the hypothesis holds on the set.
+/// * Fused lists (`u.tracks_follow_source()`): the service's `audioInfo` was
+///   the single current-track report and the session rebuilt `tracks` from the
+///   very `sourceInfo` rows the container side is built from, so the two
+///   lists are identical by construction and the map is identity — the target
+///   is the stated index of the source row at `container_ordinal`.
+///   `map_tracks` never runs here: over identical lists it can only decline on
+///   duplicate PIDs or descriptors (`NoMatch`/`Ambiguous`), which is exactly
+///   the on-device mid-play switch refusal this bypass removes. That
+///   `selectTrack` takes that row's index (the Plyn ordinal reading: on the
+///   device the rows carry fallback indices `0..n`, so the index *is* the
+///   ordinal) remains a hypothesis the device confirms or denies through its
+///   own `trackSelected` / next `audioInfo` — verified by the session as
+///   always, never asserted here.
+/// * Explicit lists: an explicit multi-track `audioInfo` still goes through
+///   the forced `map_tracks` over the `sourceInfo` rows against the service
+///   list, unchanged — duplicate descriptors or PIDs there decline as before,
+///   never a guessed order.
+///
+/// `Err` is a mapping/selection refusal, and every refusal except the
+/// same-descriptor keep-current settlement emits its T6 line before returning.
+///
+/// Fast path (both regimes, the Plyn hypothesis): when the service already
+/// plays the requested row there is nothing to select or verify, and duplicate
+/// descriptors cannot decline the track the service itself is already playing.
 pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     _ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -1119,11 +1161,26 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
         emit_map_declined(u, service.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
     }
-    // Already playing the requested track (fast path, doc above): in the fused
-    // lists the requested row's index is the container ordinal itself, so this
-    // is `selected_audio() == Some(container_ordinal)` there. Nothing to map,
-    // select or verify — duplicate descriptors do not decline the service's
-    // own current track.
+    // Fused lists (doc above): identity map, no `map_tracks`. Bounds-checked
+    // against the source rows the ordinal indexes; already-selected settles
+    // with nothing sent, anything else goes through the verified select.
+    if u.tracks_follow_source() {
+        let Some(want) = source.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX))
+        else {
+            emit_map_declined(u, source.len() as u32, TrackMapError::NoMatch);
+            return Err(TrackMapError::NoMatch);
+        };
+        let target = want.index;
+        if u.selected_audio() == Some(target)
+            || service.iter().any(|t| t.index == target && t.selected)
+        {
+            return Ok(());
+        }
+        return select_settled(u, target, now_ms, source.len() as u32);
+    }
+    // Already playing the requested track (fast path, doc above): nothing to
+    // map, select or verify — duplicate descriptors do not decline the
+    // service's own current track.
     if let Some(want) = source.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) {
         if u.selected_audio() == Some(want.index) {
             return Ok(());
@@ -1154,29 +1211,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     if service.iter().any(|t| t.index == target && t.selected) {
         return Ok(());
     }
-    // Send the selection through the session's verified path — and read its
-    // answer. A same-descriptor refusal (T7 skipped: nothing can verify
-    // which of two identical tracks was taken, so keeping the current track
-    // IS the settled outcome) reads Ok. Any other refusal — busy (a
-    // selection for another track in flight, a state that cannot select),
-    // not-ready, transport refused — is NOT settled: declaring it resolved
-    // here left the startup settle believing the requested track was in
-    // place while the session still held the old one. It declines instead,
-    // with the existing closed `NoMatch` reason and its T6 line.
-    match u.select_audio(target, now_ms) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let same_descriptor = u
-                .selected_audio()
-                .is_some_and(|current| u.same_audio_descriptor(current, target));
-            if same_descriptor {
-                Ok(())
-            } else {
-                emit_map_declined(u, container.len() as u32, TrackMapError::NoMatch);
-                Err(TrackMapError::NoMatch)
-            }
-        }
-    }
+    select_settled(u, target, now_ms, container.len() as u32)
 }
 
 /// The one handoff of a play (plan: at most once, URI → feed, at the current
