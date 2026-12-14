@@ -141,7 +141,7 @@ Rules inherited from the TV's service, all observed in the reference implementat
   `fail to create AVProxy` — never send it.
 - The URI `load` declares **no codec, no DV, no windowType**.
 - `mediaId` is taken **only** from the load reply that carries it; not from `reply` of subscribe.
-- `subscribe` only after `loadCompleted`; before it on ACB, `notifyForeground` with `connectionId`.
+- `subscribe` follows the accepted `load` reply that carries the `mediaId`; `loadCompleted` then arrives on that subscription. Before it on ACB, `notifyForeground` with `connectionId`.
 - `playing` without a `play` we sent is a failure, not a success.
 - While paused the service sends **no** `currentTime`.
 - `seekDone` counts only when uniquely attributable to our seek.
