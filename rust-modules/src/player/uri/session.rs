@@ -229,9 +229,17 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     source_tracks: Vec<ServiceTrack>,
     /// The selected index the latest `audioInfo` named (`audioInfo.track`), kept
     /// so a `sourceInfo` list that lands after that `audioInfo` can still expand
-    /// the single current-track report (see `fuse_single_audio_info`). `None`
+    /// the single current-track report (see `rebuild_tracks_from_source`). `None`
     /// when the last `audioInfo` named no selected track.
     audio_info_selected: Option<i64>,
+    /// A non-empty `audioInfo` has landed at least once this play. Kept apart
+    /// from `tracks`: a list derived from `sourceInfo` alone must never read
+    /// as "the service reported its tracks".
+    audio_info_seen: bool,
+    /// The last `audioInfo` report was the single current-track shape, so
+    /// `tracks` is (re)built from `source_tracks` whenever that list is
+    /// fuller — at the report itself and on every later poll.
+    last_audio_info_single: bool,
     resume_ms: Option<u64>,
     duration_ns: i64,
     startup_seek_done: bool,
@@ -252,6 +260,18 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     /// A `playing` landed but its T10 line waits for the first `currentTime`
     /// (the decisive S2 field `pos`): sent_ms of the play it answers.
     play_ok_pending: Option<u64>,
+    /// When that `playing` landed: the T10 wait is bounded by
+    /// `PLAY_TIMEOUT_MS` from here, so a play that never yields a sample
+    /// hands off instead of sitting in `Playing` forever.
+    playing_at_ms: Option<u64>,
+    /// The route glue must still settle the startup audio mapping before
+    /// `play` may be sent (route-lane plays only; direct session plays
+    /// default to `false`). The glue closes it via
+    /// [`Self::mark_startup_audio_settled`] in every settle outcome.
+    awaiting_startup_audio: bool,
+    /// The deferred T8 `audio confirmed via=audioinfo` already went out (or a
+    /// `trackselected` confirmation already spoke for this selection).
+    audio_confirmed_sent: bool,
     pending_resume: Option<PendingResume>,
     /// An `audioInfo` landed during the poll now running: `play` waits one
     /// poll so the route glue's startup-audio settle (which runs between
@@ -281,6 +301,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             tracks: Vec::new(),
             source_tracks: Vec::new(),
             audio_info_selected: None,
+            audio_info_seen: false,
+            last_audio_info_single: false,
             resume_ms: None,
             duration_ns: 0,
             startup_seek_done: false,
@@ -297,6 +319,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             expectation_sent: false,
             pending_pause: None,
             play_ok_pending: None,
+            playing_at_ms: None,
+            awaiting_startup_audio: false,
+            audio_confirmed_sent: false,
             pending_resume: None,
             audio_info_this_poll: false,
             window_place_retried: false,
@@ -317,6 +342,36 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.paused
     }
 
+    /// Whether a terminal (handoff / ended / stopped) is pending: the bus
+    /// release may still be in flight while `state` still reads the live
+    /// state, so glue between polls must not act on this session any more.
+    pub fn is_closing(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// Arm the startup-audio handshake: no `play` is sent until the route
+    /// glue settles the startup mapping and calls
+    /// [`Self::mark_startup_audio_settled`]. Route-lane plays arm this in
+    /// `start_uri_inner`; direct session plays never do (default `false`).
+    pub fn require_startup_audio_settle(&mut self) {
+        self.awaiting_startup_audio = true;
+    }
+
+    /// Close the startup-audio handshake (every glue settle outcome: server
+    /// default, already-selected, select sent — the pending selection still
+    /// gates `play` via `pending_select` — or a decline that stops the play).
+    pub fn mark_startup_audio_settled(&mut self) {
+        self.awaiting_startup_audio = false;
+    }
+
+    pub fn awaiting_startup_audio(&self) -> bool {
+        self.awaiting_startup_audio
+    }
+
+    pub fn audio_info_seen(&self) -> bool {
+        self.audio_info_seen
+    }
+
     pub fn clock(&self) -> &Clock {
         &self.clock
     }
@@ -333,8 +388,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// `audioInfo.track`. On the device a single-track `audioInfo` names only
     /// the current track, so when `sourceInfo` listed more tracks this is that
     /// fuller list normalized onto the `sourceInfo` descriptors with the
-    /// reported current track marked selected (see `fuse_single_audio_info`);
-    /// an explicit multi-track `audioInfo` is kept exactly as sent.
+    /// reported current track marked selected (see `rebuild_tracks_from_source`);
+    /// an explicit multi-track `audioInfo` is kept exactly as sent (its
+    /// `selected` flag still follows `audioInfo.track`).
     pub fn tracks(&self) -> &[ServiceTrack] {
         &self.tracks
     }
@@ -439,6 +495,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.tracks.clear();
         self.source_tracks.clear();
         self.audio_info_selected = None;
+        self.audio_info_seen = false;
+        self.last_audio_info_single = false;
+        self.awaiting_startup_audio = false;
+        self.audio_confirmed_sent = false;
         self.resume_ms = resume_ms;
         self.duration_ns = duration_ns;
         crate::player::SHARED.duration_ns.store(duration_ns, Relaxed);
@@ -457,6 +517,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.pending_pause = None;
         self.pending_resume = None;
         self.play_ok_pending = None;
+        self.playing_at_ms = None;
         self.audio_info_this_poll = false;
         self.window_place_retried = false;
         if uri_quarantined() {
@@ -509,15 +570,18 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// (`{"track":0,"mediaId":…}` — often with no codec or channels at all, so
     /// its descriptor reads `other/n`), while `sourceInfo`'s
     /// `programInfo[].audioTrackInfo` lists every audio track in the file.
-    /// When the last `audioInfo` was that single current-track report and
-    /// `sourceInfo` has more than one track, rebuild `tracks` from the
-    /// `sourceInfo` rows (codec / channels / language / PID), marking the
-    /// reported current index selected (none when `audioInfo` named none).
-    /// An explicit multi-track `audioInfo`, or a `sourceInfo` list of zero or
-    /// one, is left exactly as sent — and the rebuilt list is never re-fused,
-    /// so the operation is idempotent once `tracks` holds the full list.
-    fn fuse_single_audio_info(&mut self) {
-        if self.tracks.len() != 1 || self.source_tracks.len() <= 1 {
+    /// EVERY single-track report is normalized this way — the first one, a
+    /// confirmation after `selectTrack`, one arriving in `Playing` — so a
+    /// later single report never shrinks `tracks` back to one row or leaves
+    /// stale `selected` flags: the list is rebuilt from the `sourceInfo`
+    /// rows (codec / channels / language / PID) with the latest reported
+    /// current index selected (none when `audioInfo` named none). Rebuilding
+    /// an already-full list just refreshes those flags — idempotent in
+    /// shape. An explicit multi-track `audioInfo` (`last_audio_info_single`
+    /// false), or a `sourceInfo` list of zero or one, is left exactly as
+    /// sent.
+    fn rebuild_tracks_from_source(&mut self) {
+        if !self.last_audio_info_single || self.source_tracks.len() <= 1 {
             return;
         }
         let current = self.audio_info_selected;
@@ -533,6 +597,55 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 selected: current.is_some_and(|index| index == t.index),
             })
             .collect();
+    }
+
+    /// The deferred T8 `audio confirmed via=audioinfo` (+ T15 with it), once
+    /// per play, only when the selection it describes is actually settled:
+    /// `audioInfo` seen, loaded, the startup mapping concluded (route lane),
+    /// no `selectTrack` in flight, and a confirmed `selected_audio` whose
+    /// descriptor the (possibly fused) track list can state. Emitting it in
+    /// the `AudioInfo` branch itself was the device-log bug: it fired before
+    /// `loadCompleted`, before `sourceInfo`, and before the glue's mapping,
+    /// with the bare report's `other/n`, and the once-latches kept the wrong
+    /// line forever. A selection confirmed by `trackSelected` speaks through
+    /// `on_track_selected` instead and sets `audio_confirmed_sent`, so this
+    /// deferred line never doubles it.
+    fn maybe_emit_audio_confirmed(&mut self) {
+        if self.audio_confirmed_sent
+            || !self.audio_info_seen
+            || self.awaiting_startup_audio
+            || self.pending_select.is_some()
+            || self.terminal.is_some()
+        {
+            return;
+        }
+        if !matches!(
+            self.state,
+            SessionState::Loaded
+                | SessionState::Mapped
+                | SessionState::Selected
+                | SessionState::PlaySent
+                | SessionState::Playing
+        ) {
+            return;
+        }
+        let Some(selected) = self.selected_audio else {
+            return;
+        };
+        let Some(descriptor) = self.descriptor_of(selected) else {
+            return;
+        };
+        self.audio_confirmed_sent = true;
+        UriDiag::Audio {
+            attempt: self.attempt,
+            outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
+            index: selected,
+            want: descriptor,
+            got: descriptor,
+            via: "audioinfo",
+        }
+        .emit();
+        self.emit_expectation();
     }
 
     /// T15, once per play, immediately after the audio selection is confirmed.
@@ -580,7 +693,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         // A `sourceInfo` list that landed after the `audioInfo` still expands
         // a single current-track report before this poll's events (and the
         // route glue's startup settle between polls) read the track list.
-        self.fuse_single_audio_info();
+        self.rebuild_tracks_from_source();
         if self.terminal.is_some() {
             self.settle_terminal(now_ms, mt, &mut effects);
             return effects;
@@ -645,6 +758,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     self.load_sent_ms = Some(since);
                 }
             }
+            // The deferred T8/T15: after this poll's events, before any play
+            // this poll sends — and only once the glue's between-polls settle
+            // has concluded (`awaiting_startup_audio` false).
+            self.maybe_emit_audio_confirmed();
             self.maybe_start_playback(now_ms);
             self.check_timeouts(now_ms);
             #[cfg(feature = "devtriggers")]
@@ -677,42 +794,40 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 self.settle_desired_audio(now_ms);
             }
             UriEvent::AudioInfo { tracks } => {
-                self.audio_info_this_poll = true;
-                self.tracks = tracks;
-                // Remember the current-track index `audioInfo` named before
-                // any fusion rebuilds the list from `sourceInfo`, so a
-                // `sourceInfo` landing in a later poll can still expand this
-                // report (see `fuse_single_audio_info`).
-                self.audio_info_selected = self
-                    .tracks
-                    .iter()
-                    .find(|track| track.selected)
-                    .map(|track| track.index);
-                // Fuse BEFORE choosing `selected_audio` or emitting the T8/T15
-                // lines below, so their descriptors are the `sourceInfo` rows'
-                // (e.g. `dts-x/7.1`), never the single report's `other/n`.
-                self.fuse_single_audio_info();
-                if self.state == SessionState::Loaded {
-                    self.state = SessionState::Mapped;
-                }
-                if self.desired_audio.is_none() && self.selected_audio.is_none() {
-                    if let Some(current) = self.tracks.iter().find(|track| track.selected) {
-                        let index = current.index;
-                        let descriptor = self.descriptor_of(index);
-                        self.selected_audio = Some(index);
-                        UriDiag::Audio {
-                            attempt: self.attempt,
-                            outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
-                            index,
-                            want: descriptor,
-                            got: descriptor,
-                            via: "audioinfo",
-                        }
-                        .emit();
-                        self.emit_expectation();
+                // An empty report carries nothing: it must not clear the
+                // track list (or un-see `audioInfo`) a fuller report built.
+                if !tracks.is_empty() {
+                    self.audio_info_this_poll = true;
+                    self.audio_info_seen = true;
+                    self.last_audio_info_single = tracks.len() == 1;
+                    // Remember the current-track index this report named
+                    // before any rebuild from `sourceInfo`, so a `sourceInfo`
+                    // landing in a later poll can still expand the report.
+                    self.audio_info_selected = tracks
+                        .iter()
+                        .find(|track| track.selected)
+                        .map(|track| track.index);
+                    self.tracks = tracks;
+                    // Normalize BEFORE choosing `selected_audio` (and before
+                    // the deferred T8/T15 can ever read a descriptor): a
+                    // single current-track report is rebuilt onto the
+                    // `sourceInfo` rows whenever that list is fuller.
+                    self.rebuild_tracks_from_source();
+                    if self.state == SessionState::Loaded {
+                        self.state = SessionState::Mapped;
                     }
+                    // Record the service-selected track only. T8/T15 are NOT
+                    // emitted here: they wait for `loadCompleted`, the
+                    // concluded startup mapping and a confirmed selection
+                    // (`maybe_emit_audio_confirmed`, or `on_track_selected`
+                    // for a selection that had to be sent).
+                    if self.desired_audio.is_none() && self.selected_audio.is_none() {
+                        if let Some(current) = self.tracks.iter().find(|track| track.selected) {
+                            self.selected_audio = Some(current.index);
+                        }
+                    }
+                    self.settle_desired_audio(now_ms);
                 }
-                self.settle_desired_audio(now_ms);
             }
             UriEvent::VideoInfo { width, height } => {
                 // Evidence of size, never of a picture: no seen_frame here.
@@ -738,6 +853,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         .store((confirmed as i64).saturating_mul(1_000_000), Relaxed);
                 }
                 if let Some(sent) = self.play_ok_pending.take() {
+                    self.playing_at_ms = None;
                     UriDiag::Play {
                         attempt: self.attempt,
                         outcome: nj_platform::tv::uri::diag::PlayOutcome::Ok,
@@ -970,6 +1086,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             // T10's decisive field is the first currentTime (`pos`): emit on it,
             // not here, where confirmed is almost always still None.
             self.play_ok_pending = Some(sent);
+            self.playing_at_ms = Some(now_ms);
             self.state = SessionState::Playing;
             // A resume confirms only on the first currentTime after it (red team
             // §1): until then the session still reads paused, whatever `playing`
@@ -1021,6 +1138,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             via: "trackselected",
         }
         .emit();
+        // This confirmation spoke the T8 for the selection: the deferred
+        // `via=audioinfo` line must not repeat it for the same selection.
+        self.audio_confirmed_sent = true;
         self.selected_audio = Some(index);
         self.emit_expectation();
         if matches!(self.state, SessionState::Loaded | SessionState::Mapped) {
@@ -1061,17 +1181,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 reason: Some(nj_platform::tv::uri::diag::SelectSkipReason::AlreadySelected),
             }
             .emit();
-            let descriptor = self.descriptor_of(desired);
-            UriDiag::Audio {
-                attempt: self.attempt,
-                outcome: nj_platform::tv::uri::diag::AudioOutcome::Confirmed,
-                index: desired,
-                want: descriptor,
-                got: descriptor,
-                via: "audioinfo",
-            }
-            .emit();
-            self.emit_expectation();
+            // No T8/T15 here either: the deferred emitter speaks for this
+            // selection once its conditions hold (this poll's hook, after
+            // the events, when the startup mapping has concluded).
             return;
         }
         match self.client.select_track(TrackKind::Audio, desired, now_ms) {
@@ -1121,11 +1233,29 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
         // Never play before `audioInfo`: with no track list there is nothing to
         // select against, so the viewer would hear the service default and
-        // then a hot-switch. The poll that carries the first `audioInfo` also
-        // waits — the route glue settles its startup mapping between polls —
-        // and a selection already sent (ours or the glue's) must verify first.
+        // then a hot-switch. `audio_info_seen` is its own fact: a `tracks`
+        // list derived from `sourceInfo` alone never satisfies it. The poll
+        // that carries the first `audioInfo` also waits — the route glue
+        // settles its startup mapping between polls — and a selection already
+        // sent (ours or the glue's) must verify first.
         // `check_timeouts` bounds the wait (`PLAY_TIMEOUT_MS` from loaded).
-        if self.tracks.is_empty() || self.audio_info_this_poll || self.pending_select.is_some() {
+        if self.tracks.is_empty()
+            || !self.audio_info_seen
+            || self.audio_info_this_poll
+            || self.pending_select.is_some()
+        {
+            return;
+        }
+        // The startup handshake: on the route lane the glue's mapping runs
+        // between polls, after this poll's events — without this gate the
+        // poll that lands `loadCompleted` (with `audioInfo` already seen in
+        // an earlier one) sent `play` before the glue ever mapped, and the
+        // mapping could then only hot-switch in `Playing`. While awaiting,
+        // a `sourceInfo` list must also have arrived for the glue to map
+        // against (its settle does not conclude without one, except the
+        // server-default case which closes the handshake itself); the
+        // `awaiting` timeout in `check_timeouts` bounds that wait.
+        if self.awaiting_startup_audio {
             return;
         }
         if self.desired_audio.is_some() && self.selected_audio.is_none() {
@@ -1248,6 +1378,15 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         .emit();
                         self.fail("play-timeout", now_ms);
                     }
+                } else if self.awaiting_startup_audio {
+                    // `audioInfo` landed but the route glue's startup mapping
+                    // never concluded — almost always because `sourceInfo`
+                    // never arrived for it to map against. Same loaded
+                    // deadline as the wait above: handoff, never a hang in
+                    // `Loaded` and never an unmapped default-track play.
+                    if due(PLAY_TIMEOUT_MS, self.loaded_ms.unwrap_or(self.begin_ms)) {
+                        self.fail("play-timeout", now_ms);
+                    }
                 } else if let Some(pending) = &self.pending_select {
                     // A selection was sent (the desired-audio settle or the
                     // route glue's startup mapping) and never verified: the
@@ -1341,6 +1480,25 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 }
             }
             SessionState::Playing => {
+                // `playing` landed but no accepted `currentTime` followed:
+                // T10 (`play ok`, with its decisive `pos`) never spoke and
+                // nothing else bounded the wait — the play sat in `Playing`
+                // forever, picture-less. Same deadline, from `playing`.
+                if self.play_ok_pending.is_some() {
+                    if let Some(since) = self.playing_at_ms {
+                        if due(PLAY_TIMEOUT_MS, since) {
+                            UriDiag::Play {
+                                attempt: self.attempt,
+                                outcome: nj_platform::tv::uri::diag::PlayOutcome::Unconfirmed,
+                                ms: now_ms.saturating_sub(since),
+                                pos_ms: self.clock.confirmed_ms(),
+                            }
+                            .emit();
+                            self.fail("play-timeout", now_ms);
+                            return;
+                        }
+                    }
+                }
                 if let Some(pending) = &self.pending_select {
                     if due(PLAY_TIMEOUT_MS, pending.sent_ms) {
                         UriDiag::Select {
@@ -1390,6 +1548,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.terminal = Some(terminal);
         self.terminal_since_ms = now_ms;
         self.play_ok_pending = None;
+        self.playing_at_ms = None;
         crate::player::SHARED.seeking.store(false, Relaxed);
         self.client.stop(now_ms);
     }
@@ -1537,9 +1696,39 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// tracks of the *same* descriptor a hot switch is refused: nothing can verify
     /// which of them the service took, so the caller keeps the current track (the
     /// startup mapping lane declines such duplicates to feed instead).
+    /// The hot-switch descriptor key of service track `index` on the current
+    /// (normalized) track list: codec class fold, channels, language.
+    fn descriptor_key(&self, index: i64) -> Option<(String, u32, String)> {
+        self.tracks
+            .iter()
+            .find(|t| t.index == index)
+            .map(|t| (codec_class(&t.codec), t.channels, t.lang.to_ascii_lowercase()))
+    }
+
+    /// Whether two service tracks carry the same hot-switch descriptor — the
+    /// case [`Self::select_audio`] settles as a T7 same-descriptor skip
+    /// (nothing can verify which of two identical tracks was taken), as
+    /// opposed to a genuine refusal the caller must not read as settled.
+    pub fn same_audio_descriptor(&self, a: i64, b: i64) -> bool {
+        match (self.descriptor_key(a), self.descriptor_key(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+
     pub fn select_audio(&mut self, service_index: i64, now_ms: u64) -> Result<(), ClientError> {
-        if self.pending_select.is_some() || self.selected_audio == Some(service_index) {
+        if self.selected_audio == Some(service_index) {
             return Ok(());
+        }
+        if let Some(pending) = &self.pending_select {
+            // A selection is already in flight: settled only if it is this
+            // one. Anything else is busy, never a silent Ok for a switch
+            // that was not sent.
+            return if pending.index == service_index {
+                Ok(())
+            } else {
+                Err(ClientError::Busy)
+            };
         }
         if !matches!(
             self.state,
@@ -1547,13 +1736,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         ) {
             return Err(ClientError::Busy);
         }
-        let descriptor_of = |index: i64| {
-            self.tracks
-                .iter()
-                .find(|t| t.index == index)
-                .map(|t| (codec_class(&t.codec), t.channels, t.lang.to_ascii_lowercase()))
-        };
-        let crosses = match (self.selected_audio.and_then(descriptor_of), descriptor_of(service_index)) {
+        let crosses = match (
+            self.selected_audio.and_then(|i| self.descriptor_key(i)),
+            self.descriptor_key(service_index),
+        ) {
             (Some(current), Some(next)) => {
                 if current == next {
                     UriDiag::Select {
@@ -2260,6 +2446,201 @@ mod tests {
             "no valid current index: no track selected"
         );
         assert_eq!(session.selected_audio(), None);
+    }
+
+    /// T8/T15 are deferred: with the startup handshake armed, an `audioInfo`
+    /// landing before `sourceInfo` (and before the glue settles) emits
+    /// nothing; once the source list lands and the settle concludes, exactly
+    /// one T8/T15 pair goes out with the fused descriptor.
+    #[test]
+    fn audio_confirmed_is_deferred_until_source_and_startup_settle() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        session.require_startup_audio_settle();
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+        );
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        let tail_from = |before: u64| {
+            std::fs::read(&log_path)
+                .ok()
+                .filter(|b| b.len() as u64 >= before)
+                .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+                .unwrap_or_default()
+        };
+        tick(&mut session, 100);
+        assert_eq!(session.tracks().len(), 1, "premise: no sourceInfo yet");
+        assert!(
+            !tail_from(before).contains("audio confirmed"),
+            "nothing confirmed before sourceInfo + settle: {:?}",
+            tail_from(before)
+        );
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+        );
+        tick(&mut session, 101);
+        assert_eq!(session.tracks().len(), 3, "premise: expanded onto sourceInfo");
+        assert!(
+            !tail_from(before).contains("audio confirmed"),
+            "still nothing: the startup settle has not concluded: {:?}",
+            tail_from(before)
+        );
+        session.mark_startup_audio_settled();
+        tick(&mut session, 102);
+        let tail = tail_from(before);
+        assert_eq!(
+            tail.matches("audio confirmed index=0 want=dts-x/7.1 got=dts-x/7.1 via=audioinfo")
+                .count(),
+            1,
+            "exactly one fused T8: {tail:?}"
+        );
+        assert!(
+            tail.contains("expectation audio=dts-x basis=patch=y,edid=n,out=earc"),
+            "the fused T15 with it: {tail:?}"
+        );
+        assert!(!tail.contains("other/n"), "never the bare report's descriptor: {tail:?}");
+        tick(&mut session, 103);
+        assert_eq!(
+            tail_from(before).matches("audio confirmed").count(),
+            1,
+            "still exactly one after another poll"
+        );
+    }
+
+    /// A single-track `audioInfo` confirmation after a `selectTrack` (the
+    /// device shape) must not shrink the fused list or poison the check:
+    /// `tracks` stays the 3-row source list, `selected` moves to the
+    /// confirmed track, and the `trackSelected` verification compares fused
+    /// descriptors — confirmed, no mismatch.
+    #[test]
+    fn single_audio_info_confirmation_in_playing_keeps_fused_list_and_verifies() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":257},{"codec":"AC3","channels":6,"language":"en","pid":258},{"codec":"AAC","channels":2,"language":"en","pid":259}]}}"#,
+        );
+        tick(&mut session, 30);
+        assert_eq!(session.tracks().len(), 3, "premise: fused list in Playing");
+        session.select_audio(1, 40).unwrap();
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 41);
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":1,"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 42);
+        assert_eq!(session.tracks().len(), 3, "the single confirmation did not shrink tracks");
+        assert!(!session.tracks()[0].selected);
+        assert!(session.tracks()[1].selected, "selected moved to the confirmed track");
+        assert_eq!(session.selected_audio(), Some(1), "verified via the fused descriptors");
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("audio confirmed index=1 want=ac3/5.1 got=ac3/5.1 via=trackselected"),
+            "confirmed with the fused descriptor: {tail:?}"
+        );
+        assert!(!tail.contains("audio mismatch"), "no mismatch from the bare report: {tail:?}");
+        assert!(!tail.contains("other/n"), "never the bare report's descriptor: {tail:?}");
+    }
+
+    /// `playing` with no accepted `currentTime` after it: bounded by
+    /// `PLAY_TIMEOUT_MS` from `playing`, then the one handoff — the play
+    /// must not sit in `Playing` forever without T10.
+    #[test]
+    fn playing_without_first_current_time_times_out_to_handoff() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert!(session.play_ok_pending.is_some(), "premise: T10 waits for its sample");
+        // No currentTime ever arrives.
+        let effects = tick(&mut session, 21 + PLAY_TIMEOUT_MS + 1);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "play-timeout")),
+            "the first-sample deadline hands off: {effects:?}"
+        );
+        assert_eq!(session.state(), SessionState::HandedOff);
+    }
+
+    /// The same first sample arriving inside the deadline speaks T10 and
+    /// disarms the deadline: no later handoff.
+    #[test]
+    fn first_current_time_in_time_speaks_t10_and_disarms_deadline() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, None);
+        loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
+        tick(&mut session, 22);
+        assert!(session.play_ok_pending.is_none(), "the sample spoke the T10");
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(tail.contains("play ok"), "T10 in time: {tail:?}");
+        let effects = tick(&mut session, 22 + PLAY_TIMEOUT_MS + 5_000);
+        assert_eq!(session.state(), SessionState::Playing, "no deadline handoff after T10");
+        assert!(
+            !effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })),
+            "{effects:?}"
+        );
     }
 
     #[test]
