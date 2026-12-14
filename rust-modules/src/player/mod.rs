@@ -1770,6 +1770,14 @@ pub(crate) fn request_subtitle(idx: i32) {
         SHARED.sub_bitmaps.lock().unwrap().clear();
     }
 }
+/// Empty the whole image-subtitle store now. The URI lane's PGS overlay
+/// (`player::uri::pgs`) is the store's only producer during a URI play (there is
+/// no feed demuxer), so "this track's cues" and "every cue in the store" are the
+/// same set there: a seek, a track switch or a stop must not leave a stale set
+/// to flash at the new position/track.
+pub(crate) fn clear_subtitle_bitmaps() {
+    SHARED.sub_bitmaps.lock().unwrap().clear();
+}
 /// The tone client-rendered subtitles are drawn in. An atomic rather than a field of [`SHARED`]
 /// because it OUTLIVES a playback — it is a preference, not session state (`route::QUALITY`'s
 /// reasoning) — and `reset_session` must not put a viewer back on white between two episodes.
