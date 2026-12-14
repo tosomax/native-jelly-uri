@@ -100,7 +100,7 @@ line; the same facts never appear under two verbs.
 | T2 | `uri#N: open container=<container> video=<videoclass> audio=<n> text=<n> [resume=<ms>]` | attempt start, after the gates |
 | T3 | `uri#N: register <ok\|refused> rung=<named\|anon> [code=-1027\|-1028\|denied]` | every rung of the registration ladder |
 | T4 | `uri#N: window <placed\|unconfirmed> step=<create\|place\|rv0> src=<WxH> rv=<int>` | exported window created/placed and placement outcome |
-| T5 | `uri#N: load <ok\|refused> [ms=<n>] [code=<int>\|denied]` | the `load` reply |
+| T5 | `uri#N: load <ok\|refused> [ms=<n>] [code=<int>\|denied]` | when `loadCompleted` is processed (in the load reply or on the subscription) |
 | T6 | `uri#N: map <ok\|declined> tracks=<n> [order=<a>b,<c>d,…] [reason=<ambiguous\|count-mismatch\|no-match>] [dup=<class/ch>]` | `map_tracks` outcome |
 | T7 | `uri#N: select <sent\|skipped\|refused\|unconfirmed> kind=<audio\|text> index=<n> [stream=<sid>] [code=<int>] [reason=<already-selected\|same-descriptor>]` | one `selectTrack` outcome |
 | T8 | `uri#N: audio <confirmed\|mismatch\|absent> index=<n> want=<class/ch> got=<class/ch\|none> via=<audioinfo\|trackselected>` | post-select verification (never trust the index alone) |
@@ -329,8 +329,13 @@ Edge cases the harness must expect:
 
 * **`playing` without our `play`** → T10 `play unsolicited` → handoff `service-error` with
   `stage=play`. Never treated as success.
+* **Normal sequence — `subscribe` before `loadCompleted`**: the accepted `load` reply
+  carries only the `mediaId`; `subscribe` is sent immediately on that reply (the client
+  stays in `Loading`), and `loadCompleted` — like the playback events — arrives on that
+  subscription. T5 `load ok` prints when that `loadCompleted` is processed.
 * **`loadCompleted` arriving in the load reply** → T5 `load ok` prints at load; the startup
-  deadline is cancelled the same; no second `load ok`.
+  deadline is cancelled the same; no second `load ok`, and no second `subscribe` (the one
+  sent on the reply's acceptance already covers it).
 * **Video-only file**: `open … audio=0`, `map ok tracks=0`; T15, T7, T8 are **absent** (a silent
   `none` expectation has no diagnostic value).
 * **Hot switch between identical descriptors**: never attempted → `select skipped
