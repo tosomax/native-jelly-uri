@@ -124,8 +124,9 @@ pub struct ServiceTrack {
 /// One decoded service event: the plan's whitelist, and nothing else.
 ///
 /// PLAN-DEVIATION: the plan's enum omits `LoadCompleted` / `UnloadCompleted`, but its own
-/// state machine cannot run without them — `subscribe` is allowed only after
-/// `loadCompleted`, and the exported window may be released only after the unload is
+/// state machine cannot run without them — `subscribe` follows the accepted `load`
+/// reply that carries the `mediaId` (`loadCompleted` itself then arrives on that
+/// subscription), and the exported window may be released only after the unload is
 /// confirmed. Both are therefore carried here; every other variant is exactly the plan's.
 ///
 /// PLAN-DEVIATION: `SeekDone.ms` is the `currentTime` carried in the same message, or 0
@@ -166,7 +167,9 @@ pub fn build_load(url: &str, app_id: &str, window_id: Option<&str>) -> String {
         .to_string()
 }
 
-/// `subscribe {"mediaId":M,"subscribe":true}` — sent only after `loadCompleted`.
+/// `subscribe {"mediaId":M,"subscribe":true}` — sent as soon as the accepted `load`
+/// reply carries the `mediaId`, before `loadCompleted` arrives on the subscription
+/// this opens.
 pub fn subscribe_payload(media_id: &MediaId) -> String {
     json!({ "mediaId": media_id, "subscribe": true }).to_string()
 }

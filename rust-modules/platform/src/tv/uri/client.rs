@@ -5,7 +5,8 @@
 //!
 //! Behaviour derives from observations of the LG player's media service on real sets:
 //! the named-then-anonymous registration ladder and its two refusal points, the
-//! subscribe-after-`loadCompleted` sequencing, the uniquely-attributable `seekDone` /
+//! subscribe-on-the-accepted-`load`-reply sequencing (`loadCompleted` itself arrives
+//! on that subscription), the uniquely-attributable `seekDone` /
 //! `trackSelected` confirmations, and the close order (Luna `unload` before unregister,
 //! with a ~300 ms linger so the unload flushes) are all the reference implementation's
 //! measured sequences (Plyn's `play-uri` + LS2 worker, GPL-3.0-or-later), adapted to this
@@ -576,22 +577,42 @@ impl<T: UriMedia> UriClient<T> {
         }
     }
 
-    /// Send the subscription (and the ACB `notifyForeground` before it) once, after
-    /// `loadCompleted`. Only called from the `LoadCompleted` handling below.
+    /// Send the subscription once, as soon as the accepted `load` reply carries a
+    /// `mediaId` — in `Loading`, before `loadCompleted` — or, if `loadCompleted` rode
+    /// along in that same reply, from the `LoadCompleted` handling below. The
+    /// subscription is what delivers `loadCompleted` and the playback events, so
+    /// waiting for `loadCompleted` first would deadlock until the load timeout; the
+    /// phase stays `Loading` until `loadCompleted` arrives. Idempotent via
+    /// `subscribed`: whichever call site sends first, the other is a no-op.
+    ///
+    /// A synchronous transport refusal (worker gone, session closed) never marks
+    /// `subscribed` and is never swallowed: it queues the same `UriEvent::Error`
+    /// the async `refused()` branch emits, drained at the next `poll`. This is a
+    /// single attempt — only the load-reply / `LoadCompleted` triggers above call
+    /// this, and neither repeats on an empty poll, so a failed send cannot spin;
+    /// the session fails on the queued error instead of waiting out the timeout.
     fn maybe_subscribe(&mut self, now_ms: u64) {
-        if self.subscribed || self.phase != ClientPhase::Loaded {
+        if self.subscribed || !matches!(self.phase, ClientPhase::Loading | ClientPhase::Loaded) {
             return;
         }
         let (Some(session), Some(media)) = (self.session, self.media_id.clone()) else {
             return;
         };
-        self.subscribed = true;
         let request = self.alloc();
-        if self
+        let sent = self
             .transport
-            .call(session, request, "subscribe", &subscribe_payload(&media))
-            .is_err()
-        {}
+            .call(session, request, "subscribe", &subscribe_payload(&media));
+        match sent {
+            Ok(()) => {
+                self.subscribed = true;
+            }
+            Err(err) => {
+                self.queued_error = Some(UriEvent::Error {
+                    code: -1,
+                    text: err.reason().into(),
+                });
+            }
+        }
         let _ = now_ms;
     }
 
@@ -715,6 +736,11 @@ impl<T: UriMedia> UriClient<T> {
             self.url = None; // accepted: the URL copy is discarded
             self.load_request = None;
             self.tried.push(Outcome::Granted);
+            // Subscribe now, on this reply's `mediaId`: `loadCompleted` and the
+            // playback events arrive on the subscription, not on the `load` reply.
+            // A no-op without a `mediaId`, and idempotent if `loadCompleted` rode
+            // along in this reply (the `LoadCompleted` handling calls it again).
+            self.maybe_subscribe(now_ms);
         }
 
         // Acknowledgements: a bus-ok reply with returnValue:true acks its own request.
@@ -1400,13 +1426,16 @@ mod tests {
     /// messages are pushed by the test, and `close` proves its release at once
     /// unless `slow_release` is set — then the release is withheld until
     /// [`finish_release`](Self::finish_release), modelling the real worker's
-    /// ~300 ms linger between `close` and unregister.
+    /// ~300 ms linger between `close` and unregister. With `subscribe_call_fails`
+    /// set, a `subscribe` call is recorded and then refused synchronously with
+    /// `Gone` (the worker is dead: nothing reached the service).
     #[derive(Default)]
     pub struct FakeTransport {
         pub register_results: VecDeque<Result<SessionId, TransportError>>,
         pub sent: Vec<(SessionId, RequestId, String, String)>,
         pub log: Vec<String>,
         pub slow_release: bool,
+        pub subscribe_call_fails: bool,
         inbound: VecDeque<Inbound>,
         released_sessions: Vec<SessionId>,
         closing_sessions: Vec<SessionId>,
@@ -1464,6 +1493,9 @@ mod tests {
         ) -> Result<(), TransportError> {
             self.log.push(format!("call:{method}"));
             self.sent.push((session, request, method.into(), payload.into()));
+            if method == "subscribe" && self.subscribe_call_fails {
+                return Err(TransportError::Gone);
+            }
             Ok(())
         }
         fn poll(&mut self, _session: SessionId) -> Vec<Inbound> {
@@ -1565,28 +1597,162 @@ mod tests {
     }
 
     #[test]
-    fn load_sends_window_id_and_subscribe_waits_for_load_completed() {
+    fn load_reply_with_media_id_subscribes_before_load_completed() {
+        // The device sequence (Plyn on the same webOS 25): the `load` reply carries
+        // only the `mediaId` — no `loadCompleted` — and `subscribe` goes out on that
+        // reply; `loadCompleted` then arrives on the subscription. Restoring a
+        // `phase == Loaded` guard in `maybe_subscribe` deadlocks this sequence until
+        // the load timeout, and this test must fail if that guard ever returns.
         let mut client = registered_named();
         let request = client.send_load(Some("win1".into()), 2).unwrap();
         let sent = client.transport().sent.clone();
         assert_eq!(sent[0].2, "load");
         assert!(sent[0].3.contains(r#""windowId":"win1""#), "{}", sent[0].3);
         assert!(!sent.iter().any(|(_, _, m, _)| m == "subscribe"));
-        // mediaId captured only from this reply; loadCompleted rides along.
+        client.transport().queue(
+            request,
+            "load",
+            r#"{"errorCode":0,"returnValue":true,"errorText":"No Error","mediaId":"m1"}"#,
+        );
+        let events = client.poll(3);
+        assert!(events.is_empty(), "no loadCompleted yet: {events:?}");
+        assert_eq!(
+            client.phase(),
+            ClientPhase::Loading,
+            "still Loading until loadCompleted arrives on the subscription"
+        );
+        assert_eq!(client.media_id().map(|m| m.as_str()), Some("m1"));
+        assert_eq!(
+            client.transport().sent_methods(),
+            ["load", "subscribe"],
+            "subscribe is already sent before any loadCompleted"
+        );
+        let sub = client.transport().sent.last().unwrap().1;
+        assert!(
+            client.transport().sent.last().unwrap().3.contains(r#""mediaId":"m1""#),
+            "subscribe names the load's mediaId: {}",
+            client.transport().sent.last().unwrap().3
+        );
+        // A subscribe reply naming another media authorizes nothing and drives nothing.
+        client.transport().queue(sub, "subscribe", r#"{"mediaId":"other","playing":true}"#);
+        let events = client.poll(4);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(client.phase(), ClientPhase::Loading);
+        // `loadCompleted` arrives as a subscription event: the client becomes
+        // Loaded (the T5 `load ok` path) and sends no second subscribe.
+        client.transport().queue(sub, "subscribe", r#"{"mediaId":"m1","loadCompleted":true}"#);
+        let events = client.poll(5);
+        assert_eq!(events, [UriEvent::LoadCompleted], "{events:?}");
+        assert_eq!(client.phase(), ClientPhase::Loaded);
+        assert_eq!(
+            client.transport().sent_methods(),
+            ["load", "subscribe"],
+            "no second subscribe after loadCompleted"
+        );
+    }
+
+    #[test]
+    fn load_completed_in_the_load_reply_still_subscribes_exactly_once() {
+        // The other observed shape: `loadCompleted` rides along inside the `load`
+        // reply itself (the `loaded()` helper's shape). Both `maybe_subscribe` call
+        // sites fire for that one message; the subscription still goes out once.
+        let mut client = registered_named();
+        let request = client.send_load(Some("win1".into()), 2).unwrap();
         client.transport().queue(
             request,
             "load",
             r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#,
         );
+        let events = client.poll(3);
+        assert_eq!(events, [UriEvent::LoadCompleted], "{events:?}");
+        assert_eq!(client.phase(), ClientPhase::Loaded);
+        assert_eq!(client.transport().sent_methods(), ["load", "subscribe"]);
+    }
+
+    #[test]
+    fn subscribe_refusal_surfaces_an_error_instead_of_silence() {
+        // A refused `subscribe` is not dropped: the `refused()` branch emits
+        // `UriEvent::Error` (and an `errorCode`-only reply reaches the same event
+        // through the decoder), so the session fails as service-error instead of
+        // waiting out the load timeout for a `loadCompleted` that will never come.
+        let mut client = registered_named();
+        let request = client.send_load(Some("win1".into()), 2).unwrap();
+        client.transport().queue(
+            request,
+            "load",
+            r#"{"errorCode":0,"returnValue":true,"errorText":"No Error","mediaId":"m1"}"#,
+        );
         client.poll(3);
-        let methods = client.transport().sent_methods();
-        assert_eq!(methods, ["load", "subscribe"], "{methods:?}");
-        assert_eq!(client.media_id().map(|m| m.as_str()), Some("m1"));
-        // A subscribe reply naming another media authorizes nothing and drives nothing.
+        assert_eq!(client.transport().sent_methods(), ["load", "subscribe"]);
         let sub = client.transport().sent.last().unwrap().1;
-        client.transport().queue(sub, "subscribe", r#"{"mediaId":"other","playing":true}"#);
+        client.transport().queue(
+            sub,
+            "subscribe",
+            r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":104,"errorText":"fail to create AVProxy"}}"#,
+        );
         let events = client.poll(4);
-        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(
+            events,
+            [UriEvent::Error {
+                code: 104,
+                text: "fail to create AVProxy".into()
+            }],
+            "{events:?}"
+        );
+        client.transport().queue(
+            sub,
+            "subscribe",
+            r#"{"errorCode":77,"errorText":"subscription denied","mediaId":"m1"}"#,
+        );
+        let events = client.poll(5);
+        assert_eq!(
+            events,
+            [UriEvent::Error {
+                code: 77,
+                text: "subscription denied".into()
+            }],
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn subscribe_send_failure_queues_an_error_and_does_not_retry_on_poll() {
+        // A synchronous transport refusal on `subscribe` (worker gone, session
+        // closed) must neither mark `subscribed` nor be swallowed: it queues the
+        // same `UriEvent::Error` shape as the async `refused()` branch, surfaced
+        // on the next poll. `maybe_subscribe` is only triggered by the load reply
+        // / a `LoadCompleted` receipt — neither repeats on an empty poll — so the
+        // failed send is a single attempt (no retry loop), and the session fails
+        // on the queued error instead of waiting out the load timeout.
+        let mut client = registered_named();
+        client.transport().subscribe_call_fails = true;
+        let request = client.send_load(Some("win1".into()), 2).unwrap();
+        client.transport().queue(
+            request,
+            "load",
+            r#"{"errorCode":0,"returnValue":true,"errorText":"No Error","mediaId":"m1"}"#,
+        );
+        let events = client.poll(3);
+        assert!(events.is_empty(), "the failure is queued for the next poll: {events:?}");
+        assert_eq!(
+            client.transport().sent_methods(),
+            ["load", "subscribe"],
+            "exactly one recorded subscribe attempt"
+        );
+        assert_eq!(client.phase(), ClientPhase::Loading);
+        let events = client.poll(4);
+        assert_eq!(
+            events,
+            [UriEvent::Error {
+                code: -1,
+                text: "gone".into()
+            }],
+            "{events:?}"
+        );
+        // Subsequent polls retry nothing: no events, no further subscribe attempts.
+        assert!(client.poll(5).is_empty());
+        assert!(client.poll(6).is_empty());
+        assert_eq!(client.transport().sent_methods(), ["load", "subscribe"]);
     }
 
     #[test]
