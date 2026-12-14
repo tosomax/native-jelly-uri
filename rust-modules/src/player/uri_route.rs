@@ -62,7 +62,9 @@ use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
 use super::uri::cues::{self, CueError, CueSource, JfStream, SubtitleSelection};
 use super::uri::preflight::{self, DvFacts, PreflightInput};
-use super::uri::session::{SessionState, UriEffect, UriSession};
+use super::uri::session::{
+    SelectAudioError, SelectAudioOutcome, SessionState, UriEffect, UriSession,
+};
 use super::uri::tracks::{self, ContainerTrack, TrackMapError};
 use super::{SHARED, TX};
 
@@ -904,7 +906,7 @@ fn settle_startup_audio<T: UriMedia, W: ExportedWindow>(
         return;
     }
     match switch_audio_uri(ps, u, ordinal, now_ms) {
-        Ok(()) => {
+        Ok(_) => {
             // Sent (verification is the session's — a mismatch fails there into
             // the handoff), already selected, or same-descriptor kept: settled.
             // A sent selection still gates `play` via the session's
@@ -1038,25 +1040,41 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
         crate::route::RouteIntent::User(crate::route::UserRouteIntent::NativeAudioReload) => {
             crate::route::honour_displaced_pick(ps, action.displaced_pick, "NativeAudioReload");
             let ordinal = i64::from(SHARED.desired_audio_idx.load(Relaxed));
-            // An unset (-1) or out-of-range mailbox pick selects nothing:
-            // never send an invalid ordinal to the mapping (it would decline
-            // spuriously) and never read it as a sent switch. The claim
-            // still closes below, whatever the mailbox held.
-            if ordinal >= 0 && (ordinal as usize) < u.source_tracks().len() {
-                match switch_audio_uri(ps, u, ordinal, now_ms) {
-                    Ok(()) => super::log("player: TV-player audio switch sent"),
-                    // Ambiguous/NoMatch: keep the current track, no reload (the cost
-                    // of a handoff per switch would dwarf the benefit).
-                    Err(e) => super::log(&format!(
+            // An unset mailbox (-1) asked for nothing: select nothing, log
+            // nothing. A staged pick outside the source list is a real
+            // decline, spoken in the existing closed sentence rather than
+            // discarded mutely. The claim closes in place either way: the
+            // select (when sent) already landed in this frame, so there is
+            // no route start to wait for — `Prepared` would strand every
+            // later claim for the rest of the play.
+            if ordinal >= 0 {
+                if (ordinal as usize) < u.source_tracks().len() {
+                    match switch_audio_uri(ps, u, ordinal, now_ms) {
+                        // Only a switch this call actually sent is "sent"; a
+                        // kept current track (already selected, or the
+                        // same-descriptor settlement) sent nothing.
+                        Ok(AudioSwitchOutcome::Sent) => {
+                            super::log("player: TV-player audio switch sent")
+                        }
+                        Ok(AudioSwitchOutcome::Kept) => {}
+                        // Ambiguous/NoMatch: keep the current track, no reload (the cost
+                        // of a handoff per switch would dwarf the benefit).
+                        Err(e) => super::log(&format!(
+                            "player: TV-player audio track mapping declined ({})",
+                            e.as_log_reason().wire()
+                        )),
+                    }
+                } else {
+                    super::log(&format!(
                         "player: TV-player audio track mapping declined ({})",
-                        e.as_log_reason().wire()
-                    )),
+                        TrackMapError::NoMatch.as_log_reason().wire()
+                    ));
                 }
             }
             crate::route::finish_route_action(
                 ps,
                 &action,
-                crate::route::RouteApplyResult::Prepared,
+                crate::route::RouteApplyResult::AppliedInPlace,
             );
         }
         _ => {
@@ -1090,33 +1108,41 @@ fn emit_map_declined<T: UriMedia, W: ExportedWindow>(
     .emit();
 }
 
+/// What a successful [`switch_audio_uri`] did. `Sent` is literal: a
+/// `selectTrack` left that call. `Kept` sent nothing — the requested track
+/// was already the playing one, or the explicit-list same-descriptor
+/// settlement kept the current track — so callers must not log it as sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioSwitchOutcome {
+    Sent,
+    Kept,
+}
+
 /// Send a mapped service index through the session's verified select path and
-/// read its answer. A same-descriptor refusal (T7 skipped: nothing can verify
-/// which of two identical tracks was taken, so keeping the current track IS
-/// the settled outcome) reads Ok. Any other refusal — busy (a selection for
-/// another track in flight, a state that cannot select), not-ready, transport
-/// refused — is NOT settled: declaring it resolved here left the startup
-/// settle believing the requested track was in place while the session still
-/// held the old one. It declines instead, with the existing closed `NoMatch`
-/// reason and its T6 line.
+/// read its typed answer. ONLY the same-descriptor skip
+/// ([`SelectAudioError::SkippedSameDescriptor`] — explicit lists, and only
+/// with no other selection in flight, which the session checks first) reads
+/// as settled: keeping the current track IS its outcome. `Busy` (another
+/// track's selection in flight, or a state that cannot select) and `Refused`
+/// are real declines even when the current track shares the target's
+/// descriptor — reading them as settled left the startup settle believing
+/// the requested track was in place while a different selection landed.
+/// A decline speaks the existing closed `NoMatch` reason and its T6 line.
 fn select_settled<T: UriMedia, W: ExportedWindow>(
     u: &mut UriSession<T, W>,
     target: i64,
     now_ms: u64,
     tracks: u32,
-) -> Result<(), TrackMapError> {
+) -> Result<AudioSwitchOutcome, TrackMapError> {
     match u.select_audio(target, now_ms) {
-        Ok(()) => Ok(()),
+        Ok(SelectAudioOutcome::Sent) => Ok(AudioSwitchOutcome::Sent),
+        Ok(SelectAudioOutcome::AlreadySelected | SelectAudioOutcome::AlreadyInFlight) => {
+            Ok(AudioSwitchOutcome::Kept)
+        }
+        Err(SelectAudioError::SkippedSameDescriptor) => Ok(AudioSwitchOutcome::Kept),
         Err(_) => {
-            let same_descriptor = u
-                .selected_audio()
-                .is_some_and(|current| u.same_audio_descriptor(current, target));
-            if same_descriptor {
-                Ok(())
-            } else {
-                emit_map_declined(u, tracks, TrackMapError::NoMatch);
-                Err(TrackMapError::NoMatch)
-            }
+            emit_map_declined(u, tracks, TrackMapError::NoMatch);
+            Err(TrackMapError::NoMatch)
         }
     }
 }
@@ -1145,6 +1171,8 @@ fn select_settled<T: UriMedia, W: ExportedWindow>(
 ///
 /// `Err` is a mapping/selection refusal, and every refusal except the
 /// same-descriptor keep-current settlement emits its T6 line before returning.
+/// `Ok` carries [`AudioSwitchOutcome`]: `Sent` only when this call really sent
+/// a `selectTrack`.
 ///
 /// Fast path (both regimes, the Plyn hypothesis): when the service already
 /// plays the requested row there is nothing to select or verify, and duplicate
@@ -1154,7 +1182,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     u: &mut UriSession<T, W>,
     container_ordinal: i64,
     now_ms: u64,
-) -> Result<(), TrackMapError> {
+) -> Result<AudioSwitchOutcome, TrackMapError> {
     let service = u.tracks().to_vec();
     let source = u.source_tracks().to_vec();
     if service.is_empty() || source.is_empty() {
@@ -1174,7 +1202,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
         if u.selected_audio() == Some(target)
             || service.iter().any(|t| t.index == target && t.selected)
         {
-            return Ok(());
+            return Ok(AudioSwitchOutcome::Kept);
         }
         return select_settled(u, target, now_ms, source.len() as u32);
     }
@@ -1183,7 +1211,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     // service's own current track.
     if let Some(want) = source.get(usize::try_from(container_ordinal).unwrap_or(usize::MAX)) {
         if u.selected_audio() == Some(want.index) {
-            return Ok(());
+            return Ok(AudioSwitchOutcome::Kept);
         }
     }
     let container: Vec<ContainerTrack> = source
@@ -1209,7 +1237,7 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
         return Err(TrackMapError::NoMatch);
     };
     if service.iter().any(|t| t.index == target && t.selected) {
-        return Ok(());
+        return Ok(AudioSwitchOutcome::Kept);
     }
     select_settled(u, target, now_ms, container.len() as u32)
 }
