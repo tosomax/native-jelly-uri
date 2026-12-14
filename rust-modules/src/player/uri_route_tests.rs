@@ -169,6 +169,10 @@ fn reset_shared() {
     SHARED.reset_session();
     TX.reset();
     SHARED.desired_audio_idx.store(-1, Relaxed);
+    // The PGS overlay is process-global like the sidecar: no test may inherit
+    // a previous test's source (or its render ordinal).
+    super::uri::pgs::stop();
+    SHARED.desired_sub_idx.store(-1, Relaxed);
     // Process-global route/quarantine state a panicked or failed test could
     // strand: a claim left `Prepared`/`Applying` or a sealed URI quarantine
     // would otherwise leak into every later case in this binary and fail
@@ -733,6 +737,27 @@ fn recording_fetch(
     }
 }
 
+/// A minimal valid `.pgs` stream: display sets at 1 s, 2 s and 3 s (90 kHz
+/// ticks), each a PCS segment closed by END — the bytes the injected fetch
+/// hands the preparer in place of Jellyfin's whole-film PGS track.
+fn synthetic_pgs() -> Vec<u8> {
+    fn seg(out: &mut Vec<u8>, pts_tick: u32, typ: u8, payload: &[u8]) {
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts_tick.to_be_bytes());
+        out.extend_from_slice(&pts_tick.to_be_bytes());
+        out.push(typ);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    let mut out = Vec::new();
+    for seconds in [1_u32, 2, 3] {
+        // A PCS payload of the measured size (19 bytes), contents irrelevant here.
+        seg(&mut out, seconds * 90_000, 0x14, &[0u8; 19]);
+        seg(&mut out, seconds * 90_000, 0x80, &[]);
+    }
+    out
+}
+
 fn installed_sidecar_script() -> String {
     let source = super::sidecar::ass_source(false).expect("subtitle installed with the renderer");
     match &source.content {
@@ -1083,22 +1108,90 @@ fn subtitle_item_id_dashed_upper_guid_and_unminted_decimal_decline() {
     }
 }
 
-/// A bitmap track is planned by `cues::plan` but deliberately not carried by this
-/// lane today: it declines with its dedicated reason, without fetching, and the
-/// feed's demuxer-decoded bitmap path draws it instead.
+/// PGS is carried by this lane now: the plan's raw `Stream.pgs` key is fetched
+/// (never rewritten to `.srt`), parsed and installed as the overlay source —
+/// no decline, no handoff, nothing installed with the text renderer. A failed
+/// fetch declines before play exactly like a text track, installing nothing.
 #[test]
-fn unsupported_bitmap_subtitle_still_declines() {
+fn pgs_bitmap_subtitle_is_carried_by_the_uri_lane() {
     let _serial = nj_base::testlock::serial();
     reset_shared();
     super::sidecar::reset();
+    super::uri::pgs::stop();
+    // embedded_sub_session(5, "pgs"): sid 6, stream index 5.
     let ps = embedded_sub_session(5, "pgs");
+
     let calls = Rc::new(RefCell::new(Vec::new()));
     let prepared = super::uri_route::prepare_uri_subtitles_with(
         &ps,
-        recording_fetch(calls.clone(), Some(b"not fetched".to_vec())),
+        recording_fetch(calls.clone(), None),
     );
-    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::BitmapUnsupported));
-    assert!(calls.borrow().is_empty(), "a bitmap track is never fetched for a play that declines");
+    assert_eq!(
+        prepared,
+        Err(super::uri_route::SubtitleDecline::FetchFailed),
+        "a PGS fetch that fails declines before play, like every other track"
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())],
+        "the planned .pgs key is asked verbatim, never rewritten to .srt"
+    );
+    assert!(!super::uri::pgs::is_installed_for(6), "nothing installed on failure");
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(synthetic_pgs())),
+    );
+    assert_eq!(prepared, Ok(()), "a fetched PGS track is carried on the TV-player lane");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())]
+    );
+    assert!(super::uri::pgs::is_installed_for(6), "the overlay source is installed for the pick");
+    assert!(!super::sidecar::selected(), "no text renderer selection shadows the bitmap source");
+
+    // The pump's step hands every due set to the decoder hook exactly once
+    // (host builds have no libavcodec, so the hook is a no-op — the count and
+    // the cursor are the lane's half of the contract; the decode itself is
+    // device-verified).
+    crate::player::request_subtitle(0);
+    assert_eq!(super::uri::pgs::advance(0), 3, "the 1s/2s/3s sets are due at playhead 0");
+    assert_eq!(super::uri::pgs::advance(0), 0, "and are not handed over twice");
+    crate::player::request_subtitle(-1);
+    assert_eq!(super::uri::pgs::advance(0), 0, "Off decodes nothing");
+
+    assert!(super::uri::pgs::stop());
+    super::sidecar::reset();
+}
+
+/// The bitmap formats this lane still cannot draw (VobSub/DVB) keep declining
+/// with the dedicated reason, without fetching — the feed's demuxer-decoded
+/// bitmap path draws them instead.
+#[test]
+fn vobsub_and_dvb_bitmap_subtitles_still_decline() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    super::uri::pgs::stop();
+    for (index, codec) in [(5_i64, "dvdsub"), (6, "dvbsub")] {
+        let ps = embedded_sub_session(index, codec);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let prepared = super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(calls.clone(), Some(synthetic_pgs())),
+        );
+        assert_eq!(
+            prepared,
+            Err(super::uri_route::SubtitleDecline::BitmapUnsupported),
+            "{codec} still declines"
+        );
+        assert!(calls.borrow().is_empty(), "a {codec} track is never fetched for a play that declines");
+        assert!(
+            !super::uri::pgs::is_installed_for(index + 1),
+            "no overlay source installed for {codec}"
+        );
+    }
     assert!(!super::sidecar::selected(), "nothing installed beside the feed's own track");
     assert!(
         super::uri_route::SubtitleDecline::BitmapUnsupported
@@ -1106,6 +1199,7 @@ fn unsupported_bitmap_subtitle_still_declines() {
             .contains("subtitle-unobtainable"),
         "the dedicated decline still rides the closed runtime vocabulary"
     );
+    super::sidecar::reset();
 }
 
 /// A sidecar whose fetch has not failed keeps its existing behaviour exactly:
@@ -3078,6 +3172,105 @@ fn embedded_hot_switch_failure_hands_off() {
     );
     super::sidecar::reset();
 }
+
+/// The PGS hot switch: an embedded PGS pick made mid-play on a live URI play
+/// installs the overlay source in place — the play never stops (no `unload`,
+/// no handoff), so Dolby Vision + DTS:X survive the pick. The pump's guard
+/// then keeps it from re-fetching the whole `.pgs` stream on later frames.
+#[test]
+fn embedded_pgs_hot_switch_installs_without_stopping_the_play() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    super::uri::pgs::stop();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    // Pick embedded B (sid 5, stream index 4) as a PGS track: the commit drops
+    // A's facts and sets the render ordinal, the pick's own facts ride back in.
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    assert_eq!(crate::player::desired_sub_idx(), 1, "premise: the render ordinal is set");
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_with(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch(calls.clone(), Some(synthetic_pgs())),
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.pgs"), "pgs".to_string())],
+        "B fetched by its own planned raw .pgs key"
+    );
+    assert!(super::uri::pgs::is_installed_for(5), "the overlay source holds B");
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no text source shadows B");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was sent for a PGS hot switch"
+    );
+    // And the production pump agrees twice over: the install stands (no
+    // re-fetch, no decline) and the play stays live with the PGS step running.
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the pump leaves the PGS play alone");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 102);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "still live a frame later, no re-prepare");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    assert_eq!(calls.borrow().len(), 1, "the .pgs stream was fetched exactly once");
+    super::uri::pgs::stop();
+    super::sidecar::reset();
+}
+
+/// Off frees the PGS source (through the pump's hot-switch check, the path a
+/// live Off pick takes), and URI teardown frees it too (`take_reporter` is
+/// the unconditional teardown call): the 27 MB raw stream and its decoder
+/// never outlive the pick or the play.
+#[test]
+fn pgs_source_stops_on_off_and_on_teardown() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    super::uri::pgs::stop();
+    let ps = embedded_sub_session(5, "pgs"); // sid 6
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::is_installed_for(6), "premise: installed before play");
+
+    // Off mid-play: commit the Off pick, then one pump frame.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    assert_eq!(crate::route::cur_sub_sid(&ps), 0, "premise: the pick is Off");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "Off never disturbs the play");
+    assert!(!super::uri::pgs::is_installed_for(6), "Off freed the overlay source");
+
+    // Teardown: reinstall, then the teardown's reporter take frees it.
+    let ps = embedded_sub_session(5, "pgs");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::is_installed_for(6), "premise: reinstalled");
+    let mut glue = UriGlue::default();
+    let _ = super::uri_route::take_reporter(&mut glue);
+    assert!(!super::uri::pgs::is_installed_for(6), "teardown freed the overlay source");
+    super::sidecar::reset();
+}
+
 
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
 /// there is nothing left for a post-handoff claim to adopt as a stale target.

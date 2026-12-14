@@ -1580,13 +1580,13 @@ unsafe fn decode_bitmap_cue_pts(
 }
 
 thread_local! {
-    /// The URI lane's PGS decoder context (null until first use/reset): opened ONCE
-    /// per PGS source by [`reset_pgs_decoder`] and reused for every display set of
-    /// that source, freed by [`close_pgs_decoder`] / the next reset. Thread-local
-    /// because the only callers are the main-thread URI pump and the main-thread
-    /// prepare/hot-switch installs — a context is never shared across threads, and
-    /// pgssubdec carries per-stream state (palette/canvas) that must not leak from
-    /// one subtitle source into the next.
+    // The URI lane's PGS decoder context (null until first use/reset): opened ONCE
+    // per PGS source by `reset_pgs_decoder` and reused for every display set of
+    // that source, freed by `close_pgs_decoder` / the next reset. Thread-local
+    // because the only callers are the main-thread URI pump and the main-thread
+    // prepare/hot-switch installs — a context is never shared across threads, and
+    // pgssubdec carries per-stream state (palette/canvas) that must not leak from
+    // one subtitle source into the next.
     static PGS_DECODER: std::cell::RefCell<*mut AVCodecContext> =
         std::cell::RefCell::new(std::ptr::null_mut());
 }
