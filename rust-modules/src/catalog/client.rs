@@ -869,6 +869,24 @@ impl Client {
         if !self.may_send() { return None; }
         http::request_with_body(&self.origin, &self.origin.api(path), method, headers, body.unwrap_or(&[]), self.resolve_pin.as_ref())
     }
+
+    /// One bounded Jellyfin GET: the same origin, resolve pin, data-io gate and
+    /// credential policy as [`Self::jf_send`], but the body is capped DURING the
+    /// read (`max_body` — the transport aborts past it instead of buffering the
+    /// whole answer first) under one finite whole-transfer timeout, and no
+    /// redirect is ever followed (the probe policy). This is the door for the
+    /// whole-film raw subtitle fetch, whose serving GET must not be an
+    /// unbounded bulk read.
+    pub(crate) fn jf_send_bounded(
+        &self,
+        path: &str,
+        headers: &[&str],
+        max_body: usize,
+        timeout_s: i32,
+    ) -> Option<http::Reply> {
+        if !self.may_send() { return None; }
+        http::request_probe(&self.origin, &self.origin.api(path), Method::Get, headers, max_body, timeout_s, self.resolve_pin.as_ref()).ok()
+    }
 }
 
 // The singleton that used to live here — `static PLEX: OnceLock<Client>`, `TOKEN_GEN`, `install`,
