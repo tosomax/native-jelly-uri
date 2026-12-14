@@ -926,13 +926,19 @@ enum OriginalTrialPhase {
     Failed(u64),
 }
 
-/// The only three ways an external route effect may return to the synchronized owner.
+/// The ways an external route effect may return to the synchronized owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteApplyResult {
     /// PMS accepted and installed the candidate projection. Native `Load` is still outstanding;
     /// this moves `Applying -> Prepared`. [`claim_route_start_attempt`] later moves it to
     /// `Starting`, and it never moves directly to `Stable`.
     Prepared,
+    /// The effect was already applied in place by the caller within this same
+    /// claim (the URI lane's verified `selectTrack`): the projection advances
+    /// exactly as for `Prepared`, but no physical `Load` follows, so the phase
+    /// returns straight to `Stable` instead of parking in `Prepared` for a
+    /// route-start transaction nobody will ever claim.
+    AppliedInPlace,
     /// The external system refused or failed before changing the applied route.
     Rejected,
     /// A newer command/lease superseded this result while its effect was in flight.
@@ -1622,7 +1628,9 @@ pub(crate) fn claim_route_action() -> Option<ClaimedRouteAction> {
 /// Settle the PMS/projection half of a claimed action which did not enter the explicit Original
 /// trial phase. A prepared candidate advances the applied contract but remains non-publishable in
 /// `Prepared`; claiming a physical `Load` moves it to `Starting`, and only [`settle_route_start`]
-/// may expose it as `Stable`. Refusal/cancellation restores the previous complete projection while
+/// may expose it as `Stable`. An `AppliedInPlace` result advances the same projection and closes
+/// straight to `Stable` (its effect already landed in the caller's frame; no Load follows).
+/// Refusal/cancellation restores the previous complete projection while
 /// the phase still blocks workers, then publishes Stable.
 ///
 /// Returns whether this call actually owned the transition. `false` means the phase had already
@@ -1638,7 +1646,7 @@ pub(crate) fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRout
     if control.phase != ControlPhase::Applying(action.serial) {
         return false;
     }
-    if result == RouteApplyResult::Prepared {
+    if result == RouteApplyResult::Prepared || result == RouteApplyResult::AppliedInPlace {
         // A claim whose PMS half ran on a worker carries the revision/quality/projection it was
         // BUILT from (finding: a second edit queued mid-flight must not get marked applied — see
         // `execute_retranscode_claim`'s capture of `ClaimSnapshot`). Every other claim settles
@@ -1656,7 +1664,14 @@ pub(crate) fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRout
         // Route identity has its own epoch; rebinding an automatic result to a later rejected
         // user desire would immediately revoke the worker which the automatic action created.
         control.applied_projection = Some(projection);
-        control.phase = ControlPhase::Prepared(action.serial);
+        // `Prepared` waits for its physical Load; `AppliedInPlace` already
+        // happened (in the caller's own claim frame), so it closes to Stable
+        // here and now — leaving it Prepared would strand every later claim.
+        control.phase = if result == RouteApplyResult::AppliedInPlace {
+            ControlPhase::Stable
+        } else {
+            ControlPhase::Prepared(action.serial)
+        };
         return true;
     }
     let restore = control.applied_projection.clone();
@@ -3963,6 +3978,13 @@ fn recover_original_direct(
     // decoded frames confirmation stops only the physical encoder; final teardown takes this
     // id and performs the full resource close.
     replace_active_encoder_for(expected, expected_encoder)?;
+    // Whether the selection being restored to direct play IS a sidecar pick:
+    // an embedded ordinal on the candidate, or frozen embedded facts beside
+    // the sid, both name an embedded track. Anything else with a sid is the
+    // sidecar pick (stored ordinal-less on the candidate); no sid is Off.
+    let direct_sidecar_pick = candidate.subtitle_ordinal.is_none()
+        && ps.cur_sub.is_none()
+        && ps.cur_sub_sid != 0;
     // **Taken before anything is overwritten.** A raw Part request has no replacement
     // encoder; the empty marker tells rollback there is nothing new to retire.
     { let s = &mut *ps; {
@@ -3983,7 +4005,25 @@ fn recover_original_direct(
         s.stream_dovi = candidate.dovi;
         s.stream_dv_decision = candidate.dv_decision;
         s.stream_immersive = candidate.audio.as_ref().is_some_and(|a| a.immersive);
+        // The delivery verdict describes the CONVERSION being left (`None` on
+        // direct play by the field's own contract): a stale Burned/External
+        // from that negotiation must not be read as this direct play's, or
+        // the URI lane would decline (or mis-fetch) a track the file itself
+        // carries. `cur_sub_sidecar` is a delivery fact too, not a selection
+        // fact: `adopt_subtitle_delivery` derived it (and the renderer-side
+        // sidecar selection) from that same External verdict, so leaving it
+        // set would keep the URI lane on the sidecar branch for a track the
+        // file carries embedded. It is recomputed from the selection the
+        // candidate carries: an embedded ordinal (or frozen embedded facts)
+        // and Off are not sidecars; only a pick with a sid but no embedded
+        // ordinal/facts is the sidecar pick the candidate cannot name
+        // (`retarget_subtitle` stores it as `None`), and that one stands.
+        s.cur_sub_delivery = None;
+        s.cur_sub_sidecar = direct_sidecar_pick;
     } };
+    if !direct_sidecar_pick {
+        crate::player::sidecar::deselect();
+    }
     crate::player::set_audio_track(
         candidate.audio.as_ref().map_or(-1, |a| a.ordinal),
     );

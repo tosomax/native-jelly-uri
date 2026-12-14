@@ -208,6 +208,41 @@ struct PendingSelect {
     resume_after: bool,
 }
 
+/// What a [`UriSession::select_audio`] call did. The route glue reads `Sent`
+/// literally — it is the only outcome under which a `selectTrack` left this
+/// call — so an already-selected track and a same-descriptor keep-current
+/// settlement never masquerade as a sent switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectAudioOutcome {
+    /// `selectTrack` was sent by this call; the attributed confirmation is
+    /// still pending (the session keeps sending nothing until it lands or
+    /// its deadline fires).
+    Sent,
+    /// The requested index already is the selected audio: nothing sent.
+    AlreadySelected,
+    /// A selection for this same index is already in flight: nothing sent
+    /// by this call, the in-flight one still gates whatever waits on it.
+    AlreadyInFlight,
+}
+
+/// Why a [`UriSession::select_audio`] call sent nothing. `SkippedSameDescriptor`
+/// is told apart from a genuine refusal on purpose: on an explicit list it is
+/// the settled keep-current outcome (T7 skipped, nothing can verify which of
+/// two identical tracks was taken), while `Busy`/`Refused` mean the requested
+/// switch is NOT in place — a caller must never read them as settled because
+/// the current track happens to share the target's descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectAudioError {
+    /// T7 same-descriptor skip: explicit lists only, and only once no other
+    /// selection is in flight (the pending check runs first).
+    SkippedSameDescriptor,
+    /// Another selection is in flight for a different index, or the session
+    /// state cannot select right now.
+    Busy,
+    /// The pause or the `selectTrack` send itself was refused.
+    Refused,
+}
+
 /// One URI play, from `begin` to a terminal effect. `T` is the bus transport, `W` the
 /// exported-window owner (the sink-backed one in production, a fake in tests).
 pub struct UriSession<T: UriMedia, W: ExportedWindow> {
@@ -1719,13 +1754,6 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         Ok(())
     }
 
-    /// Switch audio track mid-play (hot switch). Across a descriptor change
-    /// (codec class / channels / language, plan v3) the switch pauses first, selects,
-    /// verifies by the attributed confirmation, then resumes; a failed verification
-    /// hands off at the current position (the pause freezes the clock). Between two
-    /// tracks of the *same* descriptor a hot switch is refused: nothing can verify
-    /// which of them the service took, so the caller keeps the current track (the
-    /// startup mapping lane declines such duplicates to feed instead).
     /// The hot-switch descriptor key of service track `index` on the current
     /// (normalized) track list: codec class fold, channels, language.
     fn descriptor_key(&self, index: i64) -> Option<(String, u32, String)> {
@@ -1735,43 +1763,51 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             .map(|t| (codec_class(&t.codec), t.channels, t.lang.to_ascii_lowercase()))
     }
 
-    /// Whether two service tracks carry the same hot-switch descriptor — the
-    /// case [`Self::select_audio`] settles as a T7 same-descriptor skip
-    /// (nothing can verify which of two identical tracks was taken), as
-    /// opposed to a genuine refusal the caller must not read as settled.
-    pub fn same_audio_descriptor(&self, a: i64, b: i64) -> bool {
-        match (self.descriptor_key(a), self.descriptor_key(b)) {
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        }
-    }
-
-    pub fn select_audio(&mut self, service_index: i64, now_ms: u64) -> Result<(), ClientError> {
+    /// Switch audio track mid-play (hot switch) and at startup. Across a
+    /// descriptor change (codec class / channels / language, plan v3) the
+    /// switch pauses first, selects, verifies by the attributed confirmation,
+    /// then resumes; a failed verification hands off at the current position
+    /// (the pause freezes the clock).
+    ///
+    /// Between two tracks of the *same* descriptor the answer depends on the
+    /// list regime. On an explicit list nothing can verify which of two
+    /// identical tracks the service took, so the select is skipped
+    /// ([`SelectAudioError::SkippedSameDescriptor`], T7 skipped) and the caller
+    /// keeps the current track. On a FUSED list (`tracks_follow_source`) the
+    /// row index is the identity and `trackSelected` confirms that exact
+    /// index, so the veto does not apply: the index is sent like any other
+    /// switch (T7 sent, pending confirmation, existing timeout behind it) —
+    /// this is the device's two identical AC3 tracks.
+    pub fn select_audio(
+        &mut self,
+        service_index: i64,
+        now_ms: u64,
+    ) -> Result<SelectAudioOutcome, SelectAudioError> {
         if self.selected_audio == Some(service_index) {
-            return Ok(());
+            return Ok(SelectAudioOutcome::AlreadySelected);
         }
         if let Some(pending) = &self.pending_select {
             // A selection is already in flight: settled only if it is this
             // one. Anything else is busy, never a silent Ok for a switch
             // that was not sent.
             return if pending.index == service_index {
-                Ok(())
+                Ok(SelectAudioOutcome::AlreadyInFlight)
             } else {
-                Err(ClientError::Busy)
+                Err(SelectAudioError::Busy)
             };
         }
         if !matches!(
             self.state,
             SessionState::Playing | SessionState::Selected | SessionState::Mapped | SessionState::Loaded
         ) {
-            return Err(ClientError::Busy);
+            return Err(SelectAudioError::Busy);
         }
         let crosses = match (
             self.selected_audio.and_then(|i| self.descriptor_key(i)),
             self.descriptor_key(service_index),
         ) {
             (Some(current), Some(next)) => {
-                if current == next {
+                if current == next && !self.tracks_follow_source {
                     UriDiag::Select {
                         attempt: self.attempt,
                         outcome: nj_platform::tv::uri::diag::SelectOutcome::Skipped,
@@ -1783,17 +1819,22 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                         ),
                     }
                     .emit();
-                    return Err(ClientError::Busy);
+                    return Err(SelectAudioError::SkippedSameDescriptor);
                 }
+                // A descriptor change — or, on a fused list, a different row
+                // with the same descriptor: either way the switch pauses,
+                // selects and resumes on the attributed confirmation.
                 true
             }
             _ => self.state == SessionState::Playing && !self.paused,
         };
         let was_paused = self.paused;
         if crosses && self.state == SessionState::Playing && !was_paused {
-            self.pause(now_ms)?;
+            self.pause(now_ms).map_err(|_| SelectAudioError::Refused)?;
         }
-        self.client.select_track(TrackKind::Audio, service_index, now_ms)?;
+        self.client
+            .select_track(TrackKind::Audio, service_index, now_ms)
+            .map_err(|_| SelectAudioError::Refused)?;
         UriDiag::Select {
             attempt: self.attempt,
             outcome: nj_platform::tv::uri::diag::SelectOutcome::Sent,
@@ -1808,7 +1849,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             sent_ms: now_ms,
             resume_after: crosses && self.state == SessionState::Playing && !was_paused,
         });
-        Ok(())
+        Ok(SelectAudioOutcome::Sent)
     }
 
     /// User stop: unload → fence → destroy, driven by `poll`. This is the verb
@@ -2424,6 +2465,18 @@ mod tests {
         assert_eq!(session.tracks().len(), 3, "idempotent: a full list is never re-fused");
         assert!(session.tracks()[0].selected, "selected survives the later polls");
         assert_eq!(session.selected_audio(), Some(0));
+
+        // An explicit multi-track report landing mid-play ends the fused
+        // regime: the flag clears and the sent list stands exactly as sent.
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":8,"tracks":[{"index":7,"codec":"AAC","channels":2},{"index":8,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 103);
+        assert!(!session.tracks_follow_source(), "the explicit list is not fused");
+        assert_eq!(session.tracks().len(), 2, "the explicit list stands as sent");
+        assert!(session.tracks()[1].selected, "its own selected entry stands");
     }
 
     /// An explicit multi-track `audioInfo` is kept exactly as sent even when
@@ -2961,8 +3014,13 @@ mod tests {
             .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
         tick(&mut session, 52);
         assert_eq!(session.state(), SessionState::Playing);
-        // Same descriptor as the current track (AAC 6ch): a hot switch cannot verify.
-        assert_eq!(session.select_audio(2, 90), Err(ClientError::Busy));
+        // Same descriptor as the current track (AAC 6ch) on this explicit
+        // list: the select is skipped as same-descriptor, told apart from a
+        // genuine Busy refusal.
+        assert_eq!(
+            session.select_audio(2, 90),
+            Err(SelectAudioError::SkippedSameDescriptor)
+        );
         let before = session.client_mut().transport().sent.len();
         session.select_audio(1, 100).unwrap();
         let sent = &session.client_mut().transport().sent[before..];

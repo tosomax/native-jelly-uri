@@ -336,7 +336,11 @@ fn track_from(value: &Value, fallback_index: i64, selected_index: Option<i64>) -
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0),
         lang: short_word(object.get("language")).if_empty_then(short_word(object.get("lang"))),
-        pid: object.get("pid").and_then(Value::as_i64),
+        // A non-positive PID states none: the device reports `pid:-1` on
+        // every track (measured webOS 25), and `-1` repeated would read as
+        // duplicate PIDs to `map_tracks` on the explicit-list path instead
+        // of the descriptors deciding.
+        pid: object.get("pid").and_then(Value::as_i64).filter(|pid| *pid > 0),
         selected,
     })
 }
@@ -856,6 +860,29 @@ mod tests {
             r#"{"returnValue":false,"sourceInfo":{"audioTrackInfo":[{"index":0,"pid":257}]}}"#,
         );
         assert!(refused.source_tracks.is_empty());
+    }
+
+    #[test]
+    fn non_positive_pid_reads_as_none_not_a_duplicated_identity() {
+        // The device's real shape (webOS 25): every track carries `pid:-1`
+        // meaning "no PID stated". Read literally, three `-1`s are duplicate
+        // PIDs and the explicit-list mapper declines on them; sanitized to
+        // `None`, descriptors decide and a stated positive PID still survives.
+        let d = decode(
+            r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"pid":-1},{"codec":"ac3","channels":2,"pid":-1},{"codec":"ac3","channels":2,"pid":-1},{"codec":"aac","channels":2,"pid":0},{"codec":"aac","channels":2,"pid":301}]}}"#,
+        );
+        assert_eq!(d.source_tracks.len(), 5);
+        let pids: Vec<Option<i64>> = d.source_tracks.iter().map(|t| t.pid).collect();
+        assert_eq!(pids, [None, None, None, None, Some(301)]);
+        // The same sanitation applies to an explicit audioInfo list.
+        let d = decode(
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"DTS","pid":-1},{"index":1,"codec":"AAC","pid":258}]}}"#,
+        );
+        let UriEvent::AudioInfo { tracks } = &d.events[0] else {
+            panic!("audioInfo expected");
+        };
+        assert_eq!(tracks[0].pid, None);
+        assert_eq!(tracks[1].pid, Some(258));
     }
 
     #[test]
