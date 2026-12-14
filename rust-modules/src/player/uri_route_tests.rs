@@ -786,6 +786,207 @@ fn embedded_text_subtitle_plays_on_uri() {
     super::sidecar::reset();
 }
 
+/// The measured defect: on Jellyfin `cur_rk` is the DECIMAL ratingKey minted
+/// from the item GUID (`jf::ids::rating_key`), not the GUID — an endpoint built
+/// from it (`/Videos/{decimal}/…`) answers 404. With the decimal key installed
+/// and the GUID in the play URL, the GUID wins and the fetch succeeds; the
+/// fetch key also carries the URL's `MediaSourceId` as its source segment.
+#[test]
+fn embedded_sub_fetch_uses_url_guid_not_decimal_rating_key() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let rk = crate::jf::ids::rating_key(SUB_ITEM);
+    assert!(
+        !rk.is_empty() && rk != SUB_ITEM && rk.bytes().all(|b| b.is_ascii_digit()),
+        "premise: the ratingKey is a decimal key, not the GUID: {rk}"
+    );
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_cur_rk_for_test(&mut ps, &rk);
+    assert_eq!(crate::route::cur_rk(&ps), rk, "premise: the decimal key is installed");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello URI\n";
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "the GUID endpoint serves the embedded track");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the fetch key names the URL GUID and the URL media source, never the decimal ratingKey"
+    );
+    super::sidecar::reset();
+}
+
+/// A decimal key in either place resolves back to the GUID through
+/// `jf::ids::guid_of_key` (the map of the keys this process minted): a URL
+/// naming the decimal segment, and a URL naming no item at all with the
+/// decimal key on the session. Both fetch the GUID endpoint.
+#[test]
+fn embedded_sub_fetch_resolves_decimal_keys_to_the_guid() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let rk = crate::jf::ids::rating_key(SUB_ITEM);
+    assert!(!rk.is_empty(), "premise: the GUID minted a decimal key");
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello URI\n";
+    let expected =
+        format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt");
+
+    // The URL carries the decimal segment.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_url(
+        &mut ps,
+        &format!(
+            "http://tv.local:8096/Videos/{rk}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"
+        ),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "a decimal URL segment resolves to the GUID");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(expected.clone(), "srt".to_string())],
+        "the fetch key names the GUID the decimal key resolves to"
+    );
+    super::sidecar::reset();
+
+    // The URL names no item segment; the session's decimal key resolves.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_cur_rk_for_test(&mut ps, &rk);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "a decimal cur_rk resolves when the URL names no item");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(expected, "srt".to_string())],
+        "the fetch key names the GUID the decimal key resolves to"
+    );
+    super::sidecar::reset();
+}
+
+/// `media_source_id` comes from the play URL's `MediaSourceId` query: present
+/// (every Jellyfin direct-play URL `jf::convert::part_key` builds) the planned
+/// endpoint carries it as its source segment; absent, `cues::plan` declines
+/// `ExternalUnavailable` before any fetch — an empty source segment would be
+/// another 404 path.
+#[test]
+fn embedded_sub_without_media_source_id_declines_without_fetch() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello URI\n";
+
+    // Present: the URL's MediaSourceId reaches the endpoint.
+    let ps = embedded_sub_session(4, "srt");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()));
+    assert!(
+        calls.borrow()[0].0.contains(&format!("/{SUB_SOURCE}/")),
+        "the URL's MediaSourceId is the endpoint's source segment: {:?}",
+        calls.borrow()
+    );
+    super::sidecar::reset();
+
+    // Absent: no source can be named, so no fetch is attempted.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true"),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(
+        prepared,
+        Err(super::uri_route::SubtitleDecline::Unobtainable),
+        "without a MediaSourceId the plan declines before the fetch"
+    );
+    assert!(calls.borrow().is_empty(), "no fetch without a media source");
+    assert!(!super::sidecar::selected(), "nothing installed beside the feed's own track");
+    super::sidecar::reset();
+}
+
+/// The negotiated delivery verdict propagates instead of a forced optimistic
+/// `true`: a burned delivery is `ServerRefused` at the plan (declining
+/// `Unobtainable` here) with no fetch at all — the `cues::plan` behaviour for
+/// `supports_external_stream: false` with no delivery URL — and an external
+/// delivery is fetched from the server's own path, query dropped, which needs
+/// no `MediaSourceId` in the play URL because the server already named the
+/// file.
+#[test]
+fn burned_and_external_subtitle_deliveries_propagate_to_the_plan() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+
+    // Burned: refused at the plan, never fetched.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_subtitle_delivery_for_test(
+        &mut ps,
+        Some(crate::catalog::SubtitleDelivery::Burned),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(b"never fetched".to_vec())),
+    );
+    assert_eq!(
+        prepared,
+        Err(super::uri_route::SubtitleDecline::Unobtainable),
+        "a burned delivery declines at the choice point (ServerRefused in the plan)"
+    );
+    assert!(calls.borrow().is_empty(), "a burned delivery is refused at the plan, not fetched");
+    assert!(!super::sidecar::selected(), "nothing installed beside the feed's own track");
+
+    // External: the server's own path is fetched, credential query dropped,
+    // and no MediaSourceId in the play URL is needed.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true"),
+    );
+    crate::route::set_subtitle_delivery_for_test(
+        &mut ps,
+        Some(crate::catalog::SubtitleDelivery::External {
+            path: format!(
+                "/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt?api_key=tok"
+            ),
+            codec: "srt".to_string(),
+        }),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nExternal cue\n";
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "an external delivery is fetchable as the server named it");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the server's own delivery path is fetched, its credential query dropped"
+    );
+    super::sidecar::reset();
+}
+
 /// A bitmap track is planned by `cues::plan` but deliberately not carried by this
 /// lane today: it declines with its dedicated reason, without fetching, and the
 /// feed's demuxer-decoded bitmap path draws it instead.

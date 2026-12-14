@@ -4495,6 +4495,15 @@ pub(crate) fn install_transcode_for_test(ps: &mut PlaybackSession, remux: bool, 
 pub(crate) fn set_subtitle_delivery_for_test(ps: &mut PlaybackSession, delivery: Option<crate::catalog::SubtitleDelivery>) {
     ps.cur_sub_delivery = delivery;
 }
+/// How the playing conversion delivers the selected subtitle, as its negotiation
+/// answered (`MediaStream.DeliveryMethod` via `jf::playback::subtitle_delivery`):
+/// the URI lane's input for the server's own delivery verdict on the track it
+/// plans to fetch (`player::uri_route::uri_subtitle_stream`). `None` on direct
+/// play — the client draws the file's own track, and the server stated no method
+/// for this play — and while no subtitle is on.
+pub(crate) fn cur_sub_delivery(ps: &PlaybackSession) -> Option<crate::catalog::SubtitleDelivery> {
+    ps.cur_sub_delivery.clone()
+}
 /// select the subtitle any conversion of the current item carries (0 = none); the negotiation
 /// decides how it is delivered. Direct play draws it through the client renderer
 /// (player::request_subtitle).
@@ -4592,6 +4601,13 @@ pub(crate) fn scrub_preview_owner(ps: &PlaybackSession) -> Option<(ServerId, cra
 /// ratingKey of the currently-playing item (for /:/timeline progress reports).
 pub(crate) fn cur_rk(ps: &PlaybackSession) -> String {
     ps.cur_rk.clone()
+}
+/// Test-only: install the playing item's ratingKey directly, as `apply_plan`
+/// would (`cur_rk` is the decimal key `jf::ids::rating_key` minted from the
+/// item's GUID — never the GUID itself).
+#[cfg(test)]
+pub(crate) fn set_cur_rk_for_test(ps: &mut PlaybackSession, rk: &str) {
+    ps.cur_rk = rk.to_string();
 }
 /// The server the currently-playing item came from — see [`PlaybackSession::cur_sid`]. MAIN THREAD.
 ///
