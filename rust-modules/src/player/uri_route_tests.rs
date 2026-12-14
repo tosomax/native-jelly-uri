@@ -169,6 +169,13 @@ fn reset_shared() {
     SHARED.reset_session();
     TX.reset();
     SHARED.desired_audio_idx.store(-1, Relaxed);
+    // Process-global route/quarantine state a panicked or failed test could
+    // strand: a claim left `Prepared`/`Applying` or a sealed URI quarantine
+    // would otherwise leak into every later case in this binary and fail
+    // them for reasons unrelated to their own code. Both go back to their
+    // idle facts here, so no case has to remember to clean up after itself.
+    super::uri::session::reset_quarantine_for_test();
+    crate::route::reset_player_control_for_test(&crate::route::PlaybackSession::IDLE);
 }
 
 /// The event-log length now, so a test can read only the lines it emits (the
@@ -987,6 +994,95 @@ fn burned_and_external_subtitle_deliveries_propagate_to_the_plan() {
     super::sidecar::reset();
 }
 
+/// The third delivery verdict: `Embedded` plans as `Embed` with NO delivery
+/// URL — the plan builds the endpoint from the item/media-source ids, exactly
+/// the fetch the optimistic `None` case makes, and installs the cues.
+#[test]
+fn embedded_subtitle_delivery_plans_the_embed_endpoint() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_subtitle_delivery_for_test(
+        &mut ps,
+        Some(crate::catalog::SubtitleDelivery::Embedded),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nEmbedded delivery cue\n";
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "an Embed delivery is fetchable at the built endpoint");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "no delivery URL rides an Embed plan: the endpoint is built from the ids"
+    );
+    assert!(installed_sidecar_script().contains("Embedded delivery cue"));
+    super::sidecar::reset();
+}
+
+/// `subtitle_item_id` edge spellings: a dashed upper-case GUID in the play
+/// URL resolves to its normalized form; a decimal ratingKey nobody minted in
+/// this process (and an empty one) resolves to nothing and the prepare
+/// declines `Unobtainable` before any fetch — never a `/Videos/{decimal}/…`
+/// guess.
+#[test]
+fn subtitle_item_id_dashed_upper_guid_and_unminted_decimal_decline() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nHello URI\n";
+
+    // Dashed, upper-case GUID segment in the URL.
+    let mut ps = embedded_sub_session(4, "srt");
+    crate::route::set_url(
+        &mut ps,
+        &format!(
+            "http://tv.local:8096/Videos/01234567-89AB-CDEF-0123-456789ABCDEF/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}&PlaySessionId=ps-1&ApiKey=tok"
+        ),
+    );
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_with(
+        &ps,
+        recording_fetch(calls.clone(), Some(srt.to_vec())),
+    );
+    assert_eq!(prepared, Ok(()), "a dashed upper-case GUID names the item");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the endpoint segment is the normalized (undashed, lower-case) GUID"
+    );
+    super::sidecar::reset();
+
+    // No item segment in the URL and a decimal key this process never minted:
+    // nothing resolves, so the plan declines before any fetch.
+    for rk in ["9876543210987654", ""] {
+        let mut ps = embedded_sub_session(4, "srt");
+        crate::route::set_url(
+            &mut ps,
+            &format!(
+                "http://tv.local:8096/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}&PlaySessionId=ps-1&ApiKey=tok"
+            ),
+        );
+        crate::route::set_cur_rk_for_test(&mut ps, rk);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let prepared = super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(calls.clone(), Some(srt.to_vec())),
+        );
+        assert_eq!(
+            prepared,
+            Err(super::uri_route::SubtitleDecline::Unobtainable),
+            "rk={rk:?} names no GUID: decline before the fetch"
+        );
+        assert!(calls.borrow().is_empty(), "no fetch without an item GUID (rk={rk:?})");
+        assert!(!super::sidecar::selected(), "nothing installed (rk={rk:?})");
+        super::sidecar::reset();
+    }
+}
+
 /// A bitmap track is planned by `cues::plan` but deliberately not carried by this
 /// lane today: it declines with its dedicated reason, without fetching, and the
 /// feed's demuxer-decoded bitmap path draws it instead.
@@ -1595,6 +1691,41 @@ fn explicit_list_duplicate_pid_still_declines_no_match() {
     );
 }
 
+/// The device's `pid:-1`-on-every-track shape on an EXPLICIT list: with the
+/// PID sanitized to "none stated", the forced map decides by descriptors and
+/// a distinct-descriptor pick maps and sends — where three literal `-1`
+/// PIDs used to decline `NoMatch` before descriptors were ever consulted.
+#[test]
+fn explicit_list_with_device_minus_one_pids_maps_by_descriptor() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"dts","channels":8,"language":"en","pid":-1},{"index":1,"codec":"ac3","channels":6,"language":"en","pid":-1},{"index":2,"codec":"aac","channels":2,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"dts","channels":8,"pid":-1},{"index":1,"codec":"ac3","channels":6,"pid":-1},{"index":2,"codec":"aac","channels":2,"pid":-1}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list, not fused");
+    assert!(
+        session.source_tracks().iter().all(|t| t.pid.is_none()),
+        "premise: pid:-1 read as none stated: {:?}",
+        session.source_tracks()
+    );
+    assert_eq!(session.tracks().len(), 3, "premise: the explicit list stands");
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 2, 100),
+        Ok(super::uri_route::AudioSwitchOutcome::Sent),
+        "distinct descriptors map without any PID identity"
+    );
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":2")),
+        "ordinal 2 (AAC) sends selectTrack index 2: {sent:?}"
+    );
+}
+
 /// Startup settle over fused lists: a pre-play pick of ordinal 1 (duplicate
 /// PIDs in `sourceInfo`, the shape that used to decline `NoMatch` and stop
 /// into the handoff) sends `selectTrack` index 1 through the glue's settle
@@ -1645,13 +1776,123 @@ fn fused_startup_pick_sends_select_by_ordinal_without_declining() {
     );
 }
 
-/// Hot switch through the pump's route claim over fused lists: a staged
-/// `NativeAudioReload` with the mailbox at ordinal 1 sends `selectTrack`
-/// index 1, speaks the switch-sent line and closes the claim `Prepared`
-/// (no further action claimable). The same claim with the mailbox unset
-/// (-1) sends nothing and declines nothing.
+/// A TRUE pre-play startup pick (the session has never been `Playing`):
+/// `begin` + the startup handshake armed, the device's event order
+/// (`audioInfo` single BEFORE `sourceInfo`), pick ordinal 1 staged. No
+/// `play` may leave before the glue's settle sends `selectTrack` AND the
+/// service confirms it with `trackSelected` — and no T8 speaks before that
+/// confirmation either.
 #[test]
-fn hot_switch_claim_sends_by_ordinal_over_fused_lists_and_ignores_unset_pick() {
+fn fused_preplay_pick_waits_for_select_confirmation_before_play() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun_with_resume(90_000_000_000, None, None);
+    session.require_startup_audio_settle();
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    assert_eq!(session.state(), SessionState::WindowReady, "premise: load sent");
+    let load = session.client_mut().transport().request_of("load");
+    session.client_mut().transport().queue(
+        load,
+        "load",
+        r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, never played");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    // Device order: the single-track audioInfo lands a poll BEFORE sourceInfo.
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    let before_log = eventlog_len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 12);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "waiting for sourceInfo");
+    assert_eq!(session.tracks().len(), 1, "premise: bare single report, not yet fused");
+    assert!(!session.tracks_follow_source(), "premise: nothing to fuse onto yet");
+    assert!(session.awaiting_startup_audio(), "premise: handshake still open");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "no play before the mapping can even run"
+    );
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1}]}],"mediaId":"m1"}}"#,
+    );
+    let outcome = pump(&mut ps, &mut session, &mut glue, 13);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the settle sends in place, no stop");
+    assert!(session.tracks_follow_source(), "the late sourceInfo fused the report");
+    assert_eq!(session.tracks().len(), 3, "premise: three source rows");
+    assert!(
+        session
+            .client_mut()
+            .transport()
+            .sent
+            .iter()
+            .any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "the startup settle sent selectTrack index 1"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "still no play: the sent selection has not been confirmed"
+    );
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    let tail = eventlog_tail_from(before_log);
+    assert!(!tail.contains("audio confirmed"), "no premature T8: {tail:?}");
+    assert!(!tail.contains("map declined"), "no map decline on the fused startup: {tail:?}");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 14);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "no play while the selection verification is in flight"
+    );
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 15);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "the ack alone does not release play"
+    );
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 16);
+    assert_eq!(session.selected_audio(), Some(1), "trackSelected confirmed the pre-play pick");
+    assert!(
+        session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "play follows select + confirmation, in that order"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a fused pre-play pick"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=1 want=ac3/2.0 got=ac3/2.0 via=trackselected"),
+        "T8 speaks once, on the confirmation: {tail:?}"
+    );
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+/// Hot switch through the pump's route claim over fused lists, twice in a
+/// row with NO control reset between the claims (the blocking review defect:
+/// the first claim used to finish `Prepared`, after which
+/// `claim_route_action()` returned `None` for the rest of the play). Each
+/// claim closes in place — `pending_route_start()` is `None` right after —
+/// sends its `selectTrack` by ordinal and speaks the switch-sent line. A
+/// different route action afterwards is still claimable (and rejected by the
+/// URI lane), an out-of-range pick declines in the closed vocabulary, and an
+/// unset mailbox (-1) closes quietly.
+#[test]
+fn hot_switch_claims_close_in_place_and_repeat_without_reset() {
     let _serial = nj_base::testlock::serial();
     reset_shared();
     let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
@@ -1690,15 +1931,108 @@ fn hot_switch_claim_sends_by_ordinal_over_fused_lists_and_ignores_unset_pick() {
         "no displaced pick rewrote the mailbox"
     );
     assert!(
-        crate::route::pending_route_start().is_some(),
-        "the claim settled Prepared"
+        crate::route::pending_route_start().is_none(),
+        "the claim closed in place: no Prepared start left pending"
+    );
+    // Land the first selection, then claim AGAIN with no control reset in
+    // between: under the defect this second claim was never serviced.
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 32);
+    assert_eq!(session.selected_audio(), Some(0), "the ack alone does not land it");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 33);
+    assert_eq!(session.selected_audio(), Some(1), "the first claimed switch landed");
+    SHARED.desired_audio_idx.store(2, Relaxed);
+    crate::route::request_user_route_intent(
+        &ps,
+        crate::route::UserRouteIntent::NativeAudioReload,
+    );
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 34);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the second claim is serviced in place");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":2")),
+        "the second claimed hot switch selects service index 2: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player audio switch sent"),
+        "the second switch-sent line: {tail:?}"
     );
     assert!(
-        crate::route::claim_route_action().is_none(),
-        "no further action is claimable while Prepared"
+        crate::route::pending_route_start().is_none(),
+        "the second claim also closed in place"
     );
-    // Same claim, mailbox unset: nothing sent, nothing declined.
-    crate::route::reset_player_control_for_test(&ps);
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 35);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 36);
+    assert_eq!(session.selected_audio(), Some(2), "the second claimed switch landed");
+    // A different route action is still claimable after the URI claims (and
+    // is rejected by this lane, settling straight back to Stable).
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+    crate::route::request_user_route_intent(&ps, crate::route::UserRouteIntent::Retranscode);
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 37);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the other claim is serviced too");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "a rejected route change sends no selectTrack: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: route change declined during TV-player play"),
+        "the rejection is spoken: {tail:?}"
+    );
+    assert!(
+        crate::route::pending_route_start().is_none(),
+        "the rejected claim left nothing pending"
+    );
+    // An out-of-range staged pick: declined in the existing closed sentence,
+    // nothing sent, claim still closed in place.
+    SHARED.desired_audio_idx.store(9, Relaxed);
+    crate::route::request_user_route_intent(
+        &ps,
+        crate::route::UserRouteIntent::NativeAudioReload,
+    );
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 38);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the out-of-range claim closes in place");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "an out-of-range pick sends no selectTrack: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player audio track mapping declined (no-match)"),
+        "the out-of-range decline is spoken, not discarded mutely: {tail:?}"
+    );
+    assert!(
+        crate::route::pending_route_start().is_none(),
+        "the declined claim left nothing pending"
+    );
+    // Mailbox unset (-1): nothing asked, nothing sent, nothing declined.
     SHARED.desired_audio_idx.store(-1, Relaxed);
     crate::route::request_user_route_intent(
         &ps,
@@ -1706,7 +2040,7 @@ fn hot_switch_claim_sends_by_ordinal_over_fused_lists_and_ignores_unset_pick() {
     );
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    let outcome = pump(&mut ps, &mut session, &mut glue, 32);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 39);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the unset claim closes quietly");
     let sent = &session.client_mut().transport().sent[before..];
     assert!(
@@ -1717,8 +2051,8 @@ fn hot_switch_claim_sends_by_ordinal_over_fused_lists_and_ignores_unset_pick() {
     assert!(!tail.contains("audio switch sent"), "no sent line: {tail:?}");
     assert!(!tail.contains("mapping declined"), "no spurious decline: {tail:?}");
     assert!(!tail.contains("map declined"), "no T6 decline: {tail:?}");
-    assert_eq!(session.selected_audio(), Some(0), "the unconfirmed first select still stands");
-    crate::route::reset_player_control_for_test(&ps);
+    assert_eq!(session.selected_audio(), Some(2), "the declined claims changed nothing");
+    assert!(crate::route::pending_route_start().is_none());
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
@@ -1890,9 +2224,11 @@ fn server_default_without_source_info_plays_on_audio_info_list() {
 
 /// A refused `select_audio` is not settled: busy (a selection for another
 /// track already in flight) declines with `NoMatch` and sends nothing,
-/// leaving the current selection untouched — while a same-descriptor
-/// refusal (T7 skipped, PID-disambiguated duplicates) stays the settled
-/// keep-current outcome.
+/// leaving the current selection untouched — while the same-descriptor
+/// skip on an explicit list (T7 skipped, PID-disambiguated duplicates)
+/// stays the settled keep-current outcome. On a fused list the
+/// same-descriptor row is SENT instead (see
+/// `fused_same_descriptor_switch_sends_by_ordinal_and_confirms`).
 #[test]
 fn refused_select_audio_declines_unless_same_descriptor() {
     let _serial = nj_base::testlock::serial();
@@ -1924,16 +2260,23 @@ fn refused_select_audio_declines_unless_same_descriptor() {
     assert_eq!(selects(&mut session), sent_before, "nothing sent for the refused switch");
     assert_eq!(session.selected_audio(), Some(0), "still on the previous track, unsettled");
 
-    // Same-descriptor (PID-disambiguated duplicates): settled keep-current.
+    // Same-descriptor on an EXPLICIT list (PID-disambiguated duplicates: the
+    // map is forced by PID, then the verified select skips): the settled
+    // keep-current outcome, nothing sent.
     let (mut ps2, mut dup, mut glue2) = playing_session(90_000_000_000);
     queue_tracks(
         &mut dup,
-        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"AAC","channels":2,"language":"en","pid":256},{"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
-        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en","pid":256},{"index":1,"codec":"AAC","channels":2,"language":"en","pid":257}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":2,"pid":256},{"index":1,"codec":"AAC","channels":2,"pid":257}],"mediaId":"m1"}}"#,
     );
     pump(&mut ps2, &mut dup, &mut glue2, 30);
+    assert!(!dup.tracks_follow_source(), "premise: explicit list, not fused");
     let before = dup.client_mut().transport().sent.len();
-    switch_audio_uri(&ps2, &mut dup, 1, 100).expect("same-descriptor skip settles");
+    assert_eq!(
+        switch_audio_uri(&ps2, &mut dup, 1, 100),
+        Ok(super::uri_route::AudioSwitchOutcome::Kept),
+        "same-descriptor skip settles as Kept on an explicit list"
+    );
     assert!(
         !dup.client_mut().transport().sent[before..]
             .iter()
@@ -1942,29 +2285,35 @@ fn refused_select_audio_declines_unless_same_descriptor() {
     );
 }
 
-/// Duplicate descriptors on a FUSED list (single-track `audioInfo` expanded
-/// onto the `sourceInfo` rows): neither duplicate declines. The ordinal the
-/// service already reports as selected settles Ok with nothing sent, and the
-/// other duplicate settles the same way — its descriptor is the current
-/// track's, so the verified select path skips it (T7 `same-descriptor`) and
-/// keeping the current track is the settled outcome.
+/// The device's real file shape (webOS 25 capture): `dts 8ch pid:-1` plus
+/// two `ac3 2ch pid:-1` tracks, single-track `audioInfo`. On the FUSED list
+/// the ordinal the service already plays settles `Kept` with nothing sent,
+/// and switching between the two identical-descriptor AC3 rows SENDS the
+/// row index — the row index is the identity on a fused list and
+/// `trackSelected` confirms that exact index, so the same-descriptor veto
+/// (an explicit-list rule) does not apply. Each switch lands only on its
+/// `trackSelected`; no handoff anywhere.
 #[test]
-fn duplicate_descriptors_on_fused_list_settle_without_sending() {
+fn fused_same_descriptor_switch_sends_by_ordinal_and_confirms() {
     let _serial = nj_base::testlock::serial();
     reset_shared();
     let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
     queue_tracks(
         &mut session,
-        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"AAC","channels":2,"language":"en"},{"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1}]}}"#,
         r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
     );
     pump(&mut ps, &mut session, &mut glue, 30);
-    assert_eq!(session.tracks().len(), 2, "premise: expanded onto the duplicate rows");
+    assert_eq!(session.tracks().len(), 3, "premise: expanded onto the source rows");
     assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert!(session.tracks().iter().all(|t| t.pid.is_none()), "premise: pid:-1 sanitized");
     assert!(session.tracks()[0].selected);
     let before = session.client_mut().transport().sent.len();
-    switch_audio_uri(&ps, &mut session, 0, 100)
-        .expect("already-selected ordinal, duplicates or not");
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 0, 100),
+        Ok(super::uri_route::AudioSwitchOutcome::Kept),
+        "already-selected ordinal, duplicates or not"
+    );
     assert!(
         !session.client_mut().transport().sent[before..]
             .iter()
@@ -1972,24 +2321,139 @@ fn duplicate_descriptors_on_fused_list_settle_without_sending() {
         "nothing sent for the already-selected ordinal"
     );
     let attempt = session.attempt();
+    let sub = session.client_mut().transport().request_of("subscribe");
+    // DTS (0) -> AC3 #1 (1): descriptors differ, the ordinary fused switch.
     let before_log = eventlog_len();
     let before = session.client_mut().transport().sent.len();
-    switch_audio_uri(&ps, &mut session, 1, 100)
-        .expect("the other duplicate settles as same-descriptor keep-current");
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 1, 101),
+        Ok(super::uri_route::AudioSwitchOutcome::Sent),
+        "ordinal 1 is sent"
+    );
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "ordinal 1 sends selectTrack index 1: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select sent kind=audio index=1")),
+        "T7 sent for ordinal 1: {tail:?}"
+    );
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 103);
+    assert_eq!(session.selected_audio(), Some(1), "trackSelected landed AC3 #1");
+    // AC3 #1 (1) -> AC3 #2 (2): SAME descriptor. On the fused list this sends
+    // index 2 and confirms by the attributed index — the switch the device
+    // file always needed and the same-descriptor veto used to swallow.
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 2, 104),
+        Ok(super::uri_route::AudioSwitchOutcome::Sent),
+        "the same-descriptor fused row is sent, not skipped"
+    );
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":2")),
+        "ordinal 2 sends selectTrack index 2 despite the identical descriptor: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select sent kind=audio index=2")),
+        "T7 sent for ordinal 2: {tail:?}"
+    );
+    assert!(
+        !tail.contains("select skipped"),
+        "no same-descriptor skip on the fused list: {tail:?}"
+    );
+    assert!(!tail.contains("map declined"), "no map decline over the fused list: {tail:?}");
+    assert_eq!(session.selected_audio(), Some(1), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 105);
+    let before_log = eventlog_len();
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 106);
+    assert_eq!(session.selected_audio(), Some(2), "trackSelected landed AC3 #2 by index");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=2 want=ac3/2.0 got=ac3/2.0 via=trackselected"),
+        "T8 confirmed AC3 #2 by its index: {tail:?}"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff anywhere in the same-descriptor fused switches"
+    );
+}
+
+/// The typed `select_audio` answer, at the switch level: track 0 (DTS) is
+/// playing, track 1 (AC3) is in flight (`pending_select`), and the pick
+/// asks for track 2 (DTS again — the current track's descriptor). It must
+/// DECLINE `NoMatch`, never settle Ok as a same-descriptor keep-current:
+/// the pending AC3 selection is what lands next, and the pick-2 claim must
+/// not be read as the track now playing.
+#[test]
+fn busy_pending_selection_declines_same_descriptor_pick_instead_of_settling() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"DTS:X","channels":8,"language":"en","pid":-1},{"codec":"AC3","channels":6,"language":"en","pid":-1},{"codec":"DTS:X","channels":8,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.selected_audio(), Some(0), "premise: DTS playing");
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 1, 100),
+        Ok(super::uri_route::AudioSwitchOutcome::Sent),
+        "premise: the AC3 selection is in flight"
+    );
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 2, 101),
+        Err(TrackMapError::NoMatch),
+        "busy behind the AC3 flight declines, same descriptor or not"
+    );
     assert!(
         !session.client_mut().transport().sent[before..]
             .iter()
             .any(|(_, m, _)| m == "selectTrack"),
-        "a same-descriptor switch sends nothing"
+        "the declined pick sent nothing"
     );
-    let tail = eventlog_tail_from(before_log);
-    assert!(
-        tail.contains(&format!(
-            "uri#{attempt}: select skipped kind=audio index=1 reason=same-descriptor"
-        )),
-        "T7 skipped names the settlement: {tail:?}"
-    );
-    assert!(!tail.contains("map declined"), "no map decline over the fused list: {tail:?}");
+    assert_eq!(session.selected_audio(), Some(0), "still settling, nothing declared landed");
+    // The in-flight AC3 selection is what lands — not the declined DTS pick.
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 103);
+    assert_eq!(session.selected_audio(), Some(1), "the pending AC3 landed, not the DTS pick");
 }
 
 /// The startup decline used to repeat every poll until the release settled
@@ -2228,6 +2692,40 @@ fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
     // And the production pump agrees the install landed: no prep, no handoff, still live.
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the pump leaves the switched play alone");
+    super::sidecar::reset();
+}
+
+/// The production shape of the same hot switch: `cur_rk` is the DECIMAL
+/// ratingKey (as on the device) while the play URL names the GUID — the
+/// reinstall must fetch the GUID endpoint, never `/Videos/{decimal}/…`.
+#[test]
+fn embedded_hot_switch_with_decimal_rating_key_fetches_the_guid_endpoint() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    let rk = crate::jf::ids::rating_key(SUB_ITEM);
+    crate::route::set_cur_rk_for_test(&mut ps, &rk);
+    assert_eq!(crate::route::cur_rk(&ps), rk, "premise: the decimal key is installed");
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo decimal rk\n";
+    super::uri_route::check_embedded_hot_switch_with(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the hot-switch fetch rides the URL GUID, never the decimal cur_rk"
+    );
+    assert_eq!(super::sidecar::selected_stream_id(), Some(5), "B is the installed selection");
+    assert!(installed_sidecar_script().contains("Bravo decimal rk"));
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
     super::sidecar::reset();
 }
 
