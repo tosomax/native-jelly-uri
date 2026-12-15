@@ -51,6 +51,12 @@ struct FakeMedia {
     released_sessions: Vec<u64>,
     next_session: u64,
     fail_seek: bool,
+    /// Refuse every native-text `selectTrack` on the spot (synchronous).
+    fail_native_text: bool,
+    /// Refuse every `setSubtitleEnable` on the spot (synchronous).
+    fail_subtitle_enable: bool,
+    /// How many native-text commands were refused by the two flags above.
+    native_text_calls: Cell<u32>,
     log: Option<Log>,
     /// Release only after this many transport polls since close (0 = immediate).
     release_after_polls: u32,
@@ -91,6 +97,13 @@ impl UriMedia for FakeMedia {
         payload: &str,
     ) -> Result<(), TransportError> {
         if self.fail_seek && method == "seek" {
+            return Err(TransportError::Gone);
+        }
+        if (self.fail_native_text && method == "selectTrack")
+            || (self.fail_subtitle_enable && method == "setSubtitleEnable")
+        {
+            self.native_text_calls
+                .set(self.native_text_calls.get().saturating_add(1));
             return Err(TransportError::Gone);
         }
         self.note(&format!("call:{method}"));
@@ -862,6 +875,52 @@ fn pump_until_text_installed(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     false
+}
+
+/// The stated-empty `sourceInfo` (the measured PGS shape): seen, with no
+/// subtitle track the pipeline exposes — the pump's fallback cue.
+const SOURCE_INFO_EMPTY_SUBS: &str = r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"duration":90000,"numAudioTracks":1,"audioTrackInfo":[{"index":0,"codec":"AAC","channels":2,"language":"en","pid":257}],"numSubtitleTracks":0,"subtitleTrackInfo":""}],"mediaId":"m1"}}"#;
+
+/// The captured native-text `sourceInfo` (file `04a78e19…`): the same audio
+/// list the mapping reads, plus four TEXT tracks the pipeline can draw.
+const SOURCE_INFO_NATIVE_TEXTS: &str = r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"duration":90000,"numAudioTracks":2,"audioTrackInfo":[{"codec":"dts","channels":6,"language":"en","pid":257},{"codec":"ac3","channels":6,"language":"it","pid":258}],"numSubtitleTracks":4,"subtitleTrackInfo":[{"trackNum":0,"language":"en","type":"text","periodStart":0,"languageName":"English"},{"trackNum":1,"language":"en","type":"text","periodStart":0,"languageName":"English"},{"trackNum":2,"language":"it","type":"text","periodStart":0,"languageName":"Italian"},{"trackNum":3,"language":"it","type":"text","periodStart":0,"languageName":"Italian"}]}],"mediaId":"m1"}}"#;
+
+/// Land a `sourceInfo` message on the session (through its own poll, so the
+/// seen flag and the track lists are the session's when the glue next runs,
+/// exactly as on a pump frame).
+fn queue_source_info(session: &mut TestSession, payload: &str, now: u64) {
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(sub, "subscribe", payload);
+    let _ = session.poll(now, &mt());
+}
+
+fn queue_empty_source_info(session: &mut TestSession, now: u64) {
+    queue_source_info(session, SOURCE_INFO_EMPTY_SUBS, now);
+}
+
+/// Settle an embedded TEXT pick whose track the pipeline does not expose:
+/// land the stated-empty `sourceInfo`, then run the pump's own hot-switch
+/// decision over the injected fetch (the fallback worker starts there).
+fn start_text_fallback_via_pump<F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
+    ps: &crate::route::PlaybackSession,
+    session: &mut TestSession,
+    glue: &mut UriGlue,
+    now: u64,
+    fetch: F,
+) {
+    queue_empty_source_info(session, now);
+    super::uri_route::check_embedded_hot_switch_seamed(ps, session, glue, now + 1, fetch, || true);
+}
+
+/// How many sent calls named `method` (and optionally containing `needle`).
+fn sent_count(session: &mut TestSession, method: &str, needle: &str) -> usize {
+    session
+        .client_mut()
+        .transport()
+        .sent
+        .iter()
+        .filter(|(_, m, p)| m == method && p.contains(needle))
+        .count()
 }
 
 fn installed_sidecar_script() -> String {
@@ -3255,6 +3314,9 @@ fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo hot switch\n";
+    // The pipeline exposes no text tracks here: the pump's decision after
+    // `sourceInfo` is the overlay fallback, started by this very check.
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
@@ -3302,6 +3364,7 @@ fn embedded_hot_switch_with_decimal_rating_key_fetches_the_guid_endpoint() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo decimal rk\n";
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
@@ -3338,6 +3401,7 @@ fn embedded_hot_switch_failure_hands_off() {
     let before = eventlog_len();
 
     let calls = Arc::new(Mutex::new(Vec::new()));
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
@@ -3551,6 +3615,7 @@ fn pgs_to_text_fetch_failure_stops_the_source_immediately() {
     crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
     super::sidecar::deselect();
     let calls = Arc::new(Mutex::new(Vec::new()));
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_seamed(
         &ps,
         &mut session,
@@ -3946,11 +4011,12 @@ fn superseded_pgs_worker_never_installs() {
 }
 
 
-/// Pre-play embedded TEXT is async like PGS: prepare returns `Ok` while its
-/// fetch is gated in flight (the frame thread never waits on the server
-/// extraction — the freeze this fixes), pump frames run freely meanwhile,
-/// and the pump installs the worker's decoded file when released. Covered
-/// for SRT (converted) and ASS (retained authored).
+/// Pre-play embedded TEXT defers its transport to the pump: prepare returns
+/// `Ok` having started nothing (the native-vs-fetch decision needs
+/// `sourceInfo` first), pump frames run freely meanwhile, and only once the
+/// pipeline answers with no exposed text track does the pump start the
+/// gated worker fetch — whose decoded file it then installs when released.
+/// Covered for SRT (converted) and ASS (retained authored).
 #[test]
 fn preplay_text_fetch_installs_from_the_worker() {
     let _serial = nj_base::testlock::serial();
@@ -3974,20 +4040,35 @@ fn preplay_text_fetch_installs_from_the_worker() {
             || true,
         ),
         Ok(()),
-        "pre-play starts the worker and returns without waiting on it"
+        "pre-play defers the text transport and returns without waiting on it"
     );
-    assert!(super::uri::text_fetch::has_pending(), "the fetch is in flight");
+    assert!(
+        !super::uri::text_fetch::has_pending(),
+        "no worker starts at prepare: the decision waits for sourceInfo"
+    );
     assert_eq!(
         super::sidecar::selected_stream_id(),
         None,
         "nothing installs on the prepare frame"
     );
-    // Pump frames complete while the fetch is gated — the frame thread is
-    // never parked in the HTTP fetch — and start no second fetch.
+    // Pump frames complete while undecided — the frame thread is never
+    // parked in an HTTP fetch, and no fetch is started on a guess.
     for now in 100..110_u64 {
         let outcome = pump(&mut ps, &mut session, &mut glue, now);
         assert!(matches!(outcome, UriPumpOutcome::Live), "frames run during the flight");
     }
+    assert!(!super::uri::text_fetch::has_pending(), "still undecided: no fetch started");
+    assert!(calls.lock().unwrap().is_empty(), "Jellyfin was not asked yet");
+    // `sourceInfo` answers with no exposed text tracks: the pump's decision
+    // starts the fallback worker fetch (gated) exactly once.
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), calls.clone(), srt.to_vec()),
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fallback fetch is in flight");
     for _ in 0..300_u64 {
         if !calls.lock().unwrap().is_empty() {
             break;
@@ -4031,6 +4112,17 @@ fn preplay_text_fetch_installs_from_the_worker() {
         ),
         Ok(())
     );
+    assert!(
+        !super::uri::text_fetch::has_pending(),
+        "the ASS transport is deferred like the SRT one"
+    );
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), calls.clone(), ass.to_vec()),
+    );
     assert!(super::uri::text_fetch::has_pending(), "the ASS fetch is in flight");
     assert_ne!(super::sidecar::selected_stream_id(), Some(3), "nothing installed yet");
     release.store(true, Relaxed);
@@ -4067,9 +4159,19 @@ fn preplay_text_fetch_failure_hands_off_once_at_the_current_position() {
             || true,
         ),
         Ok(()),
-        "the failure surfaces from the worker, not at prepare"
+        "prepare starts nothing for a text plan"
     );
-    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(!super::uri::text_fetch::has_pending(), "the decision is deferred to the pump");
+    // The pipeline exposes no text track: the pump starts the (failing)
+    // fallback fetch, whose failure surfaces from the worker, not at prepare.
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), None),
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 110);
     for step in 0..300_u64 {
         if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
             break;
@@ -4100,10 +4202,11 @@ fn preplay_text_fetch_failure_hands_off_once_at_the_current_position() {
     );
 }
 
-/// Every abandonment of the pick cancels a gated pre-play text fetch, and
-/// its late result never installs: Off mid-flight (through the pump), a
-/// failed URI start, URI teardown (`take_reporter`), `reset_subtitle` and
-/// `reset_session`.
+/// Every abandonment of the pick cancels a gated fallback text fetch
+/// (started by the pump's decision once `sourceInfo` exposed no native
+/// track), and its late result never installs: Off mid-flight (through the
+/// pump), a failed URI start, URI teardown (`take_reporter`),
+/// `reset_subtitle` and `reset_session`.
 #[test]
 fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
     let _serial = nj_base::testlock::serial();
@@ -4127,7 +4230,18 @@ fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
         ),
         Ok(())
     );
-    assert!(super::uri::text_fetch::has_pending(), "premise: gated fetch in flight");
+    assert!(
+        !super::uri::text_fetch::has_pending(),
+        "premise: prepare deferred the transport to the pump"
+    );
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated fallback flight in flight");
     crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
     let outcome = pump(&mut ps, &mut session, &mut glue, 200);
     assert!(matches!(outcome, UriPumpOutcome::Live), "Off during the flight keeps the play");
@@ -4139,18 +4253,22 @@ fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
     assert_ne!(super::sidecar::selected_stream_id(), Some(5), "the late result never installs");
     assert_eq!(session.state(), SessionState::Playing);
 
-    // A failed start after prepare frees the flight.
+    // A failed start after the fallback flight began frees the flight.
     reset_shared();
     super::sidecar::reset();
-    let ps = embedded_sub_session(4, "srt"); // sid 5
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt"); // sid 5
     let release = Arc::new(AtomicBool::new(false));
-    assert_eq!(
-        super::uri_route::prepare_uri_subtitles_async(
-            &ps,
-            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
-            || true,
-        ),
-        Ok(())
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
     );
     assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
     let mut pa = PlayerAdapter::new(mt());
@@ -4162,14 +4280,19 @@ fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
     release.store(true, Relaxed);
 
     // reset_subtitle frees the flight.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
     let release = Arc::new(AtomicBool::new(false));
-    assert_eq!(
-        super::uri_route::prepare_uri_subtitles_async(
-            &ps,
-            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
-            || true,
-        ),
-        Ok(())
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
     );
     assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
     super::reset_subtitle();
@@ -4177,14 +4300,19 @@ fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
     release.store(true, Relaxed);
 
     // reset_session frees the flight.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
     let release = Arc::new(AtomicBool::new(false));
-    assert_eq!(
-        super::uri_route::prepare_uri_subtitles_async(
-            &ps,
-            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
-            || true,
-        ),
-        Ok(())
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
     );
     assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
     SHARED.reset_session();
@@ -4194,20 +4322,19 @@ fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
     // Teardown frees the flight.
     reset_shared();
     super::sidecar::reset();
-    let (mut ps, _session, mut glue) = playing_session(90_000_000_000);
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
     crate::route::set_url(
         &mut ps,
         &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
     );
     crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
     let release = Arc::new(AtomicBool::new(false));
-    assert_eq!(
-        super::uri_route::prepare_uri_subtitles_async(
-            &ps,
-            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
-            || true,
-        ),
-        Ok(())
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
     );
     assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
     let _ = super::uri_route::take_reporter(&mut glue);
@@ -4233,6 +4360,7 @@ fn text_hot_switch_is_async_and_never_refetches_while_pending() {
     let release = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo async switch\n".to_vec();
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_seamed(
         &ps,
         &mut session,
@@ -4300,6 +4428,7 @@ fn superseded_text_worker_never_installs() {
     let release = Arc::new(AtomicBool::new(false));
     let gated_calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo superseded\n".to_vec();
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_seamed(
         &ps,
         &mut session,
@@ -4368,10 +4497,21 @@ fn sidecar_pick_during_text_flight_never_installs_the_text() {
     assert_eq!(
         super::uri_route::prepare_uri_subtitles_async(
             &ps,
-            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
             || true,
         ),
         Ok(())
+    );
+    assert!(
+        !super::uri::text_fetch::has_pending(),
+        "premise: prepare deferred the transport to the pump"
+    );
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        150,
+        gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
     );
     assert!(super::uri::text_fetch::has_pending(), "premise: gated text fetch in flight");
 
@@ -4428,7 +4568,18 @@ fn preplay_text_decode_failure_hands_off_once() {
         Ok(()),
         "the decode failure surfaces from the worker, not at prepare"
     );
-    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(!super::uri::text_fetch::has_pending(), "prepare deferred the transport");
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(
+            Arc::new(Mutex::new(Vec::new())),
+            Some(b"<html><body>not a subtitle</body></html>".to_vec()),
+        ),
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 110);
     for step in 0..300_u64 {
         if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
             break;
@@ -4470,6 +4621,7 @@ fn pgs_pick_supersedes_a_pending_text_fetch() {
     let release = Arc::new(AtomicBool::new(false));
     let gated_calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo superseded by PGS\n".to_vec();
+    queue_empty_source_info(&mut session, 99);
     super::uri_route::check_embedded_hot_switch_seamed(
         &ps,
         &mut session,
@@ -5329,4 +5481,854 @@ fn snapshot_count_mismatch_declines_without_sending() {
         tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=count-mismatch")),
         "the T6 decline speaks with the snapshot count: {tail:?}"
     );
+}
+
+// ---- Native (TV pipeline) text subtitles ----
+
+/// Pick an embedded TEXT track the way the menu commit does — route commit
+/// (which sets `desired_sub_idx` to the render ordinal), the pick's frozen
+/// facts restored, the sidecar renderer deselected — with a stated language.
+fn set_native_text_pick(
+    ps: &mut crate::route::PlaybackSession,
+    render_ordinal: i32,
+    sid: i64,
+    index: i64,
+    codec: &str,
+    lang: &str,
+) {
+    crate::route::commit_subtitle_selection(ps, render_ordinal, sid, true);
+    crate::route::set_carried_subtitle(
+        ps,
+        crate::route::CarriedSubtitle {
+            sid,
+            index,
+            codec: codec.to_string(),
+            lang: lang.to_string(),
+        },
+    );
+    super::sidecar::deselect();
+    assert_eq!(
+        crate::player::desired_sub_idx(),
+        render_ordinal,
+        "premise: the render ordinal under test is staged"
+    );
+}
+
+/// Queue a `sourceInfo` message for the next pump frame (no direct poll:
+/// the production pump path under test must land it itself).
+fn queue_source_info_for_pump(session: &mut TestSession, payload: &str) {
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(sub, "subscribe", payload);
+}
+
+/// The owner's device case, pre-play: a valid embedded TEXT plan starts no
+/// Jellyfin fetch at prepare; once `sourceInfo` answers (the captured
+/// four-text-track shape, Italian at render ordinal / `trackNum` 2), the
+/// pump sends `selectTrack text index=2` then `setSubtitleEnable true`
+/// exactly once, no fetch ever runs, the play never stops, and a second
+/// poll resends nothing.
+#[test]
+fn native_text_preplay_never_fetches_and_selects_once() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nNative never fetched\n".to_vec();
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(calls.clone(), Some(srt)),
+            || true,
+        ),
+        Ok(()),
+        "the valid text plan clears prepare"
+    );
+    assert!(!super::uri::text_fetch::has_pending(), "prepare starts no text worker");
+    assert!(calls.lock().unwrap().is_empty(), "Jellyfin is not asked at prepare");
+
+    // Before `sourceInfo` answers the pump waits: no fetch, no command.
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", ""), 0);
+    assert!(calls.lock().unwrap().is_empty(), "no fetch on a guess");
+
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the play continues natively");
+    assert!(session.source_info_seen(), "premise: sourceInfo landed");
+    assert_eq!(session.native_text_track_count(), 4);
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1);
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    let sent = session.client_mut().transport().sent.clone();
+    let select_at = sent.iter().position(|(_, m, _)| m == "selectTrack").unwrap();
+    let enable_at = sent.iter().position(|(_, m, _)| m == "setSubtitleEnable").unwrap();
+    assert!(select_at < enable_at, "the measured order: select, then enable: {sent:?}");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select sent kind=text index=2")),
+        "T7 speaks kind=text: {tail:?}"
+    );
+    assert!(
+        tail.contains("player: TV-player native text subtitle selected index=2"),
+        "one moderate player line at activation: {tail:?}"
+    );
+
+    // A second poll resends nothing, starts no fetch, stops nothing: the
+    // pipeline draws the track and the app overlay stays deselected. (Had
+    // the fallback started instead, its production fetch against the unset
+    // test server would have failed into a handoff by now.)
+    let outcome = pump(&mut ps, &mut session, &mut glue, 102);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let outcome = pump(&mut ps, &mut session, &mut glue, 103);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    assert!(calls.lock().unwrap().is_empty(), "Jellyfin was never asked for this track");
+    assert!(!super::uri::text_fetch::has_pending());
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no overlay shadows the native track");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff, no stop"
+    );
+    super::sidecar::reset();
+}
+
+/// The native hot-switch sequence: Off -> Italian (select+enable once),
+/// Italian -> English (select + enable again: every switch re-enables, so
+/// it never depends on the pipeline retracking under a standing enable),
+/// -> Italian ordinal 3 (select + enable again), -> Off
+/// (`setSubtitleEnable false` once, measured to hide the drawn track),
+/// and nothing is resent per frame.
+#[test]
+fn native_text_hot_switch_sequence_and_off() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", ""), 0, "Off sends nothing");
+
+    // Off -> Italian ordinal 2.
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 110), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 111), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1, "not per frame");
+
+    // Italian -> English ordinal 0: select + enable again (idempotent).
+    set_native_text_pick(&mut ps, 0, 7, 3, "srt", "eng");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 112), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":0"), 1);
+    assert_eq!(
+        sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"),
+        2,
+        "every native switch re-enables, on top of the select"
+    );
+
+    // English -> Italian ordinal 3: select + enable again.
+    set_native_text_pick(&mut ps, 3, 10, 6, "ass", "ita");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 113), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":3"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 3);
+
+    // -> Off: one disable, then silence.
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 114), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"), 1);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 115), UriPumpOutcome::Live));
+    assert_eq!(
+        sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"),
+        1,
+        "the disable is sent once"
+    );
+    assert!(!super::uri::text_fetch::has_pending(), "no fetch ran anywhere in the sequence");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "the play never stopped"
+    );
+    super::sidecar::reset();
+}
+
+/// Native text <-> PGS <-> sidecar transitions: leaving native always hides
+/// it first (`enable:false`, once), the other source then owns the screen,
+/// and coming back re-selects + re-enables without any Jellyfin text fetch.
+#[test]
+fn native_text_to_pgs_and_sidecar_and_back() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+
+    // Native -> PGS: disable first (once), then the usual PGS worker path.
+    set_native_text_pick(&mut ps, 1, 11, 4, "pgs", "eng");
+    let pgs_calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        110,
+        recording_fetch_arc(pgs_calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert_eq!(
+        sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"),
+        1,
+        "the native track is hidden before the PGS fetch starts"
+    );
+    assert!(
+        pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 11), 111),
+        "the PGS pick installs as before"
+    );
+    assert_eq!(pgs_calls.lock().unwrap().len(), 1, "the PGS stream fetched exactly once");
+
+    // PGS -> native Italian: the bitmap source stops, select+enable go out.
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 120), UriPumpOutcome::Live));
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(4, 11)), "the PGS source stopped");
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 2);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 2);
+
+    // Native -> sidecar: hidden once, the sidecar selection stands.
+    crate::route::commit_subtitle_selection(&mut ps, -1, 12, false);
+    super::sidecar::select_without_fetch_for_test(12);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 121), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"), 2);
+    assert_eq!(super::sidecar::selected_stream_id(), Some(12));
+
+    // Sidecar -> native English (ordinal 1): sidecar deselected, select+enable.
+    set_native_text_pick(&mut ps, 1, 8, 4, "srt", "eng");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 122), UriPumpOutcome::Live));
+    assert_eq!(super::sidecar::selected_stream_id(), None, "the sidecar pick gave way");
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":1"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 3);
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no transition ever stopped the play"
+    );
+    super::sidecar::reset();
+}
+
+/// The stated-empty `sourceInfo` (the TV exposes no text tracks): the
+/// pump's decision starts the existing bounded fetch and the app renderer
+/// draws the track — no native command is ever sent.
+#[test]
+fn native_fallback_when_tv_exposes_no_text_tracks() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nFallback cue\n".to_vec();
+    start_text_fallback_via_pump(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(calls.clone(), Some(srt)),
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fallback worker started");
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110),
+        "the overlay installs the fallback track"
+    );
+    assert!(installed_sidecar_script().contains("Fallback cue"));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0, "no wrong native select");
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", ""), 0);
+    assert_eq!(calls.lock().unwrap().len(), 1, "fetched exactly once, by the pump's decision");
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
+}
+
+/// An uncertain mapping never guesses a native track: a language that does
+/// not match the `trackNum` the ordinal names, and an ordinal the TV does
+/// not list at all, both fall back to the fetch with no select sent.
+#[test]
+fn native_fallback_when_the_mapping_is_uncertain() {
+    let _serial = nj_base::testlock::serial();
+    // Language mismatch: ordinal 2 is the Italian track, the pick is English.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "eng");
+    queue_source_info(&mut session, SOURCE_INFO_NATIVE_TEXTS, 99);
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nMismatch fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the mismatch fell back to the fetch");
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0, "no wrong select sent");
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", ""), 0);
+    super::sidecar::reset();
+
+    // No such trackNum: ordinal 9 is not among the TV's 0..3.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 9, 9, 5, "srt", "ita");
+    queue_source_info(&mut session, SOURCE_INFO_NATIVE_TEXTS, 99);
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nMissing fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the missing track fell back to the fetch");
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0);
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
+}
+
+/// A synchronously refused native command falls back to the overlay once —
+/// the pick is marked refused, so no later frame retries the command (no
+/// loop, no spam), and the play never hands off.
+#[test]
+fn native_sync_refusal_falls_back_once_without_looping() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    session.client_mut().transport().fail_native_text = true;
+    queue_source_info(&mut session, SOURCE_INFO_NATIVE_TEXTS, 99);
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nRefused select fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert_eq!(
+        session.client_mut().transport().native_text_calls.get(),
+        1,
+        "the select was attempted once (the enable is never attempted after it)"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the overlay fallback started");
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110),
+        "the fallback installs"
+    );
+    for now in 200..210_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(
+        session.client_mut().transport().native_text_calls.get(),
+        1,
+        "never retried per frame"
+    );
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "a refused native command never hands off"
+    );
+    super::sidecar::reset();
+
+    // The enable refused instead (select sent): same one-shot fallback.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    session.client_mut().transport().fail_subtitle_enable = true;
+    queue_source_info(&mut session, SOURCE_INFO_NATIVE_TEXTS, 99);
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nRefused enable fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1, "the select went out");
+    assert_eq!(
+        session.client_mut().transport().native_text_calls.get(),
+        2,
+        "the enable was attempted once, plus the cleanup disable after it failed"
+    );
+    assert!(
+        super::uri::text_fetch::has_pending(),
+        "the overlay fallback started in the same frame, no enabled state left"
+    );
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    for now in 200..210_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(session.client_mut().transport().native_text_calls.get(), 2, "never retried");
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
+}
+
+/// A native command refused BY REPLY (the measured service shape for a bad
+/// call) latches instead of failing the play: the glue marks the pick
+/// refused, hides the half-enabled track, and the overlay fallback installs
+/// — no handoff, no retry. (An enable refusal speaks no T7: it is not a
+/// selectTrack outcome; the select-refusal twin below does.)
+#[test]
+fn native_async_refusal_falls_back_without_handoff() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    let before_log = eventlog_len();
+
+    // The service refuses the enable by reply.
+    let enable = session.client_mut().transport().request_of("setSubtitleEnable");
+    session.client_mut().transport().queue(
+        enable,
+        "setSubtitleEnable",
+        r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"refused"}}"#,
+    );
+    let _ = session.poll(101, &mt());
+    assert_eq!(session.state(), SessionState::Playing, "the refusal is not fatal");
+
+    // The glue answers the latch with the overlay fallback in the same frame.
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nAsync refused fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        102,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert_eq!(
+        sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"),
+        1,
+        "the half-enabled native track is hidden before the overlay takes over"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("player: TV-player native text subtitle refused"),
+        "the glue speaks the refusal once: {tail:?}"
+    );
+    assert!(
+        !tail.contains("select refused kind=text"),
+        "an enable refusal is not mislabelled as a select refusal: {tail:?}"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fallback fetch started");
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    for now in 200..210_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1, "never retried");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a refused text command"
+    );
+    super::sidecar::reset();
+}
+
+/// A `sourceInfo` that never arrives must not strand the subtitle: the
+/// pump waits undecided (no fetch), then the bounded wait expires into the
+/// fallback fetch — whose failure is the one ordinary handoff.
+#[test]
+fn native_decision_times_out_into_the_fallback_fetch() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert!(!super::uri::text_fetch::has_pending(), "undecided: waiting for sourceInfo");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100 + 9_999), UriPumpOutcome::Live));
+    assert!(!super::uri::text_fetch::has_pending(), "still inside the bounded wait");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100 + 10_000), UriPumpOutcome::Live));
+    assert!(
+        super::uri::text_fetch::has_pending(),
+        "the bounded wait expired into the fallback fetch (production fetch: unset server)"
+    );
+    // That fetch fails (no server in this rig): the one handoff, as always.
+    let mut outcome = UriPumpOutcome::Live;
+    for step in 0..300_u64 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 10_200 + step);
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+    }
+    assert!(
+        matches!(outcome, UriPumpOutcome::HandedOff { reason: RuntimeReason::SubtitleUnobtainable, .. }),
+        "the timed-out fallback failure hands off once"
+    );
+    super::sidecar::reset();
+}
+
+/// Activation is gated on `Playing` — the only state in which the device
+/// pair (`selectTrack text` + `setSubtitleEnable true`) was measured to
+/// draw: with `sourceInfo` already answered in `Loaded` (before any play
+/// was even sent) the pump sends nothing and starts no fetch; once the
+/// play reaches `Playing`, select+enable go out exactly once, in order.
+#[test]
+fn native_activation_waits_for_playing() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    let mut session = begun(90_000_000_000, None);
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    assert_eq!(session.state(), SessionState::WindowReady, "premise: load sent");
+    let load = session.client_mut().transport().request_of("load");
+    session
+        .client_mut()
+        .transport()
+        .queue(load, "load", r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#);
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, not playing");
+
+    // `sourceInfo` answers now — before `audioInfo`, before play, before
+    // playing: still nothing is sent and no fetch starts.
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 12), UriPumpOutcome::Live));
+    assert!(session.source_info_seen(), "premise: sourceInfo landed in Loaded");
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0, "no select before Playing");
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", ""), 0);
+    assert!(!super::uri::text_fetch::has_pending(), "no fetch on the wait either");
+
+    // `audioInfo`, then the play send (`PlaySent`): still gated.
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 13);
+    pump(&mut ps, &mut session, &mut glue, 14);
+    assert_eq!(session.state(), SessionState::PlaySent, "premise: play sent, not yet playing");
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0, "PlaySent is not enough");
+
+    // `playing` lands: this very frame activates natively, once, in order.
+    let play = session.client_mut().transport().request_of("play");
+    session
+        .client_mut()
+        .transport()
+        .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 15), UriPumpOutcome::Live));
+    assert_eq!(session.state(), SessionState::Playing);
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    let sent = session.client_mut().transport().sent.clone();
+    let select_at = sent.iter().position(|(_, m, _)| m == "selectTrack").unwrap();
+    let enable_at = sent.iter().position(|(_, m, _)| m == "setSubtitleEnable").unwrap();
+    assert!(select_at < enable_at, "select, then enable: {sent:?}");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 16), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1, "once only");
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+    assert!(!super::uri::text_fetch::has_pending(), "the native path never fetched");
+    super::sidecar::reset();
+}
+
+/// The select-refusal twin of the async enable test: a `selectTrack text`
+/// refused by reply latches with its track, speaks T7 refused kind=text,
+/// and the glue falls back to the overlay — no handoff, no retry.
+#[test]
+fn native_async_select_refusal_falls_back_without_handoff() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1);
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session.client_mut().transport().queue(
+        select,
+        "selectTrack",
+        r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"refused"}}"#,
+    );
+    let _ = session.poll(101, &mt());
+    assert_eq!(session.state(), SessionState::Playing, "the refusal is not fatal");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: select refused kind=text index=2 code=200")),
+        "T7 refused speaks for the select, on its track: {tail:?}"
+    );
+
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nAsync select refused fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        102,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert_eq!(
+        sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"),
+        1,
+        "the half-armed native track is hidden before the overlay takes over"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fallback fetch started");
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    for now in 200..210_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 1, "never retried");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a refused text select"
+    );
+    super::sidecar::reset();
+}
+
+/// A late refusal of an OLD disable must not contaminate the new pick:
+/// native Italian -> Off (disable sent) -> native English (activated),
+/// and only then does the disable's refusal reply land. It is attributed
+/// to the Italian track (captured at send time), recognised as stale
+/// against the now-enabled English track, and ignored: no fallback
+/// fetch, no extra commands, the English native subtitle stands.
+#[test]
+fn stale_disable_refusal_does_not_contaminate_the_new_pick() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1);
+
+    // Off: the disable goes out; remember its request id.
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 110), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"), 1);
+    let disable = session.client_mut().transport().request_of("setSubtitleEnable");
+
+    // Immediately a new native pick (English ordinal 0) activates.
+    set_native_text_pick(&mut ps, 0, 7, 3, "srt", "eng");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 111), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":0"), 1);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 2);
+
+    // Now the old disable's refusal lands.
+    session.client_mut().transport().queue(
+        disable,
+        "setSubtitleEnable",
+        r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"refused"}}"#,
+    );
+    let _ = session.poll(112, &mt());
+    assert_eq!(session.state(), SessionState::Playing, "the stale refusal is not fatal");
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 113), UriPumpOutcome::Live));
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 114), UriPumpOutcome::Live));
+    assert!(
+        !super::uri::text_fetch::has_pending(),
+        "no fallback fetch: the new pick was not marked refused"
+    );
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"type\":\"text\""), 2, "no resend");
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 2);
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":false"), 1);
+    assert_eq!(super::sidecar::selected_stream_id(), None, "the native English pick stands");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff"
+    );
+    super::sidecar::reset();
+}
+
+/// A disable that fails on the Off transition is spoken once and clears
+/// the glue state incoherence-free: logged a single time, never retried
+/// per frame, the play continues.
+#[test]
+fn native_disable_failure_on_off_logs_once_and_clears() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info_for_pump(&mut session, SOURCE_INFO_NATIVE_TEXTS);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 100), UriPumpOutcome::Live));
+    assert_eq!(sent_count(&mut session, "setSubtitleEnable", "\"enable\":true"), 1);
+
+    session.client_mut().transport().fail_subtitle_enable = true;
+    let before_log = eventlog_len();
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    assert!(matches!(pump(&mut ps, &mut session, &mut glue, 110), UriPumpOutcome::Live));
+    assert_eq!(
+        session.client_mut().transport().native_text_calls.get(),
+        1,
+        "the disable was attempted once"
+    );
+    for now in 111..120_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(
+        session.client_mut().transport().native_text_calls.get(),
+        1,
+        "a failed disable is never retried per frame"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert_eq!(
+        tail.matches("native text subtitle disable unavailable").count(),
+        1,
+        "exactly one log line for the failed disable:\n{tail}"
+    );
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff"
+    );
+    super::sidecar::reset();
+}
+
+/// A TV track with no language code is judged by its `languageName` for
+/// real: "Italian" matches the Italian pick (native), "French" does not
+/// (fallback — a stated different name is never waved through).
+#[test]
+fn native_language_name_matching_when_the_code_is_missing() {
+    let named_source_info = |name: &str| {
+        r#"{"sourceInfo":{"programInfo":[{"numSubtitleTracks":1,"subtitleTrackInfo":[{"trackNum":2,"language":"","type":"text","periodStart":0,"languageName":"NAME"}]}]},"mediaId":"m1"}"#
+            .replace("NAME", name)
+    };
+    let _serial = nj_base::testlock::serial();
+
+    // Name matches.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info(&mut session, &named_source_info("Italian"), 99);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(calls.clone(), Some(b"x".to_vec())),
+        || true,
+    );
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"index\":2"), 1, "the name matched");
+    assert!(!super::uri::text_fetch::has_pending(), "no fallback fetch");
+    assert!(calls.lock().unwrap().is_empty());
+    super::sidecar::reset();
+
+    // Name differs.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    set_native_text_pick(&mut ps, 2, 9, 5, "srt", "ita");
+    queue_source_info(&mut session, &named_source_info("French"), 99);
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nName mismatch fallback\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(srt)),
+        || true,
+    );
+    assert_eq!(sent_count(&mut session, "selectTrack", "\"text\""), 0, "no native select");
+    assert!(super::uri::text_fetch::has_pending(), "the fallback fetch started");
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 9, 110));
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
 }

@@ -1772,10 +1772,13 @@ fn start_bufferfeed_inner(
     // already prepared above, which is what the URI arm claims.
     if stream && matches!(super::uri_route::choose_backend(ps), super::uri_route::BackendChoice::Uri) {
         // A selected embedded subtitle is planned BEFORE the URI session
-        // begins and its bounded fetch runs on a worker — text (fetch+decode)
-        // and PGS (fetch+parse) alike, so this frame never waits on a server
-        // extraction: the play starts without waiting for it, the pump
-        // installs it when it lands, and a failure there declines into the
+        // begins: a PGS fetch+parse runs on a worker from here, and a TEXT
+        // track's transport is decided by the pump once `sourceInfo`
+        // answers (the TV pipeline draws it natively when it exposes the
+        // track; otherwise the pump starts the bounded fetch+decode on a
+        // worker) — so this frame never waits on a server extraction: the
+        // play starts without waiting for it, the pump installs a fetched
+        // track when it lands, and a failure there declines into the
         // one handoff from the pump — never a silent loss.
         // A decline HERE falls through to the feed arm below, whose demuxer
         // delivers the track the viewer asked for.
