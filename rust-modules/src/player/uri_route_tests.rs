@@ -4339,6 +4339,61 @@ fn superseded_text_worker_never_installs() {
     super::sidecar::reset();
 }
 
+/// A sidecar pick made while an embedded TEXT fetch is in flight cancels
+/// that flight and its late result never installs over the sidecar — even
+/// when the carried embedded facts for the same sid survive the commit
+/// (same-sid re-commit keeps them), so only the explicit sidecar check in
+/// `current_text_identity` keeps the poll from matching them. Regression
+/// test for review #57 §2.1.
+#[test]
+fn sidecar_pick_during_text_flight_never_installs_the_text() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    let release = Arc::new(AtomicBool::new(false));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nEmbedded never installed\n".to_vec();
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated text fetch in flight");
+
+    // The viewer picks the sidecar for the SAME stream id: the commit marks
+    // the pick a sidecar but keeps the carried facts (same sid), and the
+    // renderer's selection is the sidecar's (test selection, no file).
+    crate::route::commit_subtitle_selection(&mut ps, -1, 5, false);
+    assert!(crate::route::subtitle_is_sidecar(&ps), "premise: the pick is a sidecar");
+    assert!(
+        crate::route::cur_sub(&ps).is_some(),
+        "premise: same-sid commit kept the carried embedded facts"
+    );
+    super::sidecar::select_without_fetch_for_test(5);
+
+    release.store(true, Relaxed);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 200);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "a sidecar pick never disturbs the play");
+    for now in 201..215_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(!super::uri::text_fetch::has_pending(), "the sidecar pick cancelled the flight");
+    assert!(
+        super::sidecar::ass_source(false).is_none(),
+        "the embedded text result never installed over the sidecar pick"
+    );
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
+}
+
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
 /// there is nothing left for a post-handoff claim to adopt as a stale target.
 #[test]

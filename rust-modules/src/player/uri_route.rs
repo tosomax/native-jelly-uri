@@ -424,7 +424,9 @@ fn current_text_identity(
     ps: &crate::route::PlaybackSession,
 ) -> Option<text_fetch::TextIdentity> {
     let sid = crate::route::cur_sub_sid(ps);
-    if sid == 0 {
+    if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+        // Off, or a sidecar pick: never mistake a sidecar for an embedded
+        // text identity, even if carried facts for the same sid survive.
         return None;
     }
     let stream = uri_subtitle_stream(ps)?;
