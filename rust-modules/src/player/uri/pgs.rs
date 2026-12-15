@@ -1066,11 +1066,12 @@ mod tests {
         let mut raw = Vec::new();
         cue_set(&mut raw, 1 * SEC_TICKS); // epoch start (state 0x80)
         normal_complete_set(&mut raw, 2 * SEC_TICKS); // complete, state 0x00
+        cue_set(&mut raw, 3 * SEC_TICKS); // keeps 2.5 s inside the stream
         let mut source = PgsSource::new(raw, test_identity(7)).unwrap();
         let (seen, _, _) = recorded(&mut source, 2 * SEC_NS + SEC_NS / 2);
         assert_eq!(
             seen,
-            vec![SEC_NS, 2 * SEC_NS],
+            vec![SEC_NS, 2 * SEC_NS, 3 * SEC_NS],
             "decode resumes at the epoch start, not at the normal-state complete set"
         );
     }
