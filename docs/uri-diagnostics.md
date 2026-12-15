@@ -102,7 +102,7 @@ line; the same facts never appear under two verbs.
 | T4 | `uri#N: window <placed\|unconfirmed> step=<create\|place\|rv0> src=<WxH> rv=<int>` | exported window created/placed and placement outcome |
 | T5 | `uri#N: load <ok\|refused> [ms=<n>] [code=<int>\|denied]` | when `loadCompleted` is processed (in the load reply or on the subscription) |
 | T6 | `uri#N: map <ok\|declined> tracks=<n> [order=<a>b,<c>d,…] [reason=<ambiguous\|count-mismatch\|no-match>] [dup=<class/ch>]` | `map_tracks` outcome |
-| T7 | `uri#N: select <sent\|skipped\|refused\|unconfirmed> kind=<audio\|text> index=<n> [stream=<sid>] [code=<int>] [reason=<already-selected\|same-descriptor>]` | one `selectTrack` outcome |
+| T7 | `uri#N: select <sent\|skipped\|refused\|unconfirmed> kind=<audio\|text> index=<n> [stream=<sid>] [code=<int>] [reason=<already-selected\|same-descriptor>]` | one `selectTrack` outcome (`kind=text` is the TV pipeline drawing an embedded text track itself after `setSubtitleEnable`; no `trackSelected` confirmation follows it, and a refused text select falls back to the app overlay instead of handing off) |
 | T8 | `uri#N: audio <confirmed\|mismatch\|absent> index=<n> want=<class/ch> got=<class/ch\|none> via=<audioinfo\|trackselected>` | post-select verification (never trust the index alone) |
 | T9 | `uri#N: subtitle <ok\|refused> src=<server\|file> fmt=<srt\|ass\|vtt\|pgs\|vobsub> code=<httpNNN\|int> ms=<n>` | cue fetch outcome (endpoint, or demux last-resort) |
 | T10 | `uri#N: play <ok\|unsolicited\|unconfirmed> ms=<n> pos=<ms\|none>` | `playing` event compared against our `play`; `pos` = first `currentTime` |
