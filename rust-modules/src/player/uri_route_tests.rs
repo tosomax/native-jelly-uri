@@ -4958,6 +4958,7 @@ fn snapshot_startup_dts_english_selects_service_index_1() {
     assert_eq!(session.tracks().len(), 2, "premise: two service rows");
     assert_eq!(session.tracks()[0].codec, "ac3", "premise: service 0 is the Italian AC3");
     assert_eq!(session.tracks()[1].codec, "dts", "premise: service 1 is the English DTS");
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed: still the AC3");
     let sent = &session.client_mut().transport().sent;
     assert!(
         sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
@@ -4967,7 +4968,6 @@ fn snapshot_startup_dts_english_selects_service_index_1() {
         !sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":0")),
         "the AC3 the service already plays is never re-selected as the DTS pick: {sent:?}"
     );
-    assert_eq!(session.selected_audio(), Some(0), "sent is not landed: still the AC3");
     assert!(
         !sent.iter().any(|(_, m, _)| m == "play"),
         "still no play: the sent selection has not been confirmed"
