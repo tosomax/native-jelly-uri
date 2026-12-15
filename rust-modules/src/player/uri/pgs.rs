@@ -25,7 +25,7 @@
 //!   (`player::desired_sub_idx`) — never the Jellyfin index. A reposition
 //!   (first sighting/resume, a playhead jump, a URI seek landing) reopens
 //!   the decoder, clears stale bitmaps and walks the cursor back to an
-//!   epoch-start set (a complete PCS+WDS+PDS+ODS cue, or a CLEAR — the sets
+//!   epoch-start set (PCS `composition_state != 0`, or a CLEAR — the sets
 //!   that reference no earlier palette/object state), so streams that reuse
 //!   PDS/ODS across sets still decode correctly after a mid-film seek.
 //!
@@ -125,15 +125,15 @@ pub(crate) struct DisplaySet {
 
 impl DisplaySet {
     /// A set a freshly reopened decoder can start from without depending on
-    /// palette/object state from earlier sets: a PCS epoch-start set
-    /// (`state & 0x80`), a CLEAR (nothing to reference), or — the fallback
-    /// when no epoch boundary is near — a complete cue carrying its own
-    /// PCS+WDS+PDS+ODS.
+    /// palette/object state from earlier sets: a PCS epoch boundary
+    /// (`composition_state != 0` — epoch-start bit `0x80` or acquisition
+    /// point `0x40`), or a CLEAR (references nothing). A normal-state
+    /// (`state == 0`) complete cue is NOT a boundary: even carrying its own
+    /// PDS+ODS it may reference palette/objects defined earlier in its epoch,
+    /// which a reopened decoder no longer holds — the walk-back must pass it
+    /// and reach the real epoch start.
     fn is_epoch_start(&self) -> bool {
-        self.has_pcs
-            && ((self.pcs_state & 0x80) != 0
-                || self.is_clear
-                || (self.has_wds && self.has_pds && self.has_ods))
+        self.has_pcs && (self.pcs_state != 0 || self.is_clear)
     }
 
     /// This set's segments in the form pgssubdec consumes — each segment as
@@ -835,13 +835,15 @@ mod tests {
     }
 
     /// An ODS payload for a 100x50 solid index-1 object (RLE runs + EOLs).
+    /// `object_data_length` is exactly 3 bytes big-endian (a `usize`
+    /// `to_be_bytes()` would emit 7 on 64-bit and shift the object body).
     fn ods() -> Vec<u8> {
         let mut body = vec![0, 100, 0, 50];
         for _ in 0..50 {
             body.extend_from_slice(&[0x00, 0xC0, 100, 0x01, 0x00, 0x00]);
         }
         let mut out = vec![0, 0, 0, 0xC0];
-        out.extend_from_slice(&body.len().to_be_bytes()[1..]);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         out.extend_from_slice(&body);
         out
     }
@@ -1048,6 +1050,31 @@ mod tests {
         raw
     }
 
+    /// A COMPLETE set (PCS+WDS+PDS+ODS) at normal composition state: it may
+    /// still reference palette/objects defined earlier in its epoch, so it
+    /// is not an epoch boundary for a reopened decoder.
+    fn normal_complete_set(out: &mut Vec<u8>, pts_tick: u32) {
+        seg(out, pts_tick, SEG_PCS, &pcs(0x00, 1));
+        seg(out, pts_tick, SEG_WDS, &wds());
+        seg(out, pts_tick, SEG_PDS, &pds());
+        seg(out, pts_tick, SEG_ODS, &ods());
+        seg(out, pts_tick, SEG_END, &[]);
+    }
+
+    #[test]
+    fn seek_walks_past_a_normal_state_complete_set_to_the_epoch_start() {
+        let mut raw = Vec::new();
+        cue_set(&mut raw, 1 * SEC_TICKS); // epoch start (state 0x80)
+        normal_complete_set(&mut raw, 2 * SEC_TICKS); // complete, state 0x00
+        let mut source = PgsSource::new(raw, test_identity(7)).unwrap();
+        let (seen, _, _) = recorded(&mut source, 2 * SEC_NS + SEC_NS / 2);
+        assert_eq!(
+            seen,
+            vec![SEC_NS, 2 * SEC_NS],
+            "decode resumes at the epoch start, not at the normal-state complete set"
+        );
+    }
+
     #[test]
     fn seek_walks_back_to_an_epoch_start_set() {
         let _serial = nj_base::testlock::serial();
@@ -1139,7 +1166,7 @@ mod tests {
         assert!(!index[0].is_clear, "referencing objects is never a CLEAR");
         assert!(!index[0].is_epoch_start(), "normal state, incomplete: not an epoch start");
         assert_eq!((index[1].pcs_state, index[1].num_objects), (0x40, 1));
-        assert!(!index[1].is_clear && index[1].is_epoch_start(), "complete cue: epoch fallback");
+        assert!(!index[1].is_clear && index[1].is_epoch_start(), "acquisition point (state != 0) is an epoch boundary");
         assert_eq!((index[2].pcs_state, index[2].num_objects), (0x80, 0));
         assert!(index[2].is_clear && index[2].is_epoch_start(), "epoch bit + empty composition");
 

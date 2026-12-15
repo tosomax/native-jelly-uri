@@ -239,7 +239,8 @@ fn legacy_subrip_packets_decode_using_the_container_language() {
 /// segments as type+size+payload — into a bitmap-store cue, and a CLEAR set
 /// (normal-state PCS, zero objects) must close it. The sets built here mirror
 /// `make_fixtures.pgs_build` (epoch-start cue, then a clear), trimmed to a
-/// 4x2 solid object so the bytes stay auditable.
+/// 4x2 solid object (with the correct 3-byte ODS `object_data_length`) so the
+/// bytes stay auditable.
 #[test]
 #[ignore = "needs the host build of the bundled FFmpeg — run by `make check-ffmpeg`"]
 fn pgs_overlay_display_sets_decode_and_clear() {
@@ -271,7 +272,7 @@ fn pgs_overlay_display_sets_decode_and_clear() {
         ods_body.extend_from_slice(&[0x00, 0x84, 0x01, 0x00, 0x00]);
     }
     let mut ods = vec![0, 0, 0, 0xC0];
-    ods.extend_from_slice(&ods_body.len().to_be_bytes()[1..]);
+    ods.extend_from_slice(&(ods_body.len() as u32).to_be_bytes()[1..]);
     ods.extend_from_slice(&ods_body);
 
     let mut cue = Vec::new();

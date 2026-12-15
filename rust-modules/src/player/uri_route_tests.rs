@@ -771,7 +771,7 @@ fn synthetic_pgs() -> Vec<u8> {
             ods_body.extend_from_slice(&[0x00, 0xC0, 100, 0x01, 0x00, 0x00]);
         }
         let mut ods = vec![0, 0, 0, 0xC0];
-        ods.extend_from_slice(&ods_body.len().to_be_bytes()[1..]);
+        ods.extend_from_slice(&(ods_body.len() as u32).to_be_bytes()[1..]);
         ods.extend_from_slice(&ods_body);
         seg(out, pts_tick, 0x15, &ods); // ODS
         seg(out, pts_tick, 0x80, &[]); // END
@@ -1196,7 +1196,7 @@ fn subtitle_item_id_dashed_upper_guid_and_unminted_decimal_decline() {
 /// PGS is carried by this lane now: the plan's raw `Stream.pgs` key is fetched
 /// (never rewritten to `.srt`), parsed and installed as the overlay source —
 /// no decline, no handoff, nothing installed with the text renderer. A failed
-/// fetch declines before play exactly like a text track, installing nothing.
+/// fetch declines exactly like a text track, installing nothing.
 #[test]
 fn pgs_bitmap_subtitle_is_carried_by_the_uri_lane() {
     let _serial = nj_base::testlock::serial();
@@ -1215,7 +1215,7 @@ fn pgs_bitmap_subtitle_is_carried_by_the_uri_lane() {
     assert_eq!(
         prepared,
         Err(super::uri_route::SubtitleDecline::FetchFailed),
-        "a PGS fetch that fails declines before play, like every other track"
+        "a PGS fetch that fails declines, like every other track"
     );
     assert_eq!(
         calls.borrow().as_slice(),
