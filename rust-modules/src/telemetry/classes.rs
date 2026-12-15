@@ -704,6 +704,10 @@ pub(crate) enum FailureClass {
     /// A start waited on the previous native object's `Unload`, which did not return inside its
     /// deadline: the object stays parked until it does.
     ReleaseTimeout,
+    /// The server gave no usable answer to the playback request (`PlaybackInfo`): no response, a
+    /// non-2xx status, or a body that is not an answer. Issue #72, which used to read as
+    /// `unspecified`.
+    PlaybackInfoFailed,
     /// Everything else. Honest rather than tidy.
     Unspecified,
 }
@@ -712,7 +716,7 @@ impl FailureClass {
     /// Every class, so a test can hold the declared `playback.failed` domain to the enum it is
     /// built from.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::DecisionRefused,
         Self::PlaybackPolicy,
         Self::NoVideoTranscodeTarget,
@@ -724,6 +728,7 @@ impl FailureClass {
         Self::JailMissingRtkmem,
         Self::LoadTimeout,
         Self::ReleaseTimeout,
+        Self::PlaybackInfoFailed,
         Self::Unspecified,
     ];
 
@@ -742,6 +747,7 @@ impl FailureClass {
             Self::JailMissingRtkmem => "jail_missing_rtkmem",
             Self::LoadTimeout => "load_timeout",
             Self::ReleaseTimeout => "release_timeout",
+            Self::PlaybackInfoFailed => "playback_info_failed",
             Self::Unspecified => "unspecified",
         }
     }

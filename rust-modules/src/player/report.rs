@@ -392,10 +392,20 @@ fn error_context(ps: &crate::route::PlaybackSession) -> PlaybackErrorContext {
         media_rate: RateClass::from_kbps(super::SHARED.dg_abr_media_kbps.load(Relaxed)),
         raster: RasterClass::from_height(super::SHARED.video_raster().1),
         pipeline: PipelineClass::from_stage(super::SHARED.dg_stage.load(Relaxed)),
-        http: HttpClass::from_status(super::SHARED.dg_http_status.load(Relaxed)),
+        http: HttpClass::from_status(http_status(ps)),
         buffer: BufferClass::from_ms(super::SHARED.dg_abr_buffer_ms.load(Relaxed)),
         started: SAW_START.load(Relaxed),
         refusal: refusal_context(ps),
+    }
+}
+
+/// The status the report's `http` class is read from. A resolve the server did not answer has no
+/// engine, so the stream's status (`dg_http_status`) belongs to an earlier playback, if any; the
+/// PlaybackInfo reply's own status stands instead, and 0 (`none`) when there was no reply at all.
+fn http_status(ps: &crate::route::PlaybackSession) -> i32 {
+    match crate::route::play_resolution_failure(ps) {
+        Some(crate::route::ResolveFailure::Server(why)) => why.status().unwrap_or(0),
+        _ => super::SHARED.dg_http_status.load(Relaxed),
     }
 }
 
@@ -649,6 +659,12 @@ pub(crate) fn tick(ps: &crate::route::PlaybackSession) {
             report_quality(ATTEMPT.load(Relaxed));
             let shape = super::error_now(ps);
             let kind = shape.kind.class();
+            super::log(&failed_line(
+                shape.kind.code(),
+                SAW_START.load(Relaxed),
+                super::SHARED.dg_http_status.load(Relaxed),
+                now_ms() - REQUESTED_MS.load(Relaxed),
+            ));
             let trace = finish_trace(TraceEvent::Failed { kind });
             crate::telemetry::playback::report_error(kind, error_context(ps), &trace);
             emit(DiagEvent::PlaybackFailed {
@@ -659,6 +675,19 @@ pub(crate) fn tick(ps: &crate::route::PlaybackSession) {
         }
         None => {}
     }
+}
+
+/// **The event-log line for a failed playback.** The read-out, telemetry and diagnostics all
+/// learned the failure's kind, but the event log — the file people attach to issues — did not: a
+/// failure before the first picture left no line at all, so a log could not tell the read-out from
+/// a black screen (2026-12-13, a Direct Play whose stream answered 404 on the C1). Closed codes and
+/// a status number only; never the URL or the item.
+fn failed_line(kind: &str, started: bool, http_status: i32, elapsed_ms: i64) -> String {
+    format!(
+        "player: playback failed kind={kind} started={} http={} after={elapsed_ms}ms",
+        if started { "yes" } else { "no" },
+        if http_status > 0 { http_status.to_string() } else { "none".into() },
+    )
 }
 
 /// **A real teardown.** Called from the one place playback actually ends — never from a seek, a
@@ -878,6 +907,19 @@ pub(crate) fn watched_class(position_ns: i64, duration_ns: i64) -> &'static str 
 
 #[cfg(test)]
 mod tests {
+    /// A failure before the first picture used to leave nothing in the event log.
+    #[test]
+    fn a_failed_playback_is_named_in_the_event_log() {
+        assert_eq!(
+            super::failed_line("media_source", false, 404, 1260),
+            "player: playback failed kind=media_source started=no http=404 after=1260ms",
+        );
+        assert_eq!(
+            super::failed_line("unspecified", true, 0, 5),
+            "player: playback failed kind=unspecified started=yes http=none after=5ms",
+        );
+    }
+
     use super::*;
 
     /// PR #104 review: `ATTEMPT_CONNECTION` packs the server slot, link code and ip code into one

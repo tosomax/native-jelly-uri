@@ -597,6 +597,7 @@ FW_MATRIX = ("1.2.0", "1.4.0", "2.2.3", "3.4.0", "3.9.2", "4.4.2", "4.10.0", "5.
 FW_EXTRA = {
     "4.5": "LG's marketing number for the dev set's generation",
     "4.10.2": "what the dev television itself reports (docs/webos5-port.md)",
+    "4.4.3": "issue #79's LG SK8500, read from its attached event log (docs/release-audits/v0.13.0.md)",
     "6.5.2": "the reviewer's set in issue #22",
     "6.5.3": "the owner's LG C1, read from the set (docs/release-audits/v0.8.0.md)",
     "10.3.1": "the rented Cloud Lab set (docs/webos10-resource-allocation.md)",

@@ -216,6 +216,11 @@ pub(crate) struct Engine {
     pub prime_play: bool,
     /// A Segment seek (webOS 4) not yet proven to have reached the panel (`player::segment_landing`).
     pub segment_landing: Option<super::segment_landing::Landing>,
+    /// When a Direct Play stream's clock was held for a stall (`pump::maybe_begin_hls_rebuffer`),
+    /// in [`super::vclock_ms`] milliseconds; `None` when no such hold is in place. A segmented-HLS
+    /// hold is released by its recovery proof (downloaded segments); a Direct Play stream has no
+    /// segments, so its hold is released by [`direct_rebuffer_ready`] instead (issue #63).
+    pub direct_rebuffer_since_ms: Option<u32>,
     // Two-lane feed (Kodi m_messageQueueVideo/Audio): the demuxer routes es=1 video to aq_video
     // and es=2 audio to aq_audio; each lane is fed independently so a video BufferFull can't stall
     // the audio lane (the audioSync master clock). Both are allocated for a stream. (None only
@@ -2154,6 +2159,7 @@ fn start_bufferfeed_inner(
         seek_base_pts: 0,
         prime_play: false,
         segment_landing: None,
+        direct_rebuffer_since_ms: None,
         aq_video: aqv_box,
         aq_audio: aqa_box,
         native_stall: super::native_stall::Watch::new(),
@@ -3201,10 +3207,6 @@ fn hls_candidate_snapshot_stable(start: u64, end: u64) -> bool {
     start & 1 == 0 && start == end
 }
 
-/// Arm a prime at the current physical playhead without moving the clock. Runtime rebuffer and a
-/// viewer Resume from a queued stream are the same pipeline boundary: Starfish is already Paused,
-/// accepted media may remain ahead of the presented tail, and both application queues may continue
-/// the same validated timeline behind it.
 /// What a Segment seek's landing reads this frame (`player::segment_landing::Facts`).
 pub(crate) fn segment_landing_facts(eng: &Engine) -> super::segment_landing::Facts {
     super::segment_landing::Facts {
@@ -3216,6 +3218,38 @@ pub(crate) fn segment_landing_facts(eng: &Engine) -> super::segment_landing::Fac
     }
 }
 
+/// The longest a Direct Play stall hold keeps the clock stopped while the lanes refill. Past it
+/// the clock restarts on whatever both lanes hold: a link that cannot refill the runway in this
+/// long would otherwise leave the viewer on a frozen picture indefinitely, and the byte-capped
+/// queues can make the runway unreachable at a very high bitrate.
+pub(crate) const DIRECT_REBUFFER_MAX_HOLD_MS: u32 = 10_000;
+
+/// **When a Direct Play stall hold may restart the clock** (issue #63).
+///
+/// The hold exists so that audio and video restart TOGETHER from the stalled position: before it,
+/// a Direct Play stream had no hold at all, the pipeline's clock stalled on its own, and the
+/// viewer's Pause/Play resumed on a prime that measured no runway (`runway=0ms`) — the picture
+/// then caught up by dropping frames and the sound stayed offset until a restart.
+///
+/// Both lanes must hold [`MAX_FEED_AHEAD_NS`] past the held position — the furthest ahead the
+/// feed is ever allowed to run in steady playback, so a stream that reaches it is as full as a
+/// healthy one is — or the hold must have lasted [`DIRECT_REBUFFER_MAX_HOLD_MS`]. A stream the
+/// demuxer proved audioless needs only the video lane. The decoder prime (`PRIME_NS`,
+/// `PRIME_AUDIO_NS`) is still required by the caller on top of this.
+pub(crate) fn direct_rebuffer_ready(
+    playable_vbuf: i64,
+    playable_abuf: i64,
+    audio_expected: bool,
+    held_ms: u32,
+) -> bool {
+    let playable = if audio_expected { playable_vbuf.min(playable_abuf) } else { playable_vbuf };
+    playable >= MAX_FEED_AHEAD_NS || held_ms >= DIRECT_REBUFFER_MAX_HOLD_MS
+}
+
+/// Arm a prime at the current physical playhead without moving the clock. Runtime rebuffer and a
+/// viewer Resume from a queued stream are the same pipeline boundary: Starfish is already Paused,
+/// accepted media may remain ahead of the presented tail, and both application queues may continue
+/// the same validated timeline behind it.
 pub(crate) fn arm_live_clock_prime(eng: &mut Engine) {
     let presented = SHARED.pres_fed.load(Ordering::Relaxed);
     eng.seek_base_pts = if presented == PRES_NONE {
@@ -3327,8 +3361,15 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
     } else {
         playable_vbuf >= observed_runway_ns
     };
-    let boundary_ready = match prime_kind {
-        HlsPrimeKind::Rebuffer => {
+    let boundary_ready = match (prime_kind, eng.direct_rebuffer_since_ms) {
+        // A Direct Play hold has no segments to prove recovery with (`direct_rebuffer_ready`).
+        (HlsPrimeKind::Rebuffer, Some(since)) => direct_rebuffer_ready(
+            playable_vbuf,
+            playable_abuf,
+            audio_expected,
+            super::vclock_ms().wrapping_sub(since),
+        ),
+        (HlsPrimeKind::Rebuffer, None) => {
             let playable = if audio_expected {
                 playable_vbuf.min(playable_abuf)
             } else {
@@ -3336,7 +3377,7 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
             };
             recovery.ready(playable)
         }
-        HlsPrimeKind::Fresh | HlsPrimeKind::Resume => balanced_runway_ready,
+        (HlsPrimeKind::Fresh | HlsPrimeKind::Resume, _) => balanced_runway_ready,
     };
     if decoder_ready && boundary_ready && TX.feed_allowed() {
         let Some((play_token, recovery)) =
@@ -3358,7 +3399,15 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
                     landing.played(&landing_before);
                 }
                 SHARED.seeking.store(false, Ordering::Relaxed); // playback resumed at the new position → HUD spinner off
-                if prime_kind == HlsPrimeKind::Rebuffer {
+                let direct_hold = eng.direct_rebuffer_since_ms.take();
+                if let (HlsPrimeKind::Rebuffer, Some(since)) = (prime_kind, direct_hold) {
+                    log(&format!(
+                        "primed: v={}ms a={}ms direct stall hold released after {}ms -> Play",
+                        playable_vbuf / 1_000_000,
+                        playable_abuf / 1_000_000,
+                        super::vclock_ms().wrapping_sub(since),
+                    ));
+                } else if prime_kind == HlsPrimeKind::Rebuffer {
                     log(&format!(
                         "primed: v={}ms a={}ms recovery_n={} debt={}ms runway={}ms -> Play",
                         playable_vbuf / 1_000_000,
@@ -4674,6 +4723,7 @@ mod prime_livelock_tests {
             seek_base_pts: 0,
             prime_play: true,
             segment_landing: None,
+            direct_rebuffer_since_ms: None,
             aq_video: Some(crate::aq::aq_new(AQ_VIDEO_BYTES)),
             aq_audio: Some(crate::aq::aq_new(AQ_AUDIO_BYTES)),
             native_stall: crate::player::native_stall::Watch::new(),
@@ -5382,6 +5432,88 @@ mod prime_livelock_tests {
             !eng.prime_play,
             "balanced accepted A/V plus validated queued runway did not release ResumePrime",
         );
+    }
+
+    /// Issue #63's release rule. The #63 resume measured `v=1960ms a=2155ms runway=0ms` and played;
+    /// a Direct Play hold now waits for both lanes to hold the feed-ahead depth, so the clock
+    /// restarts only on as much media as healthy playback keeps queued — with a ceiling so a link
+    /// that cannot refill it does not freeze the picture forever.
+    #[test]
+    fn a_direct_play_stall_hold_releases_on_a_full_runway_or_its_ceiling() {
+        let full = MAX_FEED_AHEAD_NS;
+        assert!(direct_rebuffer_ready(full, full, true, 0));
+        assert!(
+            !direct_rebuffer_ready(full, full - 1, true, 0),
+            "both lanes must be full: audio short of the runway holds the clock"
+        );
+        assert!(
+            !direct_rebuffer_ready(full - 1, full * 3, true, 0),
+            "audio far ahead cannot stand in for missing video"
+        );
+        assert!(
+            direct_rebuffer_ready(full, 0, false, 0),
+            "an audioless stream waits on video alone"
+        );
+        assert!(
+            !direct_rebuffer_ready(full - 1, full, true, DIRECT_REBUFFER_MAX_HOLD_MS - 1),
+            "short of the runway, the hold lasts until its ceiling"
+        );
+        assert!(
+            direct_rebuffer_ready(0, 0, true, DIRECT_REBUFFER_MAX_HOLD_MS),
+            "at the ceiling the clock restarts on whatever is there"
+        );
+    }
+
+    /// A Direct Play hold is released by its own rule even though no HLS segment ever proved
+    /// recovery — `HlsRecoveryEpoch::ready` needs `completed > 0`, which a progressive stream
+    /// never reaches, so reusing it would hold the clock forever. Release also clears the marker,
+    /// so a later HLS hold on the same engine is judged by recovery again.
+    #[test]
+    fn a_direct_play_stall_hold_is_released_without_segment_proof() {
+        let _serial = nj_base::testlock::serial();
+        struct Restore {
+            runway: i64,
+            rebuffering: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SHARED.hls_prime_runway_ms.store(self.runway, Ordering::Relaxed);
+                SHARED.hls_rebuffering.store(self.rebuffering, Ordering::Relaxed);
+                SHARED.finish_hls_recovery();
+                crate::player::ffi_host::force_play_result_for_test(None);
+                crate::player::ffi_host::force_clocksink_for_test(false);
+            }
+        }
+
+        crate::player::ffi_host::force_clocksink_for_test(true);
+        let _restore = Restore {
+            runway: SHARED.hls_prime_runway_ms.swap(0, Ordering::Relaxed),
+            rebuffering: SHARED.hls_rebuffering.swap(true, Ordering::Relaxed),
+        };
+        SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
+        SHARED.seek_to_ns.store(-1, Ordering::Relaxed);
+
+        let mt = unsafe { nj_base::task::MainThread::assume() };
+        let mut eng = engine_after_reload();
+        // The hold as `pump::maybe_begin_hls_rebuffer` leaves it for a progressive stream: a
+        // recovery epoch with no completed segment, and the Direct Play marker set long enough ago
+        // that only the lanes' depth stands between it and Play.
+        SHARED.begin_hls_recovery();
+        eng.direct_rebuffer_since_ms = Some(crate::player::vclock_ms());
+        push_one_segment(&mut eng);
+        tick(&mt, &mut eng);
+
+        assert!(!eng.prime_play, "a full Direct Play runway must restart the clock without segment proof");
+        assert_eq!(eng.direct_rebuffer_since_ms, None, "a released hold leaves no marker behind");
+
+        // The contrast: the same hold judged by HLS recovery alone never releases, because no
+        // segment completes. That is what a progressive stream would have hit without its rule.
+        SHARED.finish_hls_recovery();
+        let mut hls_judged = engine_after_reload();
+        SHARED.begin_hls_recovery();
+        push_one_segment(&mut hls_judged);
+        tick(&mt, &mut hls_judged);
+        assert!(hls_judged.prime_play, "without segment proof the recovery rule holds the clock");
     }
 
     /// A `Play` request is an actuator command, not confirmation that the media clock moved. If

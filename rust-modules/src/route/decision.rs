@@ -139,10 +139,10 @@ pub(crate) struct PlaybackSession {
     /// [`apply_plan`] installs it and [`request_play`] retires it, so it always describes the item
     /// the player is showing.
     play_verdict: Option<PlayVerdict>,
-    /// The resolve itself could not produce a plan (no client, worker panic, or worker spawn
-    /// refusal).  Unlike `play_verdict`, this is OUR failure rather than a PMS sentence; it makes
-    /// an empty plan terminal and retryable instead of falling back to an idle black frame.
-    resolve_failed: bool,
+    /// The resolve itself could not produce a plan, and why ([`ResolveFailure`]). Unlike
+    /// `play_verdict`, this is not a refusal the server explained; it makes an empty plan terminal
+    /// and retryable instead of falling back to an idle black frame.
+    resolve_failed: Option<ResolveFailure>,
     /// This playback's encode shape — flavor, delivery, the no-copy switch, the fixed quality
     /// ceiling and (issue #266) the Plex Pass audio DSP. A seek or retranscode rebuilds the
     /// identical start.mkv query from (`cur_rk`, `sess`, the `cur_*_sid` pair, this contract) via
@@ -473,7 +473,7 @@ impl PlaybackSession {
         encoder_start: None,
         runtime_ns: 0,
         play_verdict: None,
-        resolve_failed: false,
+        resolve_failed: None,
         cur_contract: crate::catalog::EncodeContract::original(false, crate::catalog::AudioEnhancements::NONE),
         cur_enhancement: EnhancementOutcome::Off,
         cur_src: (0, 0, 0),
@@ -4430,7 +4430,34 @@ pub(crate) fn play_refused(ps: &PlaybackSession) -> bool {
 /// There is no Engine whose pump could publish Error, so `player::state()` derives it beside the
 /// refusal case.
 pub(crate) fn play_resolution_failed(ps: &PlaybackSession) -> bool {
+    ps.resolve_failed.is_some()
+}
+/// Why the resolve produced no plan, when it did not ([`play_resolution_failed`]).
+pub(crate) fn play_resolution_failure(ps: &PlaybackSession) -> Option<ResolveFailure> {
     ps.resolve_failed
+}
+
+/// **Why a resolve ended with no playable plan and no refusal.** Issue #72: all of these read as
+/// `unspecified`, though the commonest — the server not answering `PlaybackInfo` — is not ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveFailure {
+    /// The app could not run the resolve: no worker, a worker panic, or a plan with no reason.
+    Internal,
+    /// The server gave no usable answer to the playback request.
+    Server(crate::catalog::NoAnswer),
+}
+
+/// PURE: the failure a landed plan carries. `None` when it is playable or the server refused it
+/// (`verdict`, which the read-out explains on its own).
+pub(crate) fn plan_resolve_failure(
+    url_empty: bool,
+    refused: bool,
+    no_answer: Option<crate::catalog::NoAnswer>,
+) -> Option<ResolveFailure> {
+    if !url_empty || refused {
+        return None;
+    }
+    Some(no_answer.map_or(ResolveFailure::Internal, ResolveFailure::Server))
 }
 /// The refusal's own sentence for the read-out to quote — `None` when the server did not refuse,
 /// `Some("")` when it refused without saying why. MAIN THREAD (see [`PlaybackSession::play_verdict`]).
@@ -4476,7 +4503,7 @@ fn clear_play_verdict(ps: &mut PlaybackSession) {
         s.jail_load_blocked = false;
         s.native_start_refused = None;
         s.engine_failure = None;
-        s.resolve_failed = false;
+        s.resolve_failed = None;
         s.requested_resume_ns = 0;
     } }
 }
@@ -6748,7 +6775,7 @@ fn request_play_inner(
         s.native_start_refused = None;
         s.finished = false; // a flag the previous stop never took must not mark THIS item
         s.engine_failure = None;
-        s.resolve_failed = false;
+        s.resolve_failed = None;
     } };
     // …and the outgoing item's track/marker/chapter store, for exactly the reason above: it stays
     // the PREVIOUS leaf's until this resolve lands. See `metadata::retire_playing_item`.
@@ -6844,7 +6871,7 @@ fn request_play_inner(
         // there is no worker, so nothing will ever land: releasing this is what keeps the screen
         // from wedging on a spinner that can never resolve
         PLAY_BUSY.store(false, Ordering::SeqCst);
-        { let s = &mut *ps; s.resolve_failed = true };
+        { let s = &mut *ps; s.resolve_failed = Some(ResolveFailure::Internal) };
         let mut resume = PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner());
         if resume.as_ref().is_some_and(|(owner, _)| *owner == gen) {
             *resume = None;
@@ -7286,7 +7313,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
     } else {
         String::new()
     };
-    let resolve_failed = plan.url.is_empty() && plan.verdict.is_none();
+    let resolve_failed = plan_resolve_failure(plan.url.is_empty(), plan.verdict.is_some(), plan.no_answer);
     // The selected embedded subtitle's facts, read off the track list this plan fetched —
     // computed BEFORE `plan.playing` moves into the metadata store below, because the URI
     // lane reads them from the session alone (`cur_sub`). A sidecar pick carries none: its
@@ -7557,7 +7584,7 @@ fn prepare_original_remux(
             let _ = c.transcode_stop(&replacement);
             return None;
         }
-        crate::catalog::Negotiation::Unreachable => {
+        crate::catalog::Negotiation::Unreachable(_) => {
             let _ = c.transcode_stop(&replacement);
             return None;
         }

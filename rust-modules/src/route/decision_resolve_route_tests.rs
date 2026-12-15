@@ -1943,3 +1943,50 @@ fn retry_after_start_failure_suppresses_enhancement() {
 
     crate::player::restore_audio_enhancements(crate::catalog::AudioEnhancements::NONE);
 }
+
+/// Issue #72: 55 Sentry reports of `unspecified`, all with no delivery and no HTTP status — a
+/// resolve whose `PlaybackInfo` got no usable answer. The landed plan now says so, and the player
+/// reports it as the server's failure, with the status the server gave.
+#[test]
+fn a_playback_info_the_server_did_not_answer_is_not_unspecified() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let answered_503 = Plan { no_answer: Some(crate::catalog::NoAnswer::Status(503)), ..Plan::default() };
+    apply_plan(&mut ps, answered_503, "rk-unanswered");
+    assert_eq!(
+        play_resolution_failure(&ps),
+        Some(ResolveFailure::Server(crate::catalog::NoAnswer::Status(503))),
+    );
+    assert_eq!(crate::player::state(&ps), crate::player::PlaybackState::Error);
+    let shape = crate::player::error_now(&ps);
+    assert_eq!(shape.kind, crate::player::FailureKind::PlaybackInfoFailed);
+    assert_eq!(shape.kind.code(), "playback_info_failed");
+    assert_eq!(shape.detail, "HTTP 503", "the server's own status is on the read-out");
+
+    // No response at all: the same kind, and no status to quote.
+    let silent = Plan { no_answer: Some(crate::catalog::NoAnswer::NoResponse), ..Plan::default() };
+    apply_plan(&mut ps, silent, "rk-unanswered");
+    let shape = crate::player::error_now(&ps);
+    assert_eq!(shape.kind, crate::player::FailureKind::PlaybackInfoFailed);
+    assert_eq!(shape.detail, "");
+
+    // A plan that failed with no reason is still the app's own, and still honest about it.
+    apply_plan(&mut ps, Plan::default(), "rk-unanswered");
+    assert_eq!(play_resolution_failure(&ps), Some(ResolveFailure::Internal));
+    assert_eq!(crate::player::error_now(&ps).kind, crate::player::FailureKind::Unspecified);
+}
+
+/// The pure rule behind the landing: a playable plan or a server refusal is no resolve failure;
+/// an empty plan is the server's when it carries a reason, otherwise the app's.
+#[test]
+fn a_landed_plan_names_whose_failure_it_is() {
+    use crate::catalog::NoAnswer;
+    assert_eq!(plan_resolve_failure(false, false, None), None);
+    assert_eq!(plan_resolve_failure(false, false, Some(NoAnswer::Malformed)), None, "a URL wins");
+    assert_eq!(plan_resolve_failure(true, true, Some(NoAnswer::Malformed)), None, "a refusal explains itself");
+    assert_eq!(plan_resolve_failure(true, false, None), Some(ResolveFailure::Internal));
+    assert_eq!(
+        plan_resolve_failure(true, false, Some(NoAnswer::Status(502))),
+        Some(ResolveFailure::Server(NoAnswer::Status(502))),
+    );
+}

@@ -833,6 +833,10 @@ pub(crate) enum FailureKind {
     /// [`release::RELEASE_DEADLINE`], so a new start was refused rather than handed a second object.
     /// A hang like [`LoadTimeout`](Self::LoadTimeout), on the other side of the session.
     ReleaseTimeout,
+    /// The server gave no usable answer when asked how to play the item (`PlaybackInfo`), so no
+    /// route exists — issue #72's 55 `unspecified` reports with no delivery and no HTTP status.
+    /// Not a refusal: the server never said it cannot play this, so Try Again is offered.
+    PlaybackInfoFailed,
     /// Everything else. Honest rather than tidy — see the type's doc.
     Unspecified,
 }
@@ -854,6 +858,7 @@ impl FailureKind {
             FailureKind::JailMissingRtkmem => C::JailMissingRtkmem,
             FailureKind::LoadTimeout => C::LoadTimeout,
             FailureKind::ReleaseTimeout => C::ReleaseTimeout,
+            FailureKind::PlaybackInfoFailed => C::PlaybackInfoFailed,
             FailureKind::Unspecified => C::Unspecified,
         }
     }
@@ -919,7 +924,7 @@ pub(crate) fn failure_actions(kind: FailureKind, cx: FailureContext) -> Vec<Fail
     use FailureAction as A;
     use FailureKind as K;
     let transient = matches!(kind, K::MediaSource | K::PlaybackInterrupted | K::LoadTimeout
-        | K::ReleaseTimeout | K::Unspecified);
+        | K::ReleaseTimeout | K::PlaybackInfoFailed | K::Unspecified);
     let mut v = Vec::with_capacity(4);
     match kind {
         // A device finding: nothing about the request changes it; only the repair can.
@@ -1062,6 +1067,22 @@ fn jail_error_shape() -> ErrorShape {
         detail: std::borrow::Cow::Borrowed(
             nj_platform::i18n::msg::widgets_reason_jail_help(),
         ),
+        no_pass: false,
+    }
+}
+
+/// The read-out for [`FailureKind::PlaybackInfoFailed`]: the resolve asked the server how to play
+/// the item and got no usable answer, so there is no route, no engine and no runtime signal — only
+/// the server's own status, when it gave one. `detail` carries that status ("HTTP 503") and nothing
+/// else: the request's URL and the item stay off the screen for the same reason they stay off
+/// `panel`.
+fn playback_info_error_shape(why: crate::catalog::NoAnswer) -> ErrorShape {
+    ErrorShape {
+        kind: FailureKind::PlaybackInfoFailed,
+        caption: nj_platform::i18n::msg::widgets_failure_playback_info_c(),
+        panel: nj_platform::i18n::msg::widgets_panel_playback_info(),
+        readout: nj_platform::i18n::msg::widgets_reason_playback_info(),
+        detail: why.status().map_or(std::borrow::Cow::Borrowed(""), |s| std::borrow::Cow::Owned(format!("HTTP {s}"))),
         no_pass: false,
     }
 }
@@ -1248,6 +1269,11 @@ pub(crate) fn error_now(ps: &crate::route::PlaybackSession) -> ErrorShape {
     if ps.jail_load_blocked {
         return jail_error_shape();
     }
+    // A resolve the server never answered: nothing ran, so none of the worker flags below belongs
+    // to this playback (issue #72).
+    if let Some(crate::route::ResolveFailure::Server(why)) = crate::route::play_resolution_failure(ps) {
+        return with_forced_playback_context(playback_info_error_shape(why), crate::route::forced_direct_play(ps));
+    }
     with_forced_playback_context(error_shape(
         SHARED.demux_no_video.load(Relaxed),
         crate::route::is_transcoding(ps),
@@ -1297,6 +1323,7 @@ fn failtest_arm(ps: &crate::route::PlaybackSession) -> Option<ErrorShape> {
         "tv" => error_shape(false, false, sub, None, RuntimeFailure::TvPipeline),
         "load_timeout" => error_shape(false, false, sub, None, RuntimeFailure::LoadTimeout),
         "jail" => jail_error_shape(),
+        "playback_info" => playback_info_error_shape(crate::catalog::NoAnswer::Status(503)),
         "none" => error_shape(false, false, sub, None, RuntimeFailure::Unknown),
         // Force Direct Play's own refusal (issue: the owner's photograph) — the route's real
         // verdict sentence for a video format the engine cannot take, through the real resolver.
@@ -2522,7 +2549,7 @@ pub(crate) fn every_failure_row() -> Vec<(FailureKind, FailureContext, Vec<Failu
     use FailureKind as K;
     let kinds = [K::DecisionRefused, K::PlaybackPolicy, K::NoVideoTranscodeTarget, K::NoVideoTrack,
         K::MediaSource, K::PlaybackInterrupted, K::TvPipeline, K::LoadTimeout, K::ReleaseTimeout,
-        K::JailMissingRtkmem, K::Unspecified];
+        K::JailMissingRtkmem, K::PlaybackInfoFailed, K::Unspecified];
     let mut out = Vec::new();
     for kind in kinds {
         for forced in [false, true] {
@@ -2602,6 +2629,7 @@ mod tests {
             (K::JailMissingRtkmem, "jail_missing_rtkmem"),
             (K::LoadTimeout, "load_timeout"),
             (K::ReleaseTimeout, "release_timeout"),
+            (K::PlaybackInfoFailed, "playback_info_failed"),
             (K::Unspecified, "unspecified"),
         ];
         for (kind, code) in table {

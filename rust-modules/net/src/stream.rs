@@ -777,7 +777,9 @@ pub enum HttpOpenError {
 enum ConnectAttempt {
     Connected,
     TimedOut,
-    Failed,
+    /// The `errno` (or `SO_ERROR`) that ended the attempt: ECONNREFUSED, EHOSTUNREACH and
+    /// ENETUNREACH are three different answers to "why did nothing reach the server".
+    Failed(c_int),
     Stopped,
 }
 
@@ -801,20 +803,21 @@ unsafe fn connect_timeout_cause(
 ) -> ConnectAttempt {
     let flags = libc::fcntl(fd, libc::F_GETFL, 0);
     if flags < 0 {
-        return ConnectAttempt::Failed;
+        return ConnectAttempt::Failed(errno());
     }
     let restore = |outcome: ConnectAttempt| -> ConnectAttempt {
         libc::fcntl(fd, libc::F_SETFL, flags);
         outcome
     };
     if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-        return ConnectAttempt::Failed;
+        return ConnectAttempt::Failed(errno());
     }
     if libc::connect(fd, sa, salen) == 0 {
         return restore(ConnectAttempt::Connected); // connected immediately (loopback / same host)
     }
-    if errno() != libc::EINPROGRESS {
-        return restore(ConnectAttempt::Failed);
+    let e = errno();
+    if e != libc::EINPROGRESS {
+        return restore(ConnectAttempt::Failed(e));
     }
     let mut pfd = libc::pollfd {
         fd,
@@ -848,8 +851,9 @@ unsafe fn connect_timeout_cause(
             }
             return restore(ConnectAttempt::TimedOut); // the host is not answering
         }
-        if errno() != libc::EINTR {
-            return restore(ConnectAttempt::Failed);
+        let e = errno();
+        if e != libc::EINTR {
+            return restore(ConnectAttempt::Failed(e));
         }
         end = Instant::now(); // a signal ate the wait; poll once more without blocking again
     }
@@ -863,9 +867,11 @@ unsafe fn connect_timeout_cause(
         &mut err as *mut _ as *mut c_void,
         &mut elen,
     ) < 0
-        || err != 0
     {
-        return restore(ConnectAttempt::Failed);
+        return restore(ConnectAttempt::Failed(errno()));
+    }
+    if err != 0 {
+        return restore(ConnectAttempt::Failed(err));
     }
     restore(ConnectAttempt::Connected)
 }
@@ -1022,6 +1028,76 @@ unsafe fn resolve(host: &str, port: c_int) -> Option<AddrList> {
     Some(AddrList { head: res })
 }
 
+/// How one address of a dial ended, for [`connect_failed_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TryOutcome {
+    /// `socket()` refused the family (no IPv6 on this kernel, say); the errno it gave.
+    NoSocket(c_int),
+    TimedOut,
+    Failed(c_int),
+}
+
+/// One address the walk dialled: its family, how it ended, and how long it took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnectTry {
+    family: c_int,
+    outcome: TryOutcome,
+    ms: u32,
+}
+
+/// The event-log line for a dial in which no address connected. It names no host or address —
+/// only each attempt's family, outcome and duration — because what it has to answer is WHICH way
+/// the dial failed: a refusal, an unreachable route, or a budget the first dead address spent
+/// before the second was ever tried (the walk shares one budget; a `0ms` timeout on a later
+/// address is that starvation, visible). Pure, so it is graded on the host without a socket.
+fn connect_failed_line(method: &str, path: &str, budget_ms: c_int, tries: &[ConnectTry]) -> String {
+    let family = |f: c_int| match f {
+        libc::AF_INET => "v4",
+        libc::AF_INET6 => "v6",
+        _ => "other",
+    };
+    let shown: Vec<String> = tries
+        .iter()
+        .take(8)
+        .map(|t| match t.outcome {
+            TryOutcome::NoSocket(e) => format!("{}:no-socket(errno={e})", family(t.family)),
+            TryOutcome::TimedOut => format!("{}:timeout@{}ms", family(t.family), t.ms),
+            TryOutcome::Failed(e) => format!("{}:{}@{}ms", family(t.family), errno_name(e), t.ms),
+        })
+        .collect();
+    let more = tries.len().saturating_sub(shown.len());
+    let more = if more > 0 { format!(",+{more} more") } else { String::new() };
+    format!(
+        "stream: {method} {} CONNECT FAILED budget={budget_ms}ms addresses={} [{}{more}]",
+        log_endpoint(path),
+        tries.len(),
+        shown.join(",")
+    )
+}
+
+/// The event-log line for a fresh connection that never produced a response head: the send
+/// failed, the server closed, or the header wait ran out. Pure, as above.
+fn no_response_head_line(method: &str, path: &str, connect_ms: u32, waited_ms: u32) -> String {
+    format!(
+        "stream: {method} {} NO RESPONSE HEAD connected_after={connect_ms}ms waited={waited_ms}ms",
+        log_endpoint(path)
+    )
+}
+
+/// The handful of connect errnos worth a name in a log a person pastes into an issue; any other
+/// is printed as its number.
+fn errno_name(e: c_int) -> String {
+    match e {
+        libc::ECONNREFUSED => "refused".into(),
+        libc::EHOSTUNREACH => "host-unreachable".into(),
+        libc::ENETUNREACH => "net-unreachable".into(),
+        libc::ETIMEDOUT => "timed-out".into(),
+        libc::EADDRNOTAVAIL => "addr-not-available".into(),
+        libc::EACCES | libc::EPERM => "not-permitted".into(),
+        e => format!("errno={e}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectFailure {
     TimedOut,
@@ -1056,6 +1132,7 @@ unsafe fn connect_any_result(
     head: *const libc::addrinfo,
     budget_ms: c_int,
     pacer: &mut Pacer,
+    tries: &mut Vec<ConnectTry>,
 ) -> Result<c_int, ConnectFailure> {
     let started = std::time::Instant::now();
     let mut ai = head;
@@ -1065,17 +1142,27 @@ unsafe fn connect_any_result(
         ai = a.ai_next;
         let fd = libc::socket(a.ai_family, a.ai_socktype, a.ai_protocol);
         if fd < 0 {
-            continue; // a family the kernel will not give us (no IPv6 in this build) — try the next
+            // a family the kernel will not give us (no IPv6 in this build) — try the next
+            tries.push(ConnectTry { family: a.ai_family, outcome: TryOutcome::NoSocket(errno()), ms: 0 });
+            continue;
         }
         hs.set_fd(fd); // PUBLISHED before connect, per attempt — see the doc above
                        // Clamped to the budget before the subtraction, so what `connect_timeout` is handed is in
                        // [0, budget] whatever the clock did — a `u128` cast of a negative budget would otherwise
                        // come back enormous and hand the LAST attempt an unbounded-looking wait.
         let spent = started.elapsed().as_millis().min(budget_ms.max(0) as u128) as c_int;
-        match connect_timeout_cause(fd, a.ai_addr, a.ai_addrlen, budget_ms.max(0) - spent, pacer) {
+        let attempt_started = std::time::Instant::now();
+        let attempt = connect_timeout_cause(fd, a.ai_addr, a.ai_addrlen, budget_ms.max(0) - spent, pacer);
+        let ms = attempt_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        match attempt {
             ConnectAttempt::Connected => return Ok(fd),
-            ConnectAttempt::TimedOut => timed_out = true,
-            ConnectAttempt::Failed => {}
+            ConnectAttempt::TimedOut => {
+                timed_out = true;
+                tries.push(ConnectTry { family: a.ai_family, outcome: TryOutcome::TimedOut, ms });
+            }
+            ConnectAttempt::Failed(e) => {
+                tries.push(ConnectTry { family: a.ai_family, outcome: TryOutcome::Failed(e), ms });
+            }
             ConnectAttempt::Stopped => {
                 close_owned(hs);
                 return Err(ConnectFailure::Stopped); // the caller's stop, not a dead address
@@ -1097,7 +1184,7 @@ unsafe fn connect_any_result(
 
 #[cfg(test)]
 unsafe fn connect_any(hs: &HttpStream, head: *const libc::addrinfo, budget_ms: c_int) -> c_int {
-    connect_any_result(hs, head, budget_ms, &mut Pacer::new(&mut NoCheckpoint)).unwrap_or(-1)
+    connect_any_result(hs, head, budget_ms, &mut Pacer::new(&mut NoCheckpoint), &mut Vec::new()).unwrap_or(-1)
 }
 
 unsafe fn set_socket_timeouts(fd: c_int, recv_timeout_ms: c_int, send_timeout_ms: c_int) {
@@ -1438,7 +1525,9 @@ fn http_open_with_timeouts_body(
             }
             None => (base_connect_ms, false),
         };
-        let fd = match connect_any_result(hs, list.head, connect_budget_ms, pacer) {
+        let mut tries = Vec::new();
+        let dial_started = Instant::now();
+        let fd = match connect_any_result(hs, list.head, connect_budget_ms, pacer, &mut tries) {
             Ok(fd) => fd,
             Err(ConnectFailure::Aborted) => return Err(HttpOpenError::Aborted),
             Err(ConnectFailure::Stopped) => return Err(HttpOpenError::Stopped),
@@ -1446,9 +1535,11 @@ fn http_open_with_timeouts_body(
                 return Err(HttpOpenError::Deadline);
             }
             Err(ConnectFailure::TimedOut | ConnectFailure::Transport) => {
+                nj_base::eventlog::log(&connect_failed_line(method, &path_s, connect_budget_ms, &tries));
                 return Err(HttpOpenError::Transport);
             }
         };
+        let connected_after_ms = dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if hs.interrupted() {
             close_owned(hs); // connected through a teardown: retire it rather than send on it
             return Err(HttpOpenError::Aborted);
@@ -1465,7 +1556,8 @@ fn http_open_with_timeouts_body(
         // remain the ordinary inactivity contract; `open_deadline` below is the separate absolute
         // conservation snapshot and is removed at the header/body boundary.
         set_socket_timeouts(fd, recv_timeout_ms, send_timeout_ms);
-        perform_http_request(
+        let sent_at = Instant::now();
+        let result = perform_http_request(
             hs,
             fd,
             &host_s,
@@ -1477,7 +1569,21 @@ fn http_open_with_timeouts_body(
             restore_media_timeouts,
             pacer,
             body,
-        )
+        );
+        // A non-2xx status logs itself where it is parsed; a TRANSPORT failure on a fresh dial
+        // (the send failed, or no complete response head arrived) said nothing at all, which left
+        // "connected but the server never answered" indistinguishable from "never connected".
+        // The keep-alive reuse above stays quiet: a stale idle socket failing there is routine
+        // and is answered by this very redial.
+        if matches!(result, Err(HttpOpenError::Transport)) {
+            nj_base::eventlog::log(&no_response_head_line(
+                method,
+                &path_s,
+                connected_after_ms,
+                sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            ));
+        }
+        result
     }
 }
 

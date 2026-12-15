@@ -1071,7 +1071,7 @@ fn provider_key(scheme: &str) -> &'static str {
     }
 }
 
-fn parse<T: DeserializeOwned>(path: &str, body: &[u8]) -> Option<T> {
+pub(super) fn parse<T: DeserializeOwned>(path: &str, body: &[u8]) -> Option<T> {
     match serde_json::from_slice::<T>(body) {
         Ok(v) => Some(v),
         Err(e) => {

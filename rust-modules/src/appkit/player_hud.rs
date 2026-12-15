@@ -1134,7 +1134,7 @@ fn failure_glyph(kind: crate::player::FailureKind) -> crate::ui::icons::Icon {
     use crate::player::FailureKind as K;
     use crate::ui::icons::Icon;
     match kind {
-        K::DecisionRefused | K::NoVideoTranscodeTarget => Icon::ServerBadgeXmark,
+        K::DecisionRefused | K::NoVideoTranscodeTarget | K::PlaybackInfoFailed => Icon::ServerBadgeXmark,
         K::JailMissingRtkmem => Icon::LockBadgeAlert,
         K::LoadTimeout | K::ReleaseTimeout => Icon::ClockBadgeAlert,
         _ => Icon::Alert,

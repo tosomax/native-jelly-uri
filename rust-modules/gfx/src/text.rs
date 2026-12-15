@@ -139,6 +139,11 @@ struct SdlColor {
 extern "C" {
     fn TTF_Init() -> c_int;
     fn TTF_OpenFont(file: *const c_char, ptsize: c_int) -> *mut TtfFont;
+    /// SDL's last error string — what `TTF_GetError` (a macro for this) reads after a failed
+    /// `TTF_OpenFont`. Core SDL2, not SDL_ttf, so the SDL_ttf symbol warning below does not apply:
+    /// `libSDL2-2.0.so.0` exports it on all 14 firmware inventories
+    /// (`tools/fwcompat.py --lib libSDL2-2.0.so.0 --grep '^SDL_GetError$'`, 3.9.2 through 11.2.0).
+    fn SDL_GetError() -> *const c_char;
     fn TTF_RenderUTF8_Blended(
         font: *mut TtfFont,
         text: *const c_char,
@@ -877,18 +882,83 @@ unsafe fn link_font(link: Link, sz: c_int, bold: c_int) -> *mut TtfFont {
         Link::Cjk => &mut *addr_of_mut!(FONTS_CJK),
         _ => &mut *addr_of_mut!(FONTS_SYS),
     };
-    if arr[sz].is_null() {
+    let failed = &mut *addr_of_mut!(LINK_OPEN_FAILED);
+    let li = link as usize;
+    if arr[sz].is_null() && !failed[li][sz] {
         let file = link_file(link);
-        let Ok(c) = CString::new(file.into_os_string().into_encoded_bytes()) else {
+        let Ok(c) = CString::new(file.clone().into_os_string().into_encoded_bytes()) else {
+            failed[li][sz] = true;
             return std::ptr::null_mut();
         };
         arr[sz] = TTF_OpenFont(c.as_ptr(), sz as c_int);
         if !arr[sz].is_null() {
             // The same light-hinting contract the base face is opened under (see `font_at`).
             TTF_SetFontHinting(arr[sz], TTF_HINTING_LIGHT);
+        } else {
+            // Remembered, so a face that will not open is not re-opened on every text-cache miss
+            // (a 21 MB file, every frame a CJK label is uncached). Logged once per link, WITH the
+            // size and SDL's reason: issue #79's set read the CJK cmap fine (`font chain: Cjk …
+            // codepoints=44810`) and still drew every CJK run as boxes, and nothing said why.
+            failed[li][sz] = true;
+            let reason = {
+                let e = SDL_GetError();
+                if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
+            };
+            let logged = &mut *addr_of_mut!(LINK_OPEN_FAIL_LOGGED);
+            if !logged[li] {
+                logged[li] = true;
+                log(&format!(
+                    "font chain: {link:?} face would not open at size {sz} — {}: {reason}",
+                    file.display()
+                ));
+            }
         }
     }
     arr[sz]
+}
+
+/// **The face one run is drawn AND measured with** — the single choice both [`render_runs`] and
+/// the run measurer make, so a label is never laid out at one width and drawn at another. The
+/// run's own link; if that face will not open, the next link that covers the whole run
+/// ([`substitute_link`]); failing that, the base face, which draws the run's .notdef boxes — the
+/// pre-chain result for that run only. Null only when the base face itself is unavailable.
+unsafe fn run_face(link: Link, run: &str, sz: c_int, bold: c_int) -> *mut TtfFont {
+    let f = link_font(link, sz, bold);
+    if !f.is_null() || link == Link::Base {
+        return f;
+    }
+    substitute_link(link, run, |l, cp| link_covers(l, cp), |l| !link_font(l, sz, bold).is_null())
+        .map(|next| link_font(next, sz, bold))
+        .filter(|f| !f.is_null())
+        .unwrap_or_else(|| font_at(sz, bold))
+}
+
+/// Per link and pixel size: `TTF_OpenFont` already failed there (see [`link_font`]).
+static mut LINK_OPEN_FAILED: [[bool; FONT_SLOTS]; 3] = [[false; FONT_SLOTS]; 3];
+/// Per link: its open failure has been logged.
+static mut LINK_OPEN_FAIL_LOGGED: [bool; 3] = [false; 3];
+
+/// **Which face draws a run whose own face will not open.** The next link down the chain that
+/// covers EVERY character of the run and whose face opens; `None` when there is none, and the run
+/// then takes the base face's .notdef boxes as before.
+///
+/// Issue #79: on a webOS 4.4 set the bundled CJK face was readable but drew nothing, so every CJK
+/// run fell straight to boxes — even though the television's own `DroidSansFallback.ttf`, the
+/// chain's next link, exists precisely to stand behind it. Pure over its two oracles, so the
+/// choice is host-tested without a font.
+fn substitute_link(
+    failed: Link,
+    run: &str,
+    covers: impl Fn(Link, u32) -> bool,
+    opens: impl Fn(Link) -> bool,
+) -> Option<Link> {
+    CHAIN
+        .iter()
+        .copied()
+        .skip_while(|&l| l != failed)
+        .skip(1)
+        .filter(|&l| l != Link::Base)
+        .find(|&l| run.chars().all(|ch| covers(l, ch as u32)) && opens(l))
 }
 
 /// A string's split into single-face runs. Fixed capacity so the common path allocates nothing;
@@ -1012,10 +1082,7 @@ unsafe fn render_runs(
     };
     let (mut w, mut below) = (0i32, TTF_FontHeight(base) - base_asc);
     for &(link, from, to) in &runs.at[..runs.n] {
-        let f = link_font(link, sz, bold);
-        // A link whose face will not open is not fatal: fall back to the base face, which draws
-        // the run's .notdef boxes — the pre-chain result for that run only.
-        let f = if f.is_null() { base } else { f };
+        let f = run_face(link, &s[from..to], sz, bold);
         let Ok(c) = CString::new(&s[from..to]) else {
             free_all(&parts);
             return None;
@@ -1419,8 +1486,7 @@ fn measure_native_bounds(s: &CStr, sz: c_int, bold: c_int) -> ((f32, f32), bool)
             let mut below=if base.is_null() {0} else {TTF_FontHeight(base)-ascent};
             let mut complete = !base.is_null();
             for &(link, from, to) in &runs.at[..runs.n] {
-                let f = link_font(link, sz, bold);
-                let f = if f.is_null() { font_at(sz, bold) } else { f };
+                let f = run_face(link, &st[from..to], sz, bold);
                 let Ok(c) = CString::new(&st[from..to]) else {
                     complete = false;
                     continue;
@@ -2119,6 +2185,50 @@ mod tests {
             None => vec![(Link::Base, s)],
             Some(r) => r.at[..r.n].iter().map(|&(l, a, b)| (l, &s[a..b])).collect(),
         }
+    }
+
+    /// Issue #79: on a webOS 4.4 set the bundled CJK face was readable (its cmap logged 44810
+    /// codepoints) yet every CJK run on the detail page drew as boxes — names in a cast line
+    /// beside a readable "Carla Baratta", an overview, an episode title. A run whose face will
+    /// not open used to go straight to the base face's .notdef boxes. It now goes to the next link
+    /// that covers the WHOLE run and opens — the television's DroidSansFallback — and only to
+    /// the boxes when there is none.
+    #[test]
+    fn a_run_whose_face_will_not_open_falls_to_the_next_link_that_covers_it() {
+        let cov = chain();
+        let cjk = |cp: u32| cov[Link::Cjk as usize].is_some_and(|c| c.contains(cp));
+        // The TV's fallback face, modelled as covering the same CJK ground (measured on webOS
+        // 4.10.0, `Link::Sys`'s doc) — but not this one rare ideograph.
+        let rare = '𠀀';
+        let sys_covers = move |l: Link, cp: u32| match l {
+            Link::Sys => cjk(cp) && cp != rare as u32,
+            Link::Cjk => cjk(cp),
+            Link::Base => cov[Link::Base as usize].is_some_and(|c| c.contains(cp)),
+        };
+        let run = "加夫列尔·加西亚·马尔克斯";
+        assert_eq!(runs_of(run).len(), 5, "the transliterated name alternates CJK and the Latin middle dot");
+        let cjk_run = "加夫列尔";
+
+        assert_eq!(
+            substitute_link(Link::Cjk, cjk_run, sys_covers, |l| l == Link::Sys),
+            Some(Link::Sys),
+            "the CJK face would not open: the television's fallback draws the run"
+        );
+        assert_eq!(
+            substitute_link(Link::Cjk, cjk_run, sys_covers, |_| false),
+            None,
+            "no other face opens: the run keeps the base face's boxes, as before"
+        );
+        assert_eq!(
+            substitute_link(Link::Cjk, &format!("{cjk_run}{rare}"), sys_covers, |l| l == Link::Sys),
+            None,
+            "a face that cannot draw the WHOLE run is not a substitute: half a name in another face is worse"
+        );
+        assert_eq!(
+            substitute_link(Link::Sys, cjk_run, sys_covers, |_| true),
+            None,
+            "the last link has nothing after it, and the base face is never a substitute"
+        );
     }
 
     /// The one invariant the compositor's correctness rests on: the runs PARTITION the string —
