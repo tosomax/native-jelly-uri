@@ -102,6 +102,39 @@
 //! * **Determinism.** No hash maps anywhere: linear scans over vectors in fixed orders, so
 //!   the same inputs always produce the same output (or the same error).
 //!
+//! # Snapshot mapping (`map_snapshot_tracks`, container facts carried by the route)
+//!
+//! [`map_tracks`] above compares two lists the GLUE built from the service's own reports. The
+//! route now also carries the CONTAINER's audio facts frozen at the resolve
+//! (`route::AudioTrackFacts`: ordinal via `metadata::audio_ordinal`, codec, channels, ISO
+//! 639-2/3 `lang_code`, sid), and the service can list the same file's tracks in a DIFFERENT
+//! order than the container (device file `04a78e19…`: container `[dts 6 eng, ac3 6 ita]`,
+//! service `sourceInfo` `[ac3 6 it, dts 6 en]` — treating the container ordinal as a service
+//! index there selects the Italian AC3 while the app reports DTS English).
+//! [`map_snapshot_tracks`] is the forced container→service map for that pair:
+//!
+//! * **Language is canonicalized** through `metadata::lang_key` on BOTH sides (ISO 639-1
+//!   `"it"`/`"en"` from the service and 639-2/3 `"ita"`/`"eng"` from the server fold onto one
+//!   key; empty/unknown stays empty). Two known-but-different canonical languages are
+//!   incompatible — never a match.
+//! * **Exact-multiset fast path.** Descriptor = `(codec class, channels, canonical lang)`. When
+//!   the two sides' descriptor MULTISETS coincide exactly, occurrences pair stably: the k-th
+//!   container occurrence of a descriptor takes the k-th service occurrence. This is the one
+//!   place order pairs tracks — and only because the multiset equality proves both lists hold
+//!   the same tracks, so a duplicated descriptor (two `ac3 2 en`) resolves by occurrence
+//!   instead of declining (the `e69b596c…` DTS:X shape). Without multiset equality this
+//!   pairing never runs.
+//! * **Wildcard fallback.** When the multisets differ (an unstated channel count `0` or empty
+//!   language on one side), only the ONE perfect assignment over the compatibility graph
+//!   (codec class equal; channels equal-or-`0`; canonical lang equal-or-empty) is accepted —
+//!   zero assignments is `NoMatch`, more than one is `Ambiguous`, exactly as [`map_tracks`].
+//! * **PID** behaves as in [`map_tracks`]: pairing by PID only when the stated-PID multisets
+//!   coincide exactly (validated on codec, compatible channels and compatible canonical
+//!   language), the PID-less remainder by the rules above; otherwise PIDs are ignored.
+//! * Counts that differ decline `CountMismatch`; a multiset mismatch with no forced assignment
+//!   declines `NoMatch`/`Ambiguous`. [`map_tracks`] itself is unchanged (the glue's fallback
+//!   when no container snapshot exists).
+//!
 //! Integration note: `player/uri/mod.rs` (another lane) declares this module; the
 //! module-level `allow(dead_code)` below covers the staged interval before
 //! `player::uri::session` consumes `map_tracks` — drop it then.
@@ -371,6 +404,160 @@ pub fn map_tracks<S: ServiceTrackView>(
     Ok(assignment.iter().map(|&j| service[j].index()).collect())
 }
 
+/// The canonical language key of one snapshot descriptor: `metadata::lang_key` folds the
+/// ISO 639-1 spelling one side states (`"it"`) and the 639-2/3 spelling the other states
+/// (`"ita"`) onto one key; an empty/unknown tag stays empty (the compatibility wildcard).
+fn canonical_lang(raw: &str) -> String {
+    crate::metadata::lang_key(raw)
+        .map(|key| key.into_owned())
+        .unwrap_or_default()
+}
+
+/// Map CONTAINER facts frozen by the route to service indices: `result[k]` is the
+/// [`ServiceTrackView::index`] to hand `selectTrack` for the container track with the k-th
+/// smallest [`ContainerTrack::ordinal`]. This is [`map_tracks`]' container-snapshot sibling
+/// (module doc, "Snapshot mapping"): language canonicalized via `metadata::lang_key` on both
+/// sides, and duplicated descriptors paired by stable occurrence ONLY when the two sides'
+/// canonical descriptor multisets coincide exactly — otherwise exactly one perfect
+/// compatibility assignment may stand, and anything else declines.
+pub fn map_snapshot_tracks<S: ServiceTrackView>(
+    container: &[ContainerTrack],
+    service: &[S],
+) -> Result<Vec<i64>, TrackMapError> {
+    if container.len() != service.len() {
+        return Err(TrackMapError::CountMismatch);
+    }
+    let n = container.len();
+
+    // Container rows in ordinal order (stable: duplicate ordinals keep slice order), so
+    // `result[k]` aligns with the k-th smallest ordinal, as in `map_tracks`.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| container[i].ordinal);
+    let container_desc: Vec<Descriptor> = order
+        .iter()
+        .map(|&i| Descriptor {
+            codec: codec_class(&container[i].codec),
+            channels: container[i].channels,
+            lang: canonical_lang(&container[i].lang),
+        })
+        .collect();
+    let service_desc: Vec<Descriptor> = service
+        .iter()
+        .map(|s| Descriptor {
+            codec: codec_class(s.codec()),
+            channels: s.channels(),
+            lang: canonical_lang(s.lang()),
+        })
+        .collect();
+
+    let container_pids: Vec<Option<i64>> = order.iter().map(|&i| container[i].pid).collect();
+    let service_pids: Vec<Option<i64>> = service.iter().map(|s| s.pid()).collect();
+
+    let assignment = assign_snapshot(&container_desc, &service_desc, &container_pids, &service_pids)?;
+    Ok(assignment.iter().map(|&j| service[j].index()).collect())
+}
+
+/// The snapshot twin of [`assign`]: PID pairing when the stated-PID multisets coincide
+/// exactly (validated on codec class, compatible channels and compatible canonical language),
+/// the PID-less remainder by [`descriptor_snapshot_assignment`]; descriptors decide the whole
+/// list whenever the PID sets do not coincide. Rows are in ordinal order, columns in service
+/// declaration order; the lists have equal length (the caller checked).
+fn assign_snapshot(
+    container_desc: &[Descriptor],
+    service_desc: &[Descriptor],
+    container_pids: &[Option<i64>],
+    service_pids: &[Option<i64>],
+) -> Result<Vec<usize>, TrackMapError> {
+    let n = container_desc.len();
+
+    let mut container_set: Vec<i64> = container_pids.iter().filter_map(|p| *p).collect();
+    let mut service_set: Vec<i64> = service_pids.iter().filter_map(|p| *p).collect();
+    container_set.sort_unstable();
+    service_set.sort_unstable();
+    if container_set.is_empty() || container_set != service_set {
+        return descriptor_snapshot_assignment(container_desc, service_desc);
+    }
+
+    if has_duplicate_pid(container_pids) || has_duplicate_pid(service_pids) {
+        return Err(TrackMapError::NoMatch);
+    }
+    let mut assignment = vec![0usize; n];
+    for (row, pid) in container_pids.iter().enumerate() {
+        if let Some(pid) = pid {
+            let col = (0..n)
+                .find(|&j| service_pids[j] == Some(*pid))
+                .ok_or(TrackMapError::NoMatch)?;
+            // A PID pair is still validated: codec class must agree, channels must not
+            // contradict (0 = undeclared), and two KNOWN canonical languages must agree.
+            if container_desc[row].codec != service_desc[col].codec {
+                return Err(TrackMapError::NoMatch);
+            }
+            let want_ch = container_desc[row].channels;
+            let got_ch = service_desc[col].channels;
+            if got_ch != 0 && want_ch != 0 && want_ch != got_ch {
+                return Err(TrackMapError::NoMatch);
+            }
+            let want_lang = &container_desc[row].lang;
+            let got_lang = &service_desc[col].lang;
+            if !want_lang.is_empty() && !got_lang.is_empty() && want_lang != got_lang {
+                return Err(TrackMapError::NoMatch);
+            }
+            assignment[row] = col;
+        }
+    }
+
+    let rest_rows: Vec<usize> = (0..n).filter(|&i| container_pids[i].is_none()).collect();
+    let rest_cols: Vec<usize> = (0..n).filter(|&j| service_pids[j].is_none()).collect();
+    let container_rest: Vec<Descriptor> =
+        rest_rows.iter().map(|&i| container_desc[i].clone()).collect();
+    let service_rest: Vec<Descriptor> =
+        rest_cols.iter().map(|&j| service_desc[j].clone()).collect();
+    let rest_assignment = descriptor_snapshot_assignment(&container_rest, &service_rest)?;
+    for (k, &row) in rest_rows.iter().enumerate() {
+        assignment[row] = rest_cols[rest_assignment[k]];
+    }
+    Ok(assignment)
+}
+
+/// The snapshot descriptor phase. When the canonical descriptor multisets coincide EXACTLY
+/// the pairing is stable occurrence order (k-th container occurrence ↔ k-th service
+/// occurrence) — the sanctioned resolution for duplicated descriptors, available only under
+/// that equality. Otherwise a wildcard may stand only inside the ONE perfect compatibility
+/// assignment (`unique_perfect_assignment`); zero is `NoMatch`, more than one `Ambiguous`.
+/// The lists have equal length (the caller checked).
+fn descriptor_snapshot_assignment(
+    container_desc: &[Descriptor],
+    service_desc: &[Descriptor],
+) -> Result<Vec<usize>, TrackMapError> {
+    if let Some(assignment) = stable_multiset_assignment(container_desc, service_desc) {
+        return Ok(assignment);
+    }
+    let compat: Vec<Vec<bool>> = container_desc
+        .iter()
+        .map(|c| service_desc.iter().map(|s| c.compatible(s)).collect())
+        .collect();
+    unique_perfect_assignment(&compat)
+}
+
+/// Pair k-th container occurrence with k-th service occurrence of each descriptor, or `None`
+/// when the multisets differ (some container descriptor has no unused service counterpart —
+/// under equal length that is exactly multiset inequality). Positions are relative to the
+/// given lists (container in ordinal order, service in declaration order).
+fn stable_multiset_assignment(
+    container_desc: &[Descriptor],
+    service_desc: &[Descriptor],
+) -> Option<Vec<usize>> {
+    let n = container_desc.len();
+    let mut used = vec![false; n];
+    let mut assignment = vec![0usize; n];
+    for (row, want) in container_desc.iter().enumerate() {
+        let col = (0..n).find(|&j| !used[j] && &service_desc[j] == want)?;
+        used[col] = true;
+        assignment[row] = col;
+    }
+    Some(assignment)
+}
+
 /// Pair every row with a column: by exact PID when the two sides' PID sets coincide
 /// exactly, by descriptor for the rest — and by descriptor for the whole list whenever
 /// the sets do not coincide (module doc, "PID first"). Rows are in ordinal order,
@@ -458,8 +645,6 @@ fn descriptor_assignment(
     container_desc: &[Descriptor],
     service_desc: &[Descriptor],
 ) -> Result<Vec<usize>, TrackMapError> {
-    let n = container_desc.len();
-
     // v2 point 3: a repeated normalized descriptor on either side is `Ambiguous`,
     // always — the service's order is exactly what cannot be trusted to separate them,
     // even when both lists happen to line up. (This also covers identical rows feeding
@@ -472,8 +657,16 @@ fn descriptor_assignment(
         .iter()
         .map(|c| service_desc.iter().map(|s| c.compatible(s)).collect())
         .collect();
+    unique_perfect_assignment(&compat)
+}
 
-    let Some(assignment) = find_perfect_assignment(&compat) else {
+/// The ONE perfect assignment of a compatibility matrix, or the typed refusal: none ->
+/// `NoMatch`, more than one -> `Ambiguous`. Shared by [`descriptor_assignment`] (after its
+/// duplicate refusal) and [`descriptor_snapshot_assignment`]'s wildcard fallback.
+fn unique_perfect_assignment(compat: &[Vec<bool>]) -> Result<Vec<usize>, TrackMapError> {
+    let n = compat.len();
+
+    let Some(assignment) = find_perfect_assignment(compat) else {
         return Err(TrackMapError::NoMatch);
     };
 
@@ -1284,5 +1477,126 @@ mod tests {
             svc(2, "AAC", 6, "eng"),
         ];
         assert_eq!(map_tracks(&container, &service), Ok(vec![1, 2, 0]));
+    }
+
+    // ---- map_snapshot_tracks: the container facts the route froze vs the service list ----
+
+    /// The device case (`04a78e19…`): container `[dts 6 eng, ac3 6 ita]` (Jellyfin/ffprobe
+    /// order, ISO 639-2/3), service `sourceInfo` `[ac3 6 it, dts 6 en]` (ISO 639-1). The
+    /// canonical multisets coincide, so the map is forced — inverted: `[1, 0]`.
+    #[test]
+    fn snapshot_inverted_device_order_with_mixed_lang_spellings() {
+        let container = [ct(0, "dts", 6, "eng"), ct(1, "ac3", 6, "ita")];
+        let service = [svc(0, "AC3", 6, "it"), svc(1, "DTS", 6, "en")];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![1, 0]));
+    }
+
+    /// The DTS:X shape (`e69b596c…`): `[dts 8 en, ac3 2 en, ac3 2 en]` on both sides. The two
+    /// AC3 descriptors are duplicates, which `map_tracks` declines — the snapshot map pairs
+    /// occurrences stably because the multisets coincide exactly: `[0, 1, 2]`.
+    #[test]
+    fn snapshot_duplicate_ac3_pair_by_occurrence() {
+        let container = [
+            ct(0, "dts", 8, "eng"),
+            ct(1, "ac3", 2, "eng"),
+            ct(2, "ac3", 2, "eng"),
+        ];
+        let service = [
+            svc(0, "DTS", 8, "en"),
+            svc(1, "AC3", 2, "en"),
+            svc(2, "AC3", 2, "en"),
+        ];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![0, 1, 2]));
+    }
+
+    /// Duplicates with the service order permuted around them: occurrence pairing still
+    /// resolves every row — container AC3 #0 takes the FIRST service AC3 (index 0), #1 the
+    /// second (index 2).
+    #[test]
+    fn snapshot_duplicate_ac3_permuted_service_pairs_by_occurrence() {
+        let container = [
+            ct(0, "dts", 8, "eng"),
+            ct(1, "ac3", 2, "eng"),
+            ct(2, "ac3", 2, "eng"),
+        ];
+        let service = [
+            svc(0, "AC3", 2, "en"),
+            svc(1, "DTS", 8, "en"),
+            svc(2, "AC3", 2, "en"),
+        ];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![1, 0, 2]));
+    }
+
+    /// A multiset mismatch declines: no stable pairing exists under inequality, and no
+    /// compatibility assignment either (the container AC3 matches nothing the service holds).
+    #[test]
+    fn snapshot_multiset_mismatch_is_no_match() {
+        let container = [ct(0, "dts", 6, "eng"), ct(1, "ac3", 6, "ita")];
+        let service = [svc(0, "DTS", 6, "en"), svc(1, "AAC", 2, "en")];
+        assert_eq!(
+            map_snapshot_tracks(&container, &service),
+            Err(TrackMapError::NoMatch)
+        );
+    }
+
+    /// Multisets differ only by an unstated channel count, and the wildcard leaves TWO
+    /// perfect assignments over the duplicated rows: declined `Ambiguous`, never guessed.
+    #[test]
+    fn snapshot_wildcard_multiset_mismatch_with_two_assignments_is_ambiguous() {
+        let container = [ct(0, "aac", 2, "eng"), ct(1, "aac", 2, "eng")];
+        let service = [svc(0, "AAC", 2, "en"), svc(1, "AAC", 0, "")];
+        assert_eq!(
+            map_snapshot_tracks(&container, &service),
+            Err(TrackMapError::Ambiguous)
+        );
+    }
+
+    /// Unknown channels/language on the service side stand in only when the assignment is
+    /// unique (one track, nothing else claiming it).
+    #[test]
+    fn snapshot_unknown_channels_and_lang_wildcard_unique() {
+        let container = [ct(0, "aac", 6, "eng")];
+        let service = [svc(3, "AAC", 0, "")];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![3]));
+    }
+
+    /// Two KNOWN canonical languages that differ are incompatible, even at equal codec and
+    /// channels — the exact-canonical preference is a hard edge, not a tie-break.
+    #[test]
+    fn snapshot_known_lang_conflict_is_no_match() {
+        let container = [ct(0, "aac", 2, "eng")];
+        let service = [svc(0, "AAC", 2, "fra")];
+        assert_eq!(
+            map_snapshot_tracks(&container, &service),
+            Err(TrackMapError::NoMatch)
+        );
+    }
+
+    /// PIDs present on both sides with coinciding sets still pair by PID inside the snapshot
+    /// map (identical descriptors, inverted service order).
+    #[test]
+    fn snapshot_pid_pairs_identical_descriptors() {
+        let container = [
+            ct_pid(0, "aac", 2, "", 256),
+            ct_pid(1, "aac", 2, "", 257),
+        ];
+        let service = [
+            svc_pid(7, "AAC", 2, "", 257),
+            svc_pid(3, "AAC", 2, "", 256),
+        ];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![3, 7]));
+    }
+
+    #[test]
+    fn snapshot_count_mismatch_and_both_empty() {
+        let container = [ct(0, "aac", 2, "eng"), ct(1, "aac", 2, "ita")];
+        let service = [svc(0, "AAC", 2, "en")];
+        assert_eq!(
+            map_snapshot_tracks(&container, &service),
+            Err(TrackMapError::CountMismatch)
+        );
+        let empty_c: [ContainerTrack; 0] = [];
+        let empty_s: [FakeService; 0] = [];
+        assert_eq!(map_snapshot_tracks(&empty_c, &empty_s), Ok(vec![]));
     }
 }
