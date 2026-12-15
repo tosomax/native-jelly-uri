@@ -37,11 +37,12 @@
 //! window exactly as it draws a sidecar over the feed; and (3) the URI pump
 //! publishes the service clock into `SHARED.playpos_ns`, which that renderer
 //! samples. So [`prepare_uri_subtitles`] fetches and installs the selected
-//! track's file BEFORE the session begins: every cue is in memory before the
-//! first play, there is no post-play fetch left to fail, and anything that
-//! cannot be obtained that way (an unsupported format, no carried facts, a
-//! failed fetch) declines to the feed at the choice point — never a silent
-//! loss. A PGS track is carried the same way, in bitmap form: the raw
+//! track's file BEFORE the session begins: for text every cue is in memory
+//! before the first play, so no fetch exists after the play to fail; for PGS
+//! the bounded fetch runs on a worker and the pump installs it when it lands
+//! (a failure there declines into the one handoff, never a silent loss), and
+//! anything that cannot be obtained declines to the feed at the choice point.
+//! A PGS track is carried the same way, in bitmap form: the raw
 //! `Stream.pgs` bytes install as a `player::uri::pgs` source and the pump
 //! decodes due display sets through the existing bitmap renderer, so the play
 //! stays on the TV pipeline (Dolby Vision / DTS:X intact) instead of handing
@@ -256,7 +257,7 @@ impl SubtitleDecline {
             SubtitleDecline::BitmapUnsupported => {
                 "selected bitmap subtitle not carried by the TV-player lane"
             }
-            SubtitleDecline::FetchFailed => "selected subtitle fetch failed before play",
+            SubtitleDecline::FetchFailed => "selected subtitle fetch failed",
         };
         format!(
             "player: TV-player play declined to the feed, {why} ({})",
@@ -492,6 +493,10 @@ pub(crate) fn prepare_uri_subtitles_async<F: Fn(&str, &str) -> Option<Vec<u8>> +
             sid,
         };
         super::sidecar::deselect();
+        // No previous source may survive into this play's pending window:
+        // stop first (the callers' teardowns already do, but the invariant
+        // belongs to the install path itself).
+        pgs::stop();
         return if pgs::start_pending(fetch, opener, identity, url) {
             Ok(())
         } else {
