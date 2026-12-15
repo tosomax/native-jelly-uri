@@ -244,9 +244,35 @@ struct Readmit {
     in_flight: bool,
     due: u32,
     attempt: u32,
+    /// The error the last failed attempt was logged with — so a server that stays away for an
+    /// hour says so a few times while the back-off grows, then again only when the reason changes.
+    last_logged: Option<crate::jf::auth::AuthError>,
 }
 
-static READMIT: std::sync::Mutex<Readmit> = std::sync::Mutex::new(Readmit { in_flight: false, due: 0, attempt: 0 });
+static READMIT: std::sync::Mutex<Readmit> =
+    std::sync::Mutex::new(Readmit { in_flight: false, due: 0, attempt: 0, last_logged: None });
+
+/// The back-off step from which a repeated failure is no longer logged. Attempts grow 5 s, 10 s,
+/// 20 s, 40 s; past that the delay stops growing, and so does anything new a repeat could say.
+const READMIT_LOGGED_ATTEMPTS: u32 = 4;
+
+/// The event-log line for a failed re-admission, or `None` when it would only repeat the last
+/// one. A failed attempt used to be silent (issue #66: a log that showed the boot's one refusal
+/// and then nothing, so no one could tell whether the retries were running, or why they failed).
+fn readmit_failure_line(
+    attempt: u32,
+    error: &crate::jf::auth::AuthError,
+    last_logged: Option<&crate::jf::auth::AuthError>,
+    retry_ms: u32,
+) -> Option<String> {
+    if attempt > READMIT_LOGGED_ATTEMPTS && last_logged == Some(error) {
+        return None;
+    }
+    Some(format!(
+        "jf: unencrypted connection not proved again (attempt {attempt}: {error:?}) — retrying in {}s",
+        retry_ms / 1000
+    ))
+}
 
 /// **Keep the active user's unencrypted connection admitted**, once per frame. Its grant dies with
 /// the network (the app returning to the foreground) and is never minted when the server could not
@@ -272,7 +298,8 @@ pub(super) fn step_plaintext(now: u32) {
         r.in_flight = true;
     }
     nj_base::task::spawn_small("jf readmit", move || {
-        let admitted = crate::jf::plaintext::admit(&origin, &server_id).is_ok();
+        let outcome = crate::jf::plaintext::admit(&origin, &server_id);
+        let admitted = outcome.is_ok();
         if admitted {
             // The registry blanked this server's token when its grant ended: put it back.
             crate::catalog::install(&origin, &user.token, None, crate::catalog::ConnectionFacts::default());
@@ -280,10 +307,53 @@ pub(super) fn step_plaintext(now: u32) {
         }
         let mut r = READMIT.lock().unwrap_or_else(|e| e.into_inner());
         r.in_flight = false;
-        r.attempt = if admitted { 0 } else { (r.attempt + 1).min(4) };
-        let wait_ms = 5_000u32 << r.attempt.min(3);
-        r.due = now.wrapping_add(wait_ms.min(60_000));
+        // Counted uncapped (saturating) so the log can tell the fifth failure from the fourth;
+        // the delay below still stops growing at 40 s.
+        let failures = if admitted { 0 } else { r.attempt.saturating_add(1) };
+        r.attempt = failures;
+        let wait_ms = (5_000u32 << failures.min(3)).min(60_000);
+        r.due = now.wrapping_add(wait_ms);
+        match outcome {
+            Ok(()) => r.last_logged = None,
+            Err(error) => {
+                if let Some(line) = readmit_failure_line(failures, &error, r.last_logged.as_ref(), wait_ms) {
+                    log(&line);
+                }
+                r.last_logged = Some(error);
+            }
+        }
         drop(r);
         nj_machine::idle::invalidate();
     });
+}
+
+#[cfg(test)]
+mod readmit_log_tests {
+    use super::readmit_failure_line;
+    use crate::jf::auth::AuthError;
+
+    /// Issue #66: every failed re-admission was silent. The first few now say why, with the delay
+    /// before the next; once the back-off stops growing a repeat of the same error is quiet, and a
+    /// CHANGED error is said again, however late.
+    #[test]
+    fn failed_readmissions_are_logged_until_the_backoff_settles() {
+        let line = readmit_failure_line(1, &AuthError::Unreachable, None, 10_000).expect("first failure is logged");
+        assert_eq!(line, "jf: unencrypted connection not proved again (attempt 1: Unreachable) — retrying in 10s");
+        for attempt in 2..=4 {
+            assert!(
+                readmit_failure_line(attempt, &AuthError::Unreachable, Some(&AuthError::Unreachable), 40_000).is_some(),
+                "attempt {attempt} still logged while the back-off grows"
+            );
+        }
+        assert_eq!(
+            readmit_failure_line(5, &AuthError::Unreachable, Some(&AuthError::Unreachable), 40_000),
+            None,
+            "a settled back-off repeating itself is not logged"
+        );
+        assert!(
+            readmit_failure_line(9, &AuthError::NotJellyfin, Some(&AuthError::Unreachable), 40_000)
+                .is_some_and(|l| l.contains("NotJellyfin")),
+            "a changed reason is logged whenever it happens"
+        );
+    }
 }

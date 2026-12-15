@@ -154,7 +154,7 @@ const NATIVE_CLOCK_STOPPED_MS: u32 = NATIVE_POSITION_PERIOD_MS * NATIVE_CLOCK_SI
 /// When the silence observation was last restarted, in [`super::vclock_ms`] milliseconds.
 ///
 /// Every state that legitimately stops the native clock — user Pause, an internal rebuffer hold,
-/// a stage below `Playing`, a route that is not segmented HLS — restarts it, because otherwise a
+/// a stage below `Playing`, a route no stall hold applies to (`stall_hold_applies`) — restarts it, because otherwise a
 /// viewer who paused for a minute would resume straight into an internal hold. Main-thread only;
 /// an atomic merely to avoid a `static mut`.
 static CLOCK_WATCH_SINCE_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -248,8 +248,34 @@ fn rebuffer_request_is_current(
 /// Stop the INTERNAL A/V clock at a physical reserve boundary while leaving demux and feeding
 /// alive. This is intentionally not `TX.paused`: the viewer did not pause, and the whole point is
 /// to keep acquiring until `try_prime` sees enough measured runway to resume smoothly.
+/// **Which streams a stall may hold the clock for.** Segmented HLS, as it always was, and — since
+/// issue #63 — a Direct Play (or other progressive) stream fed through the two AU queues, until the
+/// demuxer has pushed the file's last access unit: a clock that stops after EOF is the end of the
+/// file, not a stall, and no hold could ever be refilled there.
+///
+/// Before #63 a progressive stream had no hold at all. When its video lane ran dry the pipeline
+/// stopped on its own with nothing recording it, the viewer's Pause/Play then restarted it on a
+/// prime that measured no runway, and the picture caught up by dropping frames while the sound
+/// stayed offset until the item was restarted. A held clock restarts both lanes from the same
+/// position through `try_prime`'s balanced prime (`engine::direct_rebuffer_ready`).
+fn stall_hold_applies(segmented_hls: bool, stream_queues: bool, eos_pushed: bool) -> bool {
+    segmented_hls || (stream_queues && !eos_pushed)
+}
+
+/// **A Direct Play hold needs a clock that has run.** `silence_ms` is `None` until the position
+/// callback has fired once in this session or seek epoch, and until then the content-time reserve
+/// reads zero only because nothing has been presented yet — not because a lane ran dry. Measured on
+/// the C1 (webOS 6.5.3, 2026-12-13): every Direct Play start took a hold at
+/// `buf=0ms silent=-1ms` and released it 301 ms later with 1.6 s in both lanes, so the fix for
+/// #63 cost each start a third of a second and wrote a stall line that was never a stall.
+/// Segmented HLS keeps its own arming, unchanged.
+fn direct_hold_may_begin(segmented_hls: bool, silence_ms: Option<u32>) -> bool {
+    segmented_hls || silence_ms.is_some()
+}
+
 fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread, eng: &mut Engine) {
-    if !crate::route::is_segmented_hls(ps)
+    let segmented_hls = crate::route::is_segmented_hls(ps);
+    if !stall_hold_applies(segmented_hls, eng.uses_stream_queues(), eng.eos_pushed)
         || eng.stage < Stage::Playing
         || eng.prime_play
         || TX.paused.load(Relaxed)
@@ -258,6 +284,10 @@ fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread,
         // a stalled one: a viewer paused for a minute must resume into playback, not into an
         // instant internal hold, and the tick after this hold releases must start counting again.
         restart_native_clock_watch();
+        return;
+    }
+    // Before anything is consumed below, so a request this tick cannot act on is kept for the next.
+    if !direct_hold_may_begin(segmented_hls, native_clock_silence_ms()) {
         return;
     }
     // Consume atomically: a worker request racing this tick must either be the value returned here
@@ -327,6 +357,17 @@ fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread,
         }
     }
     arm_live_clock_prime(eng);
+    if !segmented_hls {
+        // No segments will prove recovery: `try_prime` releases this hold on the lanes' own depth.
+        eng.direct_rebuffer_since_ms = Some(super::vclock_ms());
+        super::log(&format!(
+            "direct: stall hold — clock paused to refill both lanes buf={}ms silent={}ms",
+            buffered_ms.unwrap_or(-1),
+            silence_ms.map_or(-1, i64::from),
+        ));
+        return;
+    }
+    eng.direct_rebuffer_since_ms = None;
     // The pause-local proof was armed before sf_pause, so a completed segment in the native-call
     // window is already part of this hold instead of being silently discarded.
     // `silent=` is the only field that separates the two ways this hold is reached: an exact
@@ -1982,8 +2023,50 @@ mod tests {
         hls_buffered_ms, native_clock_silence_ms, native_clock_stopped, open_failure_action,
         prime_before_play, rebuffer_request_is_current, should_begin_hls_rebuffer,
         OpenFailureAction, CLOCK_WATCH_SINCE_MS, NATIVE_CLOCK_STOPPED_MS, SHARED,
-        stream_ended,
+        direct_hold_may_begin, stall_hold_applies, stream_ended,
     };
+
+    /// Issue #63: a Direct Play stream that ran dry stalled with no hold, so the viewer's
+    /// Pause/Play restarted it unbalanced and the sound stayed offset from the picture. A
+    /// progressive stream fed through the AU queues is now held like segmented HLS — except
+    /// after its last access unit, where a stopped clock is the end of the file.
+    #[test]
+    fn a_progressive_stream_is_held_on_a_stall_until_its_end_of_file() {
+        assert!(stall_hold_applies(true, true, false), "segmented HLS is held, as before");
+        assert!(stall_hold_applies(true, true, true), "HLS keeps its own end-of-stream rules");
+        assert!(
+            stall_hold_applies(false, true, false),
+            "a Direct Play stream must be held when its clock stops short of the end"
+        );
+        assert!(
+            !stall_hold_applies(false, true, true),
+            "past the last access unit nothing can refill a hold"
+        );
+        assert!(
+            !stall_hold_applies(false, false, false),
+            "a single-sample feed has no lanes to refill"
+        );
+    }
+
+    /// The stall evidence from the #63 log, read with the gate the hold uses: the position
+    /// callback went silent at 4446 s with well under a second of video left in the queue.
+    #[test]
+    fn a_direct_play_start_is_not_a_stall() {
+        assert!(
+            !direct_hold_may_begin(false, None),
+            "before the first position tick the reserve reads zero because nothing has played"
+        );
+        assert!(direct_hold_may_begin(false, Some(0)), "a clock that has run may be held");
+        assert!(direct_hold_may_begin(false, Some(NATIVE_CLOCK_STOPPED_MS)));
+        assert!(direct_hold_may_begin(true, None), "segmented HLS keeps its own arming");
+    }
+
+    #[test]
+    fn the_issue_63_stall_is_one_the_gate_recognises() {
+        let silent = NATIVE_CLOCK_STOPPED_MS;
+        assert!(native_clock_stopped(Some(silent), Some(400)));
+        assert!(should_begin_hls_rebuffer(false, -1, 0, Some(400), native_clock_stopped(Some(silent), Some(400))));
+    }
 
     /// **The pipeline's own end-of-stream ends the film even short of the duration.** C1,
     /// 2026-10-20: audio ran 3 s past the last video frame, the clock stopped at 5894 s of

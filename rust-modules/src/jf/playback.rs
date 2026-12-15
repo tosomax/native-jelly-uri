@@ -213,15 +213,66 @@ pub enum Negotiation {
     Playable(Negotiated),
     /// The server answered and can serve neither direct play nor a conversion.
     Refused(Refusal),
-    /// No usable answer: transport failure, an unknown item, or a malformed body.
-    Unreachable,
+    /// No usable answer — and which way the request fell short ([`NoAnswer`]).
+    Unreachable(NoAnswer),
+}
+
+/// **Why a playback negotiation got no usable answer.** Issue #72: every one of these used to end
+/// in the same untyped `Unreachable`, which the player could only report as `unspecified` — 55
+/// reports with no delivery, no HTTP status and nothing to say which of them it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// No Jellyfin client is installed for the playing server.
+    NoServer,
+    /// The item's id could not be resolved to a Jellyfin GUID.
+    UnknownItem,
+    /// The signed-in user's id could not be learned (`GET /Users/Me` failed).
+    NoUser,
+    /// The request got no HTTP response at all: connect, TLS or read failure, or a timeout.
+    NoResponse,
+    /// The server answered with a non-2xx status.
+    Status(i32),
+    /// The server answered 2xx with a body that is not a PlaybackInfo response.
+    Malformed,
+}
+
+impl NoAnswer {
+    /// The HTTP status the server answered with, when it answered at all.
+    pub fn status(self) -> Option<i32> {
+        match self {
+            Self::Status(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// For the event log: a closed code plus the status, never a URL or an id.
+    pub fn describe(self) -> String {
+        match self {
+            Self::NoServer => "no_server".into(),
+            Self::UnknownItem => "unknown_item".into(),
+            Self::NoUser => "no_user".into(),
+            Self::NoResponse => "no_response".into(),
+            Self::Status(s) => format!("http_{s}"),
+            Self::Malformed => "malformed".into(),
+        }
+    }
+}
+
+/// **The PlaybackInfo reply, sorted.** A 2xx with a body that parses is the answer; a 2xx that
+/// does not parse is [`NoAnswer::Malformed`]; anything else is the status the server gave. Pure
+/// over the reply's parts so the sorting is host-tested without a server.
+fn playback_info_answer<T>(status: i32, ok: bool, parse: impl FnOnce() -> Option<T>) -> Result<T, NoAnswer> {
+    if !ok {
+        return Err(NoAnswer::Status(status));
+    }
+    parse().ok_or(NoAnswer::Malformed)
 }
 
 impl Negotiation {
     pub fn playable(self) -> Option<Negotiated> {
         match self {
             Self::Playable(n) => Some(n),
-            Self::Refused(_) | Self::Unreachable => None,
+            Self::Refused(_) | Self::Unreachable(_) => None,
         }
     }
 }
@@ -780,8 +831,8 @@ struct InfoAsk {
 }
 
 impl Jf<'_> {
-    fn playback_info(&self, guid: &str, profile: Value, max_channels: Option<u32>, ask: &InfoAsk) -> Option<PlaybackInfoResponse> {
-        let uid = self.user_id()?;
+    fn playback_info(&self, guid: &str, profile: Value, max_channels: Option<u32>, ask: &InfoAsk) -> Result<PlaybackInfoResponse, NoAnswer> {
+        let uid = self.user_id().ok_or(NoAnswer::NoUser)?;
         // `MaxAudioChannels` is a per-request bound and has no profile equivalent. Without it the
         // server has no reason to downmix, so a 5.1 or 7.1 track reaches a stereo panel at its own
         // channel count and the pipeline plays what it can of it.
@@ -806,7 +857,11 @@ impl Jf<'_> {
             "AutoOpenLiveStream": true,
             "AlwaysBurnInSubtitleWhenTranscoding": ask.burn_subtitle,
         });
-        let mut r: PlaybackInfoResponse = self.post(&format!("/Items/{guid}/PlaybackInfo"), &body)?;
+        let path = format!("/Items/{guid}/PlaybackInfo");
+        let bytes = serde_json::to_vec(&body).map_err(|_| NoAnswer::Malformed)?;
+        let reply = self.reply(&path, crate::http::Method::Post, Some(&bytes)).ok_or(NoAnswer::NoResponse)?;
+        let mut r: PlaybackInfoResponse =
+            playback_info_answer(reply.status, reply.ok(), || super::api::parse(&path, &reply.body))?;
         // A server behind a mount may answer its own paths with the mount or without it; every
         // path read from here on is server-relative, and the request methods mount it once.
         let origin = self.origin();
@@ -820,7 +875,7 @@ impl Jf<'_> {
                 }
             }
         }
-        Some(r)
+        Ok(r)
     }
 
     /// Negotiate one playback: a single PlaybackInfo request, answered with the method, the URL
@@ -833,7 +888,7 @@ impl Jf<'_> {
     /// [`Self::negotiate`], offering a conversion the bitmap `Embed` profiles or not
     /// ([`ProfileAsk::embed_bitmap`]).
     fn negotiate_offering(&self, ask: &Ask, embed_bitmap: bool) -> Negotiation {
-        let Some(guid) = self.guid(ask.rk) else { return Negotiation::Unreachable };
+        let Some(guid) = self.guid(ask.rk) else { return Negotiation::Unreachable(NoAnswer::UnknownItem) };
         let caps = crate::catalog::capabilities::Capabilities::for_attempt(ask.caps);
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| nj_base::eventlog::log(&format!("jf: capabilities {}", caps.summary())));
@@ -846,7 +901,7 @@ impl Jf<'_> {
             embed_bitmap,
             live: ask.live,
         });
-        let Some(r) = self.playback_info(&guid, profile, caps.max_audio_channels(), &InfoAsk {
+        let r = match self.playback_info(&guid, profile, caps.max_audio_channels(), &InfoAsk {
             direct_play: ask.direct_play,
             // Strict Original means the file as it is or nothing, so it never offers the copy.
             direct_stream: ask.video_copy && !ask.forced,
@@ -863,8 +918,12 @@ impl Jf<'_> {
             audio_index: ask.audio_index,
             subtitle_index: ask.subtitle_index,
             burn_subtitle: ask.burn,
-        }) else {
-            return Negotiation::Unreachable;
+        }) {
+            Ok(r) => r,
+            Err(why) => {
+                nj_base::eventlog::log(&format!("jf: playbackinfo got no usable answer: {}", why.describe()));
+                return Negotiation::Unreachable(why);
+            }
         };
         let refuse = |why: Refusal| {
             nj_base::eventlog::log(&format!("jf: playbackinfo refused item={guid} code={}", why.code()));
@@ -1386,6 +1445,23 @@ mod tests {
         assert_eq!(answered.path, "/jellyfin/videos/abc/master.m3u8?x=1");
         let bare = j.stream_url("/videos/abc/master.m3u8?x=1".into());
         assert_eq!(bare.path, "/jellyfin/videos/abc/master.m3u8?x=1");
+    }
+
+    /// Issue #72: a PlaybackInfo that came back without a playable answer was one untyped
+    /// `Unreachable`. The reply is now sorted by what the server actually did.
+    #[test]
+    fn a_playback_info_reply_is_sorted_by_what_the_server_did() {
+        let parsed = || Some(7u8);
+        let garbage = || None::<u8>;
+        assert_eq!(playback_info_answer(200, true, parsed), Ok(7));
+        assert_eq!(playback_info_answer(200, true, garbage), Err(NoAnswer::Malformed));
+        assert_eq!(playback_info_answer(500, false, parsed), Err(NoAnswer::Status(500)),
+            "a 5xx is the server's own failure, whatever its body says");
+        assert_eq!(playback_info_answer(401, false, garbage), Err(NoAnswer::Status(401)));
+        assert_eq!(NoAnswer::Status(503).status(), Some(503));
+        assert_eq!(NoAnswer::NoResponse.status(), None);
+        assert_eq!(NoAnswer::Status(502).describe(), "http_502");
+        assert_eq!(NoAnswer::NoResponse.describe(), "no_response");
     }
 
     fn device() -> nj_platform::devcaps::Caps {

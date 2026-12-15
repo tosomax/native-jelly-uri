@@ -532,6 +532,18 @@
     "value": "This TV did not finish starting the video stream in time",
     "description": "reason load_timeout"
   },
+  "widgets.failure.playback_info": {
+    "value": "Playback failed — the server did not answer the playback request",
+    "description": "failure playback_info: the Jellyfin server gave no usable answer when asked how to play the item"
+  },
+  "widgets.panel.playback_info": {
+    "value": "the server gave no usable answer to the PlaybackInfo request",
+    "description": "Player diagnostic reason; preserve technical device paths and protocol endpoints."
+  },
+  "widgets.reason.playback_info": {
+    "value": "The server did not answer the playback request",
+    "description": "reason playback_info: the Jellyfin server gave no usable answer when asked how to play the item"
+  },
   "widgets.failure.forced_playback": {
     "value": "Playback failed — Force Direct Play could not play this stream",
     "description": "failure forced_playback"

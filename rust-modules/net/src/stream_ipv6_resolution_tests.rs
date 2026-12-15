@@ -428,3 +428,69 @@ fn an_interrupt_with_fd_closed_does_not_dial() {
     http_close(&mut *next);
     h.join().unwrap();
 }
+
+/// A dial in which no address connected used to say nothing at all (issue #66: a server reachable
+/// from every other app on the set, and the event log could not say whether the TV was refused,
+/// unrouted, or starved of its budget by a dead first address). The line names each attempt's
+/// family, outcome and duration — and never the host or address.
+#[test]
+fn a_failed_dial_names_every_attempt_and_no_address() {
+    let tries = [
+        ConnectTry { family: libc::AF_INET6, outcome: TryOutcome::TimedOut, ms: 4000 },
+        ConnectTry { family: libc::AF_INET, outcome: TryOutcome::TimedOut, ms: 0 },
+    ];
+    let l = connect_failed_line("GET", "/System/Info/Public?api_key=SECRETKEY", 4000, &tries);
+    assert_eq!(
+        l,
+        "stream: GET /System/Info/Public CONNECT FAILED budget=4000ms addresses=2 \
+         [v6:timeout@4000ms,v4:timeout@0ms]"
+    );
+    assert!(!l.contains("SECRETKEY"), "the query must not reach the log: {l}");
+
+    let refused = [ConnectTry {
+        family: libc::AF_INET,
+        outcome: TryOutcome::Failed(libc::ECONNREFUSED),
+        ms: 1,
+    }];
+    assert!(connect_failed_line("GET", "/x", 4000, &refused).contains("[v4:refused@1ms]"));
+
+    let no_v6 = [ConnectTry { family: libc::AF_INET6, outcome: TryOutcome::NoSocket(libc::EAFNOSUPPORT), ms: 0 }];
+    assert!(connect_failed_line("GET", "/x", 4000, &no_v6).contains("v6:no-socket(errno="));
+
+    let many = vec![ConnectTry { family: libc::AF_INET, outcome: TryOutcome::Failed(libc::EHOSTUNREACH), ms: 2 }; 11];
+    let m = connect_failed_line("GET", "/x", 4000, &many);
+    assert!(m.contains("addresses=11") && m.ends_with(",+3 more]"), "{m}");
+    assert_eq!(m.matches("host-unreachable").count(), 8, "{m}");
+}
+
+/// …and the walk itself records what the line reports: a refused address is a `Failed` carrying
+/// ECONNREFUSED — the errno `connect_timeout_cause` used to drop — not an anonymous failure.
+#[test]
+fn the_walk_records_how_each_address_failed() {
+    let mut dead = sockaddr([127, 0, 0, 1], 1); // nothing listens on 127.0.0.1:1
+    let first = ainfo(
+        libc::AF_INET,
+        &mut dead as *mut _ as *mut libc::sockaddr,
+        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        std::ptr::null_mut(),
+    );
+    let hs = http_stream_boxed();
+    let mut tries = Vec::new();
+    let result = unsafe {
+        connect_any_result(&hs, &first, 2_000, &mut Pacer::new(&mut NoCheckpoint), &mut tries)
+    };
+    assert_eq!(result, Err(ConnectFailure::Transport));
+    assert_eq!(tries.len(), 1, "{tries:?}");
+    assert_eq!(tries[0].family, libc::AF_INET);
+    assert_eq!(tries[0].outcome, TryOutcome::Failed(libc::ECONNREFUSED), "{tries:?}");
+}
+
+/// A fresh connection that produced no response head is said once, with how long the dial and
+/// the wait took — the half of a probe failure that `CONNECT FAILED` cannot cover.
+#[test]
+fn a_connection_with_no_response_head_is_reported() {
+    assert_eq!(
+        no_response_head_line("GET", "/System/Info/Public?api_key=k", 12, 4001),
+        "stream: GET /System/Info/Public NO RESPONSE HEAD connected_after=12ms waited=4001ms"
+    );
+}
