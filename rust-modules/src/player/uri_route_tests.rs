@@ -3335,6 +3335,7 @@ fn embedded_hot_switch_failure_hands_off() {
     super::sidecar::reset();
     let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
     hot_switch_to_embedded_b(&mut ps, true);
+    let before = eventlog_len();
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     super::uri_route::check_embedded_hot_switch_with(
@@ -3369,6 +3370,12 @@ fn embedded_hot_switch_failure_hands_off() {
     }
     let again = pump(&mut ps, &mut session, &mut glue, 500);
     assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+    let tail = eventlog_tail_from(before);
+    assert_eq!(
+        tail.matches("selected subtitle fetch failed").count(),
+        1,
+        "exactly one decline line for the one hot-switch failure:\n{tail}"
+    );
 
     // No carried facts for the pick: fail closed BEFORE any fetch — a guessed codec must
     // never fetch the wrong track, so the play hands off untouched by the network.
@@ -4392,6 +4399,120 @@ fn sidecar_pick_during_text_flight_never_installs_the_text() {
     );
     assert_eq!(session.state(), SessionState::Playing);
     super::sidecar::reset();
+}
+
+/// A pre-play text fetch whose body does not DECODE (a server error page in
+/// subtitle clothing) fails on the worker exactly like a fetch failure:
+/// `decode_fetched -> None -> Failed`, one handoff at the confirmed
+/// position. (Review #57 §4.2: the decode half of the worker was untested.)
+#[test]
+fn preplay_text_decode_failure_hands_off_once() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(
+                Arc::new(Mutex::new(Vec::new())),
+                Some(b"<html><body>not a subtitle</body></html>".to_vec()),
+            ),
+            || true,
+        ),
+        Ok(()),
+        "the decode failure surfaces from the worker, not at prepare"
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 101 + step);
+    }
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+        }
+        _ => panic!("a decode-failed pre-play text fetch hands off, once"),
+    }
+    assert!(super::sidecar::ass_source(false).is_none(), "no partial install survives");
+    assert_ne!(super::sidecar::selected_stream_id(), Some(5));
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+    super::sidecar::reset();
+}
+
+/// Cross-type pending: a PGS pick made while a TEXT fetch is still gated in
+/// flight supersedes it — the text result never installs (its poll sees no
+/// text identity for a bitmap plan) and the PGS pick installs in place.
+/// (Review #57 §4.2.)
+#[test]
+fn pgs_pick_supersedes_a_pending_text_fetch() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let release = Arc::new(AtomicBool::new(false));
+    let gated_calls = Arc::new(Mutex::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo superseded by PGS\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        gated_fetch(release.clone(), gated_calls.clone(), b_srt),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated text fetch in flight");
+
+    // Pick the same row as a PGS track while the text fetch is still flying.
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    let pgs_calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        101,
+        recording_fetch_arc(pgs_calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(!super::uri::text_fetch::has_pending(), "the PGS pick superseded the text flight");
+
+    release.store(true, Relaxed);
+    assert!(
+        pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 5), 102),
+        "the PGS pick installs from its worker"
+    );
+    for now in 400..420_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "PGS installed");
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no text source shadows the PGS pick");
+    assert!(super::sidecar::ass_source(false).is_none(), "the superseded text never installed");
+    assert_eq!(gated_calls.lock().unwrap().len(), 1, "the text worker ran (and was discarded)");
+    assert_eq!(pgs_calls.lock().unwrap().len(), 1, "the PGS stream fetched exactly once");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
 }
 
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
