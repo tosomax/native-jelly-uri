@@ -2318,7 +2318,7 @@ mod tests {
         client.transport().queue(
             enable,
             "setSubtitleEnable",
-            r#"{"returnValue":true,"mediaId":"m1","errorCode":200,"errorText":"refused"}}"#,
+            r#"{"returnValue":true,"mediaId":"m1","errorCode":200,"errorText":"refused"}"#,
         );
         let events = client.poll(17);
         assert!(events.is_empty(), "an ack+error enable reply is not fatal: {events:?}");
