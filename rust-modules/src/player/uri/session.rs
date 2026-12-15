@@ -300,13 +300,13 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     queued_seek: Option<u64>,
     pending_select: Option<PendingSelect>,
     /// A refused native-text command landed in the last client poll and has
-    /// not been taken by the glue yet: `(track index if a select named one,
-    /// service code)`. A text refusal never fails the session (the glue
+    /// not been taken by the glue yet: `(track it belonged to, service code,
+    /// was a selectTrack)`. A text refusal never fails the session (the glue
     /// falls back to its overlay), so it travels here instead of through
     /// `UriEvent::Error`.
-    pending_native_refusal: Option<(Option<i64>, i64)>,
-    /// The last index [`Self::select_native_text`] sent, so a refused
-    /// `setSubtitleEnable` (which names no index) still speaks its T7 with
+    pending_native_refusal: Option<(Option<i64>, i64, bool)>,
+    /// The last index [`Self::select_native_text`] sent, so a refused text
+    /// select whose latch somehow carries no index still speaks its T7 with
     /// the track it belonged to.
     last_native_text_index: Option<i64>,
     terminal: Option<Terminal>,
@@ -484,9 +484,9 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     }
 
     /// Take a native-text refusal latched during the last poll, if any:
-    /// `(track index where a select named one, service code)`. Taken once;
-    /// the glue answers it with its overlay fallback, never a handoff.
-    pub fn take_native_text_refusal(&mut self) -> Option<(Option<i64>, i64)> {
+    /// `(track it belonged to, service code, was a selectTrack)`. Taken
+    /// once; the glue answers it with its overlay fallback, never a handoff.
+    pub fn take_native_text_refusal(&mut self) -> Option<(Option<i64>, i64, bool)> {
         self.pending_native_refusal.take()
     }
 
@@ -828,19 +828,24 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         // a fatal `UriEvent::Error`: speak its T7 (the grammar already admits
         // `kind=text`) and hand the latch to the glue, which falls back to
         // the overlay renderer. The play itself is untouched.
-        if let Some((index, code)) = self.client.take_native_text_refusal() {
-            self.pending_native_refusal = Some((index, code));
-            if let Some(track) = index.or(self.last_native_text_index) {
-                if track >= 0 {
-                    UriDiag::Select {
-                        attempt: self.attempt,
-                        outcome: nj_platform::tv::uri::diag::SelectOutcome::Refused,
-                        kind: "text",
-                        index: track,
-                        code: Some(code),
-                        reason: None,
+        if let Some((index, code, select)) = self.client.take_native_text_refusal() {
+            self.pending_native_refusal = Some((index, code, select));
+            // Only a select refusal speaks T7: an enable/disable refusal is
+            // not a selectTrack outcome, and labelling it one would misname
+            // the track it belonged to. The glue still answers it (once).
+            if select {
+                if let Some(track) = index.or(self.last_native_text_index) {
+                    if track >= 0 {
+                        UriDiag::Select {
+                            attempt: self.attempt,
+                            outcome: nj_platform::tv::uri::diag::SelectOutcome::Refused,
+                            kind: "text",
+                            index: track,
+                            code: Some(code),
+                            reason: None,
+                        }
+                        .emit();
                     }
-                    .emit();
                 }
             }
         }
@@ -1978,9 +1983,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         Ok(SelectAudioOutcome::Sent)
     }
 
-    /// Whether a native-text command may be sent now: the play is loaded (or
-    /// further) and no terminal is pending. Registration/window/load states
-    /// have no media to name yet, and a closing session must receive nothing.
+    /// Whether a native-text *disable* may be sent now: the play is loaded
+    /// (or further) and no terminal is pending. Hiding a drawn track is
+    /// safe in any of those states. Registration/window/load states have no
+    /// media to name yet, and a closing session must receive nothing.
     fn native_text_ready(&self) -> bool {
         self.terminal.is_none()
             && matches!(
@@ -1994,15 +2000,28 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             )
     }
 
+    /// Whether a native-text *activation* may be sent now: only in
+    /// `Playing`. The device-verified shape (`selectTrack text` +
+    /// `setSubtitleEnable true` while playing) is the only one measured to
+    /// draw the subtitle; sending them in `Loaded`, before `play`, is
+    /// unmeasured and may not survive the `playing` transition, so the
+    /// glue waits for `Playing` and the subtitle follows the first frames.
+    fn native_text_playing(&self) -> bool {
+        self.terminal.is_none() && self.state == SessionState::Playing
+    }
+
     /// Ask the TV pipeline to draw text track `track_num` itself:
-    /// `selectTrack {"type":"text","index":track_num}`. No confirmation is
-    /// waited for (the pipeline may never send one — measured on webOS 25,
-    /// where the subtitle simply appears); the send speaks T7
-    /// `kind=text` (the closed grammar already admits it, index
+    /// `selectTrack {"type":"text","index":track_num}`, in `Playing` only
+    /// (see [`native_text_playing`](Self::native_text_playing)). No
+    /// confirmation is waited for (the pipeline may never send one —
+    /// measured on webOS 25, where the subtitle simply appears); the send
+    /// speaks T7 `kind=text` (the closed grammar already admits it, index
     /// non-negative). A synchronous refusal speaks T7 refused and returns
     /// the error for the glue's overlay fallback; an asynchronous refusal
     /// arrives through [`take_native_text_refusal`](Self::take_native_text_refusal)
-    /// after a later poll — neither fails the play.
+    /// after a later poll — neither fails the play. Sending a new select
+    /// first drops any untaken refusal latch from an older command, so a
+    /// stale refusal can never be read as this pick's.
     pub fn select_native_text(
         &mut self,
         track_num: i64,
@@ -2011,9 +2030,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if track_num < 0 {
             return Err(ClientError::Refused("text-track-index".into()));
         }
-        if !self.native_text_ready() {
+        if !self.native_text_playing() {
             return Err(ClientError::Busy);
         }
+        self.pending_native_refusal = None;
         self.last_native_text_index = Some(track_num);
         match self.client.select_track(TrackKind::Text, track_num, now_ms) {
             Ok(_) => {
@@ -2043,19 +2063,29 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
     }
 
-    /// Show or hide the pipeline's text track: `setSubtitleEnable`. `false`
+    /// Show or hide the pipeline's text track: `setSubtitleEnable`.
+    /// Showing (`true`) is gated like a select — `Playing` only, the
+    /// measured shape; hiding (`false`) is allowed loaded-or-later: `false`
     /// is measured to hide a drawn native subtitle, so Off/PGS/sidecar
-    /// transitions disable through here. No T7 line (it is not a select) and
-    /// no confirmation waited for; refusals follow the same non-fatal path
-    /// as [`select_native_text`](Self::select_native_text).
+    /// transitions disable through here in any of those states. No T7 line
+    /// (it is not a select) and no confirmation waited for; refusals follow
+    /// the same non-fatal path as
+    /// [`select_native_text`](Self::select_native_text). Sending first
+    /// drops any untaken refusal latch from an older command.
     pub fn set_subtitle_enable(
         &mut self,
         enable: bool,
         now_ms: u64,
     ) -> Result<(), ClientError> {
-        if !self.native_text_ready() {
+        let ready = if enable {
+            self.native_text_playing()
+        } else {
+            self.native_text_ready()
+        };
+        if !ready {
             return Err(ClientError::Busy);
         }
+        self.pending_native_refusal = None;
         self.client.set_subtitle_enable(enable, now_ms)?;
         Ok(())
     }
@@ -4596,7 +4626,7 @@ mod tests {
             effects.iter().all(|e| !matches!(e, UriEffect::HandedOff { .. })),
             "{effects:?}"
         );
-        assert_eq!(session.take_native_text_refusal(), Some((Some(2), 200)));
+        assert_eq!(session.take_native_text_refusal(), Some((Some(2), 200, true)));
         assert_eq!(session.take_native_text_refusal(), None, "taken once");
         // A normal ack afterwards is not an error either (measured device shape).
         session.set_subtitle_enable(true, 102).unwrap();
@@ -4625,8 +4655,21 @@ mod tests {
             session.set_subtitle_enable(true, 10),
             Err(ClientError::Busy)
         ));
-        // Closing (a stop is pending): nothing more may be sent.
+        // Loaded but not yet Playing: activation (select / enable true) is
+        // Busy — only the device-measured Playing shape may send — while a
+        // disable is already allowed.
         loaded_session(&mut session, 20);
+        assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, not playing");
+        assert!(matches!(
+            session.select_native_text(0, 25),
+            Err(ClientError::Busy)
+        ));
+        assert!(matches!(
+            session.set_subtitle_enable(true, 25),
+            Err(ClientError::Busy)
+        ));
+        session.set_subtitle_enable(false, 26).unwrap();
+        // Closing (a stop is pending): nothing more may be sent.
         session.stop(30);
         assert!(session.is_closing());
         assert!(session.select_native_text(0, 31).is_err());
