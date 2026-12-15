@@ -291,9 +291,10 @@ pub struct Decoded {
     /// "the pipeline exposes no subtitles" (the PGS capture), never an
     /// unknown — the caller decides native-vs-fetch on exactly that.
     pub source_subtitles: Vec<SubtitleTrackInfo>,
-    /// The message carried a `sourceInfo` object at all, however empty its
-    /// lists: the pump's cue to decide (native text vs the Jellyfin fetch)
-    /// instead of waiting for a list that already answered.
+    /// The message carried the subtitle list in any shape — a `sourceInfo`
+    /// object (programme or direct), or a top-level `subtitleTrackInfo` —
+    /// however empty its lists: the pump's cue to decide (native text vs
+    /// the Jellyfin fetch) instead of waiting for a list that answered.
     pub source_info_seen: bool,
     /// Outer and nested identities disagreed, or an identity was not a string: the whole
     /// message is untrustworthy and carries no media id either.
@@ -626,9 +627,14 @@ pub fn decode(payload: &str) -> Decoded {
 
     let current_time = object.get("currentTime").and_then(current_time_of);
     out.source_tracks = source_tracks_of(&object);
+    // Seen means the subtitle list answered in any of its shapes: a
+    // `sourceInfo` object (programme or direct), or a top-level
+    // `subtitleTrackInfo` field (an array of tracks, or the stated-empty
+    // string) travelling without one.
     out.source_info_seen = object
         .get("sourceInfo")
-        .is_some_and(Value::is_object);
+        .is_some_and(Value::is_object)
+        || object.contains_key("subtitleTrackInfo");
     out.source_subtitles = source_subtitles_of(&object);
 
     if object.get("mediaId").is_some_and(|id| !id.is_string()) {
@@ -1212,7 +1218,10 @@ mod tests {
         assert_eq!(direct.source_subtitles[0].track_num, 2);
         let top = decode(r#"{"subtitleTrackInfo":[{"trackNum":1,"language":"en","type":"text"}]}"#);
         assert_eq!(top.source_subtitles.len(), 1);
-        assert!(!top.source_info_seen, "no sourceInfo object travelled with it");
+        assert!(
+            top.source_info_seen,
+            "the top-level shape answers too: the pump may decide on it"
+        );
         // A refused message keeps none of it (the audio rule, mirrored).
         let refused = decode(
             r#"{"returnValue":false,"sourceInfo":{"programInfo":[{"subtitleTrackInfo":[{"trackNum":0,"language":"en","type":"text"}]}]}}"#,

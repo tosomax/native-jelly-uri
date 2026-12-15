@@ -191,14 +191,26 @@ struct PendingTrack {
 }
 
 /// A refused native-text command (a `selectTrack type=text`, or a
-/// `setSubtitleEnable`), attributed by request id. `index` is the text track
-/// the select named, `None` for an enable toggle. Kept as a latch the session
-/// takes on its next poll, instead of the fatal `UriEvent::Error` every other
-/// refusal becomes: a refused text command costs the overlay fallback, never
-/// the play.
+/// `setSubtitleEnable`), attributed by request id. `select` distinguishes
+/// the two (only a select refusal later speaks a T7). `index` is the text
+/// track the command belonged to: for a select, the track it named; for an
+/// enable toggle, the most recent text select's track (captured when the
+/// toggle was sent, so a late enable/disable refusal is attributed to the
+/// pick that sent it and cannot contaminate a newer one). Kept as a latch
+/// the session takes on its next poll, instead of the fatal
+/// `UriEvent::Error` every other refusal becomes: a refused text command
+/// costs the overlay fallback, never the play.
 struct NativeTextRefusal {
     index: Option<i64>,
     code: i64,
+    select: bool,
+}
+
+/// One in-flight `setSubtitleEnable`, with the text track it belonged to at
+/// send time (see [`NativeTextRefusal`]).
+struct PendingSubtitleEnable {
+    request: RequestId,
+    index: Option<i64>,
 }
 
 /// The facade the player session drives: `begin_register` → (window) → `send_load` →
@@ -221,8 +233,12 @@ pub struct UriClient<T: UriMedia> {
     subscribed: bool,
     pending_seek: Option<PendingSeek>,
     pending_tracks: Vec<PendingTrack>,
-    pending_subtitle_enable: Vec<RequestId>,
+    pending_subtitle_enable: Vec<PendingSubtitleEnable>,
     native_text_refusal: Option<NativeTextRefusal>,
+    /// The track of the most recent text `selectTrack` sent this play: what
+    /// a following `setSubtitleEnable` belongs to (see
+    /// [`PendingSubtitleEnable`]).
+    last_text_track_index: Option<i64>,
     last_audio: Vec<super::protocol::ServiceTrack>,
     last_source_tracks: Vec<super::protocol::ServiceTrack>,
     last_source_subtitles: Vec<SubtitleTrackInfo>,
@@ -265,6 +281,7 @@ impl<T: UriMedia> UriClient<T> {
             pending_tracks: Vec::new(),
             pending_subtitle_enable: Vec::new(),
             native_text_refusal: None,
+            last_text_track_index: None,
             last_audio: Vec::new(),
             last_source_tracks: Vec::new(),
             last_source_subtitles: Vec::new(),
@@ -325,11 +342,12 @@ impl<T: UriMedia> UriClient<T> {
     }
 
     /// Take the latched native-text refusal, if one landed since the last
-    /// poll: `(track index where a select named one, service code)`.
-    pub fn take_native_text_refusal(&mut self) -> Option<(Option<i64>, i64)> {
+    /// poll: `(track index the command belonged to, service code, was a
+    /// selectTrack)`.
+    pub fn take_native_text_refusal(&mut self) -> Option<(Option<i64>, i64, bool)> {
         self.native_text_refusal
             .take()
-            .map(|refusal| (refusal.index, refusal.code))
+            .map(|refusal| (refusal.index, refusal.code, refusal.select))
     }
 
     fn set_phase(&mut self, phase: ClientPhase, now_ms: u64) {
@@ -367,6 +385,7 @@ impl<T: UriMedia> UriClient<T> {
         self.pending_tracks.clear();
         self.pending_subtitle_enable.clear();
         self.native_text_refusal = None;
+        self.last_text_track_index = None;
         self.last_audio.clear();
         self.last_source_tracks.clear();
         self.last_source_subtitles.clear();
@@ -583,6 +602,9 @@ impl<T: UriMedia> UriClient<T> {
             return Err(ClientError::NotReady);
         };
         let request = self.call_media("selectTrack", select_track_payload(&media, kind, index), now_ms)?;
+        if kind == TrackKind::Text {
+            self.last_text_track_index = Some(index);
+        }
         self.pending_tracks.push(PendingTrack {
             request,
             kind,
@@ -610,7 +632,10 @@ impl<T: UriMedia> UriClient<T> {
             set_subtitle_enable_payload(&media, enable),
             now_ms,
         )?;
-        self.pending_subtitle_enable.push(request);
+        self.pending_subtitle_enable.push(PendingSubtitleEnable {
+            request,
+            index: self.last_text_track_index,
+        });
         Ok(request)
     }
 
@@ -763,7 +788,7 @@ impl<T: UriMedia> UriClient<T> {
                 }
                 .emit();
                 self.load_refused(now_ms);
-            } else if self.pending_native_text_index(message.request).is_some() {
+            } else if self.pending_native_text(message.request).is_some() {
                 // A native text command that never reached the service: the
                 // same non-fatal latch as a service refusal (below).
                 self.latch_native_text_refusal(message.request, -1);
@@ -850,11 +875,18 @@ impl<T: UriMedia> UriClient<T> {
             if Some(message.request) == self.pause_request {
                 self.pause_request = None;
             }
-            self.pending_subtitle_enable
-                .retain(|pending| *pending != message.request);
+            // An ack retires an enable pending only when the message carries
+            // no error code: a contradictory `returnValue:true` +
+            // `errorCode!=0` reply must still attribute through the events
+            // loop below (its Error event latches instead of failing), so
+            // the pending entry survives until then on that shape alone.
+            if decoded.error_code.unwrap_or(0) == 0 {
+                self.pending_subtitle_enable
+                    .retain(|pending| pending.request != message.request);
+            }
         }
         if decoded.refused() && !is_load_reply {
-            if self.pending_native_text_index(message.request).is_some() {
+            if self.pending_native_text(message.request).is_some() {
                 // A refused native text command is the overlay fallback's
                 // cue, never a fatal service error: latch it for the session
                 // and retire the pending entry (no event escapes).
@@ -925,7 +957,7 @@ impl<T: UriMedia> UriClient<T> {
                     }
                 }
                 UriEvent::Error { .. } => {
-                    if self.pending_native_text_index(message.request).is_some() {
+                    if self.pending_native_text(message.request).is_some() {
                         let code = if let UriEvent::Error { code, .. } = &event {
                             *code
                         } else {
@@ -968,37 +1000,48 @@ impl<T: UriMedia> UriClient<T> {
         }
     }
 
-    /// Whether `request` is a native-text command still in flight, and the
-    /// track its select named (`Some(Some(index))` for a text select,
-    /// `Some(None)` for a `setSubtitleEnable`): attribution by request id, so
-    /// an unrelated error the same frame cannot be mistaken for one.
-    fn pending_native_text_index(&self, request: RequestId) -> Option<Option<i64>> {
+    /// Whether `request` is a native-text command still in flight, as
+    /// `(track it belonged to, was a selectTrack)`: for a text select the
+    /// track it named, for a `setSubtitleEnable` the track captured at send
+    /// time (see [`PendingSubtitleEnable`]). Attribution by request id, so
+    /// an unrelated error the same frame cannot be mistaken for one, and a
+    /// late refusal lands on the pick that sent it — never on a newer one.
+    fn pending_native_text(&self, request: RequestId) -> Option<(Option<i64>, bool)> {
         if let Some(pending) = self
             .pending_tracks
             .iter()
             .find(|p| p.request == request && p.kind == TrackKind::Text)
         {
-            return Some(Some(pending.index));
+            return Some((Some(pending.index), true));
         }
-        if self.pending_subtitle_enable.contains(&request) {
-            return Some(None);
+        if let Some(pending) = self
+            .pending_subtitle_enable
+            .iter()
+            .find(|p| p.request == request)
+        {
+            return Some((pending.index, false));
         }
         None
     }
 
     /// Latch the refusal of the native-text command `request` (attributed by
-    /// [`pending_native_text_index`](Self::pending_native_text_index)) and
-    /// retire every pending entry for it.
+    /// [`pending_native_text`](Self::pending_native_text)) and retire every
+    /// pending entry for it.
     fn latch_native_text_refusal(&mut self, request: RequestId, code: i64) {
-        if let Some(index) = self.pending_native_text_index(request) {
-            self.native_text_refusal = Some(NativeTextRefusal { index, code });
+        if let Some((index, select)) = self.pending_native_text(request) {
+            self.native_text_refusal = Some(NativeTextRefusal {
+                index,
+                code,
+                select,
+            });
         }
         self.clear_pending_for(request);
     }
 
     fn clear_pending_for(&mut self, request: RequestId) {
         self.pending_tracks.retain(|p| p.request != request);
-        self.pending_subtitle_enable.retain(|p| *p != request);
+        self.pending_subtitle_enable
+            .retain(|p| p.request != request);
         if self.pending_seek.as_ref().is_some_and(|p| p.request == request) {
             self.pending_seek = None;
         }
@@ -2251,10 +2294,16 @@ mod tests {
         );
         let events = client.poll(11);
         assert!(events.is_empty(), "a text refusal is not fatal: {events:?}");
-        assert_eq!(client.take_native_text_refusal(), Some((Some(2), 200)));
+        assert_eq!(
+            client.take_native_text_refusal(),
+            Some((Some(2), 200, true)),
+            "a select refusal: its track, flagged as a select"
+        );
         assert_eq!(client.take_native_text_refusal(), None, "the latch is taken once");
         assert!(client.pending_tracks.is_empty());
-        // A refused enable: the latch names no track.
+        // A refused enable: attributed to the track the last text select
+        // named (captured at send time), flagged as not-a-select — so a late
+        // enable/disable refusal can never land on a newer pick.
         let enable = client.set_subtitle_enable(true, 12).unwrap();
         client.transport().queue(
             enable,
@@ -2262,15 +2311,27 @@ mod tests {
             r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"refused"}}"#,
         );
         assert!(client.poll(13).is_empty());
-        assert_eq!(client.take_native_text_refusal(), Some((None, 200)));
+        assert_eq!(client.take_native_text_refusal(), Some((Some(2), 200, false)));
+        // A contradictory ack+error reply for an enable latches the same way
+        // (the pending entry survives the acked block on that shape alone).
+        let enable = client.set_subtitle_enable(true, 16).unwrap();
+        client.transport().queue(
+            enable,
+            "setSubtitleEnable",
+            r#"{"returnValue":true,"mediaId":"m1","errorCode":200,"errorText":"refused"}}"#,
+        );
+        let events = client.poll(17);
+        assert!(events.is_empty(), "an ack+error enable reply is not fatal: {events:?}");
+        assert_eq!(client.take_native_text_refusal(), Some((Some(2), 200, false)));
+        assert!(client.pending_subtitle_enable.is_empty());
         // An audio refusal still becomes the fatal error, unchanged.
-        let audio = client.select_track(TrackKind::Audio, 1, 14).unwrap();
+        let audio = client.select_track(TrackKind::Audio, 1, 18).unwrap();
         client.transport().queue(
             audio,
             "selectTrack",
             r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"bad index"}}"#,
         );
-        let events = client.poll(15);
+        let events = client.poll(19);
         assert!(
             events.iter().any(|e| matches!(e, UriEvent::Error { code: 200, .. })),
             "audio refusals stay fatal: {events:?}"
