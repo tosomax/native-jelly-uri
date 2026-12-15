@@ -37,14 +37,23 @@
 //! window exactly as it draws a sidecar over the feed; and (3) the URI pump
 //! publishes the service clock into `SHARED.playpos_ns`, which that renderer
 //! samples. So [`prepare_uri_subtitles`] plans the selected track BEFORE the
-//! session begins and starts its bounded fetch on a worker — text
-//! (`player::uri::text_fetch`) and PGS alike, because a first server-side
-//! extraction of an embedded track can take far longer than any frame
-//! budget: the frame thread never waits on the HTTP fetch. The pump
-//! installs the worker's result when it lands (a failure there declines
-//! into the one handoff at the current position, never a silent loss), and
-//! anything the pure plan already refuses declines to the feed at the
-//! choice point.
+//! session begins and starts its bounded fetch on a worker — PGS right away,
+//! because a first server-side extraction of an embedded track can take far
+//! longer than any frame budget: the frame thread never waits on the HTTP
+//! fetch. The pump installs the worker's result when it lands (a failure
+//! there declines into the one handoff at the current position, never a
+//! silent loss), and anything the pure plan already refuses declines to the
+//! feed at the choice point.
+//!
+//! A TEXT track additionally defers its transport decision to the pump,
+//! once the session is loaded and `sourceInfo` has answered: when the TV
+//! pipeline itself exposes that track as a text track (device-measured on
+//! webOS 25: `selectTrack type=text` + `setSubtitleEnable true` draws it,
+//! `false` hides it), the pipeline renders it natively and no Jellyfin
+//! extraction is ever requested. Only when the pipeline does not expose it
+//! (the stated-empty subtitle list, an unmatched track number/language, or
+//! a refused command) does the pump start the bounded text fetch
+//! (`player::uri::text_fetch`) and the app renderer draws it instead.
 //! A PGS track is carried the same way, in bitmap form: the raw
 //! `Stream.pgs` bytes install as a `player::uri::pgs` source and the pump
 //! decodes due display sets through the existing bitmap renderer, so the play
@@ -63,7 +72,8 @@
 use nj_base::task::MainThread;
 use nj_platform::tv::uri::diag::{ExpectationBasis, SoundOut, handoff_reason};
 use nj_platform::tv::uri::{
-    DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow, UriMedia,
+    DefaultTransport, ExportedWindow, RuntimeReason, ServiceTrack, SinkExportedWindow,
+    SubtitleTrackInfo, UriMedia,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -136,6 +146,21 @@ pub(crate) struct UriGlue {
     /// worker on a real stop, exactly as the feed's does).
     report_stop: Option<std::sync::Arc<super::threads::ReportStop>>,
     report_th: Option<std::thread::JoinHandle<()>>,
+    /// The TV pipeline is currently drawing a text subtitle itself
+    /// (`selectTrack type=text` + `setSubtitleEnable true` sent and not since
+    /// disabled): the track is `(pick sid, TV trackNum)`. While this stands
+    /// no overlay source may draw — activation stopped them all.
+    native_text_enabled: bool,
+    native_text_track: Option<(i64, i64)>,
+    /// The pick sid whose native command was refused (synchronously, or by a
+    /// latched reply): its transport is the overlay fallback, and the native
+    /// command is never retried for it (no per-frame loop, no spam).
+    native_text_refused_sid: Option<i64>,
+    /// When the pump first saw this text pick loaded-but-undecided
+    /// (`(sid, now_ms)`): a `sourceInfo` that never arrives must not strand
+    /// the subtitle forever, so the decision times out into the fallback
+    /// fetch after [`super::uri::session::PLAY_TIMEOUT_MS`].
+    native_text_decision_since: Option<(i64, u64)>,
     // A PGS fetch in flight (pre-play or hot-switch) lives in `pgs`'s single
     // pending slot, not here: the pre-play fetch starts before any session —
     // and therefore before this glue — exists. The pump polls it per frame.
@@ -377,6 +402,230 @@ fn stop_embedded_subtitle_sources() {
     text_fetch::cancel_pending();
 }
 
+/// Forget the native-text state without sending anything: the terminal and
+/// teardown paths, where the pipeline is dying anyway and a
+/// `setSubtitleEnable` could only be refused by a closing session.
+fn clear_native_text_state(glue: &mut UriGlue) {
+    glue.native_text_enabled = false;
+    glue.native_text_track = None;
+    glue.native_text_refused_sid = None;
+    glue.native_text_decision_since = None;
+}
+
+/// Hide a natively drawn text subtitle (`setSubtitleEnable false` — measured
+/// on the device to make it disappear), once: Off, a sidecar pick, a PGS
+/// pick and the overlay fallback all pass through here before their own
+/// source takes the screen. A no-op when nothing native is active, so the
+/// per-frame pump can call it freely; the state clears on the attempt, so a
+/// refused disable is never retried per frame either.
+fn disable_native_text<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    if !glue.native_text_enabled {
+        glue.native_text_track = None;
+        return;
+    }
+    let _ = u.set_subtitle_enable(false, now_ms);
+    glue.native_text_enabled = false;
+    glue.native_text_track = None;
+    super::log("player: TV-player native text subtitle disabled");
+}
+
+/// Do the carried language and one TV text track name the same language?
+/// Compared through the one canonical keyer (`metadata::lang_matches` folds
+/// `ita`/`it`/`Italian`-spellings of a code onto one key). An unknown
+/// language on either side is not a mismatch — only two stated, different
+/// languages refuse the native match (the caller then falls back).
+fn native_text_lang_ok(carried_lang: &str, track: &SubtitleTrackInfo) -> bool {
+    if carried_lang.trim().is_empty()
+        || (track.language.trim().is_empty() && track.language_name.trim().is_empty())
+    {
+        return true;
+    }
+    if crate::metadata::lang_matches(carried_lang, &track.language) {
+        return true;
+    }
+    if crate::metadata::lang_matches(carried_lang, &track.language_name) {
+        return true;
+    }
+    track.language.trim().is_empty()
+}
+
+/// The TV `trackNum` for the current text pick, if the pipeline exposes it:
+/// the pick's render ordinal (`player::desired_sub_idx`, the app's own
+/// 0-based subtitle ordering — for the captured file `04a78e19…` the Italian
+/// pick is ordinal 2 and the TV track is `trackNum` 2) naming a `text`
+/// track whose language is compatible with the carried facts. `None` is a
+/// mapping the glue must not guess at: the caller falls back to the fetch.
+fn native_text_track_for<T: UriMedia, W: ExportedWindow>(
+    u: &UriSession<T, W>,
+    carried_lang: &str,
+) -> Option<i64> {
+    let desired = i64::from(super::desired_sub_idx());
+    if desired < 0 {
+        return None;
+    }
+    u.text_tracks()
+        .iter()
+        .find(|track| {
+            track.track_num == desired
+                && (track.track_type.is_empty()
+                    || track.track_type.eq_ignore_ascii_case("text"))
+                && native_text_lang_ok(carried_lang, track)
+        })
+        .map(|track| track.track_num)
+}
+
+/// What the pump decides for one embedded TEXT pick.
+enum NativeTextDecision {
+    /// The pipeline is drawing it (just activated, switched, or already was).
+    Active,
+    /// Not decidable yet: keep waiting (no fetch started, no command sent,
+    /// nothing may draw under the new pick meanwhile).
+    Wait,
+    /// The app's own renderer draws it (fetch on a worker, as before).
+    Fallback,
+}
+
+/// The native-vs-overlay decision for an embedded text pick, taken once the
+/// session is loaded-or-later and `sourceInfo` has answered (or the wait
+/// for it timed out, or a native command was already refused for this
+/// pick). Activation sends `selectTrack type=text` then
+/// `setSubtitleEnable true` — the measured device order — exactly once per
+/// activation (a track switch while enabled sends only the select), stops
+/// every overlay source, and remembers the state in the glue so later
+/// frames send nothing. A synchronous refusal marks this pick refused (so
+/// it is never retried) and decides the fallback in the same frame.
+fn decide_native_text<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    sid: i64,
+    carried_lang: &str,
+) -> NativeTextDecision {
+    if u.is_closing()
+        || !matches!(
+            u.state(),
+            SessionState::Loaded
+                | SessionState::Mapped
+                | SessionState::Selected
+                | SessionState::PlaySent
+                | SessionState::Playing
+                | SessionState::Seeking
+        )
+    {
+        return NativeTextDecision::Wait;
+    }
+    if glue.native_text_enabled
+        && glue.native_text_track.is_some_and(|(track_sid, _)| track_sid == sid)
+    {
+        return NativeTextDecision::Active;
+    }
+    let refused = glue.native_text_refused_sid == Some(sid);
+    if !refused && !u.source_info_seen() {
+        let timed_out = match glue.native_text_decision_since {
+            Some((since_sid, since_ms)) if since_sid == sid => {
+                now_ms.saturating_sub(since_ms) >= super::uri::session::PLAY_TIMEOUT_MS
+            }
+            _ => {
+                glue.native_text_decision_since = Some((sid, now_ms));
+                false
+            }
+        };
+        if !timed_out {
+            return NativeTextDecision::Wait;
+        }
+    }
+    glue.native_text_decision_since = None;
+    let candidate = if refused {
+        None
+    } else {
+        native_text_track_for(u, carried_lang)
+    };
+    let Some(track_num) = candidate else {
+        return NativeTextDecision::Fallback;
+    };
+    let was_enabled = glue.native_text_enabled;
+    if u.select_native_text(track_num, now_ms).is_err() {
+        glue.native_text_refused_sid = Some(sid);
+        super::log("player: TV-player native text subtitle unavailable, using overlay");
+        if was_enabled {
+            // The old native track may still be enabled on the pipeline:
+            // hide it before the overlay takes the screen.
+            let _ = u.set_subtitle_enable(false, now_ms);
+            glue.native_text_enabled = false;
+            glue.native_text_track = None;
+        }
+        return NativeTextDecision::Fallback;
+    }
+    if was_enabled {
+        // A native-to-native switch: the enable already stands, only the
+        // select (just sent) moves the drawn track.
+        glue.native_text_track = Some((sid, track_num));
+        stop_embedded_subtitle_sources();
+        super::sidecar::deselect();
+        super::log(&format!(
+            "player: TV-player native text subtitle selected index={track_num}"
+        ));
+        return NativeTextDecision::Active;
+    }
+    match u.set_subtitle_enable(true, now_ms) {
+        Ok(()) => {
+            glue.native_text_enabled = true;
+            glue.native_text_track = Some((sid, track_num));
+            stop_embedded_subtitle_sources();
+            super::sidecar::deselect();
+            super::log(&format!(
+                "player: TV-player native text subtitle selected index={track_num}"
+            ));
+            NativeTextDecision::Active
+        }
+        Err(_) => {
+            glue.native_text_refused_sid = Some(sid);
+            super::log("player: TV-player native text subtitle unavailable, using overlay");
+            NativeTextDecision::Fallback
+        }
+    }
+}
+
+/// Answer a latched native-text refusal (taken from the session once per
+/// pump frame, before anything else here runs): mark that pick refused so
+/// the decision below falls back to the overlay in this frame, and hide any
+/// native track the glue still believes is enabled. A refusal naming a
+/// track other than the one now enabled belongs to a superseded select and
+/// is ignored — the current native track stands.
+fn handle_native_text_refusal<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) {
+    let Some((index, _code)) = u.take_native_text_refusal() else {
+        return;
+    };
+    if let (Some(refused), Some((_, current))) = (index, glue.native_text_track) {
+        if refused != current {
+            return;
+        }
+    }
+    let refused_sid = glue
+        .native_text_track
+        .map(|(track_sid, _)| track_sid)
+        .unwrap_or_else(|| crate::route::cur_sub_sid(ps));
+    if refused_sid != 0 {
+        glue.native_text_refused_sid = Some(refused_sid);
+    }
+    super::log("player: TV-player native text subtitle refused");
+    if glue.native_text_enabled {
+        let _ = u.set_subtitle_enable(false, now_ms);
+        glue.native_text_enabled = false;
+    }
+    glue.native_text_track = None;
+    glue.native_text_decision_since = None;
+}
+
 /// Start the worker fetch+decode for an embedded TEXT pick (pre-play or
 /// hot-switch). The previous sources stop FIRST (this frame): under the new
 /// pick's render ordinal neither the old PGS source nor the old text cues
@@ -524,16 +773,26 @@ pub(crate) fn prepare_uri_subtitles(ps: &crate::route::PlaybackSession) -> Resul
 /// [`prepare_uri_subtitles`] with the embedded track fetched
 /// ASYNCHRONOUSLY: the plan, sidecar and decline paths are exactly
 /// [`prepare_uri_subtitles_seamed`]'s, but a PGS plan starts the bounded
-/// fetch+parse on a worker and a text plan starts the fetch+decode on one
-/// (the frame thread never waits on a server extraction or a whole-film
-/// download — no dev watchdog trip, no frozen UI) and returns `Ok` with the
-/// fetch in flight. The pump polls the pending slots and installs on a
-/// later frame; a failure there declines into the one handoff
-/// (`SubtitleUnobtainable`) at the current position, and Off/stop cancels
-/// the flight. A spawn failure declines here, before play, like a fetch
-/// failure. (Timeout unchanged: the text fetch rides the existing
-/// `sidecar_subtitle` client timeout on its worker, so a slow server now
-/// costs one handoff after that timeout, not a frozen frame.)
+/// fetch+parse on a worker (the frame thread never waits on a server
+/// extraction or a whole-film download — no dev watchdog trip, no frozen
+/// UI) and returns `Ok` with the fetch in flight. The pump polls the pending
+/// slots and installs on a later frame; a failure there declines into the
+/// one handoff (`SubtitleUnobtainable`) at the current position, and
+/// Off/stop cancels the flight. A spawn failure declines here, before play,
+/// like a fetch failure. (Timeout unchanged: the PGS fetch rides its
+/// bounded client timeout on its worker, so a slow server now costs one
+/// handoff after that timeout, not a frozen frame.)
+///
+/// A TEXT plan starts nothing here: whether the TV pipeline draws the track
+/// itself can only be known once `sourceInfo` answers after the load, and
+/// asking Jellyfin to extract the track first (measured: ~40 min on a
+/// 74 GB file, against a 15 s client timeout) would throw away exactly the
+/// plays the pipeline renders natively. The plan above still runs here, so
+/// every plan decline (burned, TTML/unsupported, no carried facts) falls
+/// through to the feed before play exactly as before; a valid plan returns
+/// `Ok` and the pump decides native-vs-fetch from `sourceInfo` (see
+/// `decide_native_text`), starting the bounded text fetch only if the
+/// pipeline does not expose the track.
 pub(crate) fn prepare_uri_subtitles_async<F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
     ps: &crate::route::PlaybackSession,
     fetch: F,
@@ -595,23 +854,15 @@ pub(crate) fn prepare_uri_subtitles_async<F: Fn(&str, &str) -> Option<Vec<u8>> +
                 Err(SubtitleDecline::FetchFailed)
             }
         }
-        CueSource::Ass { url } => {
-            let identity = text_identity_for(ps, &stream, sid, url, "ass");
-            if start_text_fetch(fetch, identity) {
-                Ok(())
-            } else {
-                stop_embedded_subtitle_sources();
-                Err(SubtitleDecline::FetchFailed)
-            }
-        }
-        CueSource::Srt { url } => {
-            let identity = text_identity_for(ps, &stream, sid, url, "srt");
-            if start_text_fetch(fetch, identity) {
-                Ok(())
-            } else {
-                stop_embedded_subtitle_sources();
-                Err(SubtitleDecline::FetchFailed)
-            }
+        CueSource::Ass { .. } | CueSource::Srt { .. } => {
+            // The plan is valid; the transport is the pump's to decide once
+            // `sourceInfo` answers (native pipeline rendering when the TV
+            // exposes the track, the bounded fetch otherwise). Nothing is
+            // fetched here, and no previous embedded source survives into
+            // the undecided window.
+            stop_embedded_subtitle_sources();
+            super::sidecar::deselect();
+            Ok(())
         }
         CueSource::Bitmap { .. } => {
             stop_embedded_subtitle_sources();
@@ -1107,6 +1358,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     match u.state() {
         SessionState::Ended => {
             stop_embedded_subtitle_sources();
+            clear_native_text_state(glue);
             return UriPumpOutcome::Ended;
         }
         SessionState::HandedOff => {
@@ -1115,6 +1367,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
             }
             glue.handoff_reported = true;
             stop_embedded_subtitle_sources();
+            clear_native_text_state(glue);
             return UriPumpOutcome::HandedOff {
                 position_ms: handoff_position(u, effect_position),
                 reason: effect_reason.unwrap_or(RuntimeReason::ServiceError),
@@ -1122,6 +1375,7 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
         }
         SessionState::Released => {
             stop_embedded_subtitle_sources();
+            clear_native_text_state(glue);
             return match glue.handoff_reason.take() {
                 Some(reason) => UriPumpOutcome::HandedOff {
                     position_ms: handoff_position(u, effect_position),
@@ -1361,6 +1615,14 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
 /// deselected the renderer — the same fetch the play start already pays,
 /// on the worker for text and PGS alike. Off and sidecar picks simply free
 /// the embedded sources here.
+///
+/// A TEXT pick first asks the pipeline: once loaded with `sourceInfo`
+/// answered, a text track the TV exposes (render ordinal = `trackNum`,
+/// language compatible) is drawn natively — `selectTrack type=text` +
+/// `setSubtitleEnable true`, once, no fetch at all — and switching away
+/// (Off, sidecar, PGS, or the overlay fallback) hides it with
+/// `setSubtitleEnable false`. Only a track the pipeline does not expose,
+/// or a refused native command, takes the worker-fetch path above.
 fn check_embedded_hot_switch<T: UriMedia, W: ExportedWindow>(
     ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
@@ -1521,6 +1783,10 @@ pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F
     if glue.handoff_reason.is_some() {
         return;
     }
+    // A refused native command (latched by the client during the session
+    // poll that precedes this check) decides its pick's fallback before
+    // anything else runs this frame.
+    handle_native_text_refusal(ps, u, glue, now_ms);
     if pgs::has_pending() {
         match poll_pgs_pending(ps, u, glue, now_ms) {
             SubtitlePoll::Settled | SubtitlePoll::StillPending => return,
@@ -1536,15 +1802,20 @@ pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F
     let sid = crate::route::cur_sub_sid(ps);
     if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
         // Off (or a sidecar pick): no embedded source may advance, draw or
-        // linger, and any in-flight fetch for one is cancelled with it.
+        // linger, and any in-flight fetch for one is cancelled with it. A
+        // natively drawn text track is hidden (`setSubtitleEnable false`,
+        // measured to disappear) so it cannot linger over either pick.
         stop_embedded_subtitle_sources();
+        disable_native_text(u, glue, now_ms);
         return;
     }
     if super::sidecar::selected_stream_id() == Some(sid) {
         // The text file this pick installed is already the renderer's: the
         // guard that keeps the pump from re-fetching it on every frame.
-        // (Any PGS fetch still flying belongs to a superseded pick.)
+        // (Any PGS fetch still flying belongs to a superseded pick.) The
+        // overlay owns this pick, so nothing native may be drawing either.
         stop_embedded_subtitle_sources();
+        disable_native_text(u, glue, now_ms);
         return;
     }
     let Some(identity) = current_pgs_identity(ps) else {
@@ -1557,6 +1828,8 @@ pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F
         // The PGS source this pick installed is already the active one: the
         // guard that keeps the pump from re-fetching the whole `.pgs` stream
         // on every frame (the bitmap analogue of the sidecar guard above).
+        // The bitmap overlay owns this pick: nothing native draws beside it.
+        disable_native_text(u, glue, now_ms);
         return;
     }
     // Classify the pick first (pure planning, no fetch): a PGS plan goes to
@@ -1594,15 +1867,41 @@ pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F
             url,
             format: BitmapFormat::Pgs,
         } => {
+            // The bitmaps take the screen: hide any natively drawn text
+            // first (once), then the PGS worker runs exactly as before.
+            disable_native_text(u, glue, now_ms);
             start_pgs_fetch(u, glue, now_ms, fetch, opener, identity, url);
         }
         CueSource::Ass { url } => {
             let identity = text_identity_for(ps, &stream, sid, url, "ass");
-            start_text_hot_switch(u, glue, now_ms, fetch, identity);
+            match decide_native_text(u, glue, now_ms, sid, &stream.language) {
+                NativeTextDecision::Active => {}
+                NativeTextDecision::Wait => {
+                    // Undecided (loaded, but `sourceInfo` has not answered):
+                    // nothing may draw under the new pick meanwhile, and no
+                    // fetch is started on a guess.
+                    stop_embedded_subtitle_sources();
+                    super::sidecar::deselect();
+                }
+                NativeTextDecision::Fallback => {
+                    disable_native_text(u, glue, now_ms);
+                    start_text_hot_switch(u, glue, now_ms, fetch, identity);
+                }
+            }
         }
         CueSource::Srt { url } => {
             let identity = text_identity_for(ps, &stream, sid, url, "srt");
-            start_text_hot_switch(u, glue, now_ms, fetch, identity);
+            match decide_native_text(u, glue, now_ms, sid, &stream.language) {
+                NativeTextDecision::Active => {}
+                NativeTextDecision::Wait => {
+                    stop_embedded_subtitle_sources();
+                    super::sidecar::deselect();
+                }
+                NativeTextDecision::Fallback => {
+                    disable_native_text(u, glue, now_ms);
+                    start_text_hot_switch(u, glue, now_ms, fetch, identity);
+                }
+            }
         }
         CueSource::Bitmap { .. } => {
             stop_embedded_subtitle_sources();
@@ -2004,6 +2303,7 @@ pub(crate) fn take_reporter(glue: &mut UriGlue) -> Option<std::thread::JoinHandl
     // in-flight fetch (PGS or text) is cancelled and the raw stream, its
     // decoder context and its bitmaps never outlive the play.
     stop_embedded_subtitle_sources();
+    clear_native_text_state(glue);
     if let Some(stop) = glue.report_stop.take() {
         stop.stop();
     }
