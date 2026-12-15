@@ -5295,3 +5295,38 @@ fn snapshot_multiset_mismatch_declines_without_sending() {
         "the T6 decline speaks: {tail:?}"
     );
 }
+
+/// Post-rebase addition: a snapshot whose COUNT disagrees with the service list (the TV
+/// lists one track more than the container facts hold) declines `CountMismatch` at the
+/// route — T6 spoken with the snapshot count, nothing sent, never a guessed index.
+#[test]
+fn snapshot_count_mismatch_declines_without_sending() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AC3","channels":6,"language":"it"},{"index":1,"codec":"DTS","channels":6,"language":"en"},{"index":2,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AC3","channels":6},{"index":1,"codec":"DTS","channels":6},{"index":2,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list, snapshot regime still maps");
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 0, 100),
+        Err(TrackMapError::CountMismatch),
+        "two container facts against three service rows cannot map"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..].iter().any(|(_, m, _)| m == "selectTrack"),
+        "a count-mismatched snapshot switch sends nothing"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=count-mismatch")),
+        "the T6 decline speaks with the snapshot count: {tail:?}"
+    );
+}

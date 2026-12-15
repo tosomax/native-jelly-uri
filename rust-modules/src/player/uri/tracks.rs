@@ -1587,6 +1587,23 @@ mod tests {
         assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![3, 7]));
     }
 
+    /// Three distinct tracks fully reordered by the service, with 639-1/639-2 language
+    /// spellings mixed across the sides: the forced map is `[1, 2, 0]`.
+    #[test]
+    fn snapshot_three_distinct_tracks_reordered() {
+        let container = [
+            ct(0, "dts", 6, "eng"),
+            ct(1, "ac3", 6, "ita"),
+            ct(2, "aac", 2, "fra"),
+        ];
+        let service = [
+            svc(0, "AAC", 2, "fr"),
+            svc(1, "DTS", 6, "en"),
+            svc(2, "AC3", 6, "it"),
+        ];
+        assert_eq!(map_snapshot_tracks(&container, &service), Ok(vec![1, 2, 0]));
+    }
+
     #[test]
     fn snapshot_count_mismatch_and_both_empty() {
         let container = [ct(0, "aac", 2, "eng"), ct(1, "aac", 2, "ita")];
