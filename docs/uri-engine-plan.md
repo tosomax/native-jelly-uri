@@ -325,7 +325,10 @@ exported window is a C singleton created by `with_window_id` (`engine.rs:1330`):
 *use* that owner, never `dlopen` a second one. Dolby Vision: a Profile 7 file stays on feed; an MKV
 before webOS 10.3 stays on feed.
 
-**6. Startup sequence.** Handle: resume (seek **before** the first play), a deadline on `audioInfo`, a
+**6. Startup sequence.** Handle: resume (**play first, then seek** once `playing` lands — device
+evidence on webOS 25: a seek sent in `Loaded`, before any play, never emits
+`seekDone`/`currentTime` and times out into the feed handoff, while a seek in `Playing` lands;
+the first frames may start at 0 briefly), a deadline on `audioInfo`, a
 video-only file (no audio tracks), `SourceInfo`/duration carried to the route, and `loadCompleted`
 arriving inside the load reply. The ACB ordering in v1 was written backwards; follow the spec's order.
 
@@ -450,8 +453,9 @@ silently: Info only.
 position. Perceived budget ≤ ~12 s even through the full registration ladder. Never two handoffs,
 never a spinner that becomes silence.
 
-**R6 — the ten daily behaviours must be indistinguishable from feed**: resume (seek before the first
-play), next episode (full teardown before, quarantine → straight to feed), chapters and skip (bar
+**R6 — the ten daily behaviours must be indistinguishable from feed**: resume (play, then seek
+once `playing` lands — a pre-play seek never confirms on device), next episode (full teardown
+before, quarantine → straight to feed), chapters and skip (bar
 never jumps backwards, landing ±1.5 s), trickplay aligned to the target, audio hot switch (checkmark
 only after verification; a reload is acceptable if position and subtitle survive), subtitle hot
 switch (never a silent blank), long pause (freeze on the event, re-anchor on resume), stop → library

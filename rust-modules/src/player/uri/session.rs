@@ -190,8 +190,13 @@ enum Terminal {
 struct SeekNow {
     target_ms: u64,
     sent_ms: u64,
-    /// Startup seek: resume by playing once it lands. Runtime seek: return to Playing.
-    resume_play: bool,
+    /// The startup resume seek: `play` was already sent and `playing` already
+    /// landed when it was sent (a seek sent in `Loaded`, before any play,
+    /// never confirms on the device — no `seekDone`/`currentTime` ever comes
+    /// back), so its landing returns to `Playing` with no second `play`.
+    /// A runtime seek is not a startup resume; its landing also returns to
+    /// `Playing`, but it does not settle `startup_seek_done`.
+    startup_resume: bool,
     seek_done: bool,
 }
 
@@ -471,16 +476,34 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     ///
     /// With an accepted sample it is that sample backdated by
     /// [`PREPARE_FEED_BACKOFF_MS`] (the feed's keyframe-backed landing must not
-    /// re-hear seconds twice), never the interpolated display and never a seek
-    /// target still in flight. With **no sample yet** it is the pending seek's
-    /// target, or the not-yet-sent startup (resume) seek's target: a pre-play
-    /// refusal (register, window, load, audio-info deadline, track map) happens
-    /// before any sample exists, and answering `None` there handed the feed off
-    /// at 0:00 — discarding the resume the viewer armed and letting the feed's
-    /// first `/Progress` rewrite the server's resume point to ~0. `None` means
-    /// genuinely no position (a play with no resume and no sample), which the
-    /// feed correctly starts at 0.
+    /// re-hear seconds twice), never the interpolated display and never a
+    /// runtime seek target still in flight. With **no sample yet** it is the
+    /// pending seek's target, or the not-yet-sent startup (resume) seek's
+    /// target: a pre-play refusal (register, window, load, audio-info
+    /// deadline, track map) happens before any sample exists, and answering
+    /// `None` there handed the feed off at 0:00 — discarding the resume the
+    /// viewer armed and letting the feed's first `/Progress` rewrite the
+    /// server's resume point to ~0. `None` means genuinely no position (a
+    /// play with no resume and no sample), which the feed correctly starts
+    /// at 0.
+    ///
+    /// The one exception to "confirmed wins" is a startup resume that has
+    /// not landed yet (`startup_seek_done` false): the play starts at 0, so
+    /// any sample accepted before the resume seek lands is a pre-seek sample
+    /// near 0 — answering confirmed−backoff there would hand the feed off at
+    /// 0 and lose the armed resume exactly as above. Until the landing, the
+    /// resume target (the in-flight startup seek's target, else the armed
+    /// `resume_ms`) is the answer; a runtime seek in flight after the
+    /// landing keeps the confirmed sample's answer.
     pub fn handoff_position_ms(&self) -> Option<u64> {
+        if !self.startup_seek_done {
+            if let Some(seek) = &self.seek {
+                return Some(seek.target_ms);
+            }
+            if let Some(resume) = self.resume_ms {
+                return Some(resume);
+            }
+        }
         if let Some(confirmed) = self.clock.confirmed_ms() {
             return Some(confirmed.saturating_sub(PREPARE_FEED_BACKOFF_MS));
         }
@@ -505,8 +528,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
 
     /// Begin a play. `url` is the already-built Jellyfin direct-play URL (never logged);
     /// `desired_audio` is the *service* index the audio lane mapped the viewer's choice
-    /// to (None: leave the service's own selection alone); `resume_ms` is the startup
-    /// seek target; `duration_ns` is the route runtime written to `SHARED.duration_ns`;
+    /// to (None: leave the service's own selection alone); `resume_ms` is the resume
+    /// target, seeked to once `playing` lands after the first play (never before
+    /// it — see `maybe_start_playback`); `duration_ns` is the route runtime written
+    /// to `SHARED.duration_ns`;
     /// `container`/`video`/`audio_tracks`/`text_tracks` are the route's facts for the
     /// T2 `open` anchor (projected onto closed tokens by the serializer);
     /// `expectation` is the T15 basis evidence, when the caller gathered it.
@@ -1049,6 +1074,12 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                 after_ms: None,
             }
             .emit();
+            // A landed startup resume settles the startup seek even when a
+            // queued runtime seek supersedes it from here: the queued seek is
+            // an ordinary runtime seek, never a second startup resume.
+            if seek.startup_resume {
+                self.startup_seek_done = true;
+            }
             match self.client.seek(queued, now_ms) {
                 Ok(_) => {
                     self.clock.begin_seek(queued, now_ms);
@@ -1056,7 +1087,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
                     self.seek = Some(SeekNow {
                         target_ms: queued,
                         sent_ms: now_ms,
-                        resume_play: seek.resume_play,
+                        startup_resume: false,
                         seek_done: false,
                     });
                     self.state = SessionState::Seeking;
@@ -1078,15 +1109,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         .emit();
         self.startup_seek_done = true;
         crate::player::SHARED.seeking.store(false, Relaxed);
-        if seek.resume_play {
-            self.state = if self.selected_audio.is_some() || self.desired_audio.is_none() {
-                SessionState::Loaded
-            } else {
-                SessionState::Mapped
-            };
-        } else {
-            self.state = SessionState::Playing;
-        }
+        // Every landed seek returns to `Playing`: a runtime seek started
+        // there, and a startup resume seek is only ever sent after `play`
+        // and its `playing` already landed (see `on_playing`) — its landing
+        // must never route back to `Loaded` to send a second `play`.
+        self.state = SessionState::Playing;
     }
 
     /// Place the window, with the red-team §2 rule: an `rv=0` retries once on the
@@ -1161,8 +1188,51 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             }
             self.last_progress_ms = now_ms;
             self.clock.on_playing(now_ms);
+            // Startup resume, now that `playing` has confirmed the play: send
+            // the resume seek immediately — in this same event, before any
+            // later `currentTime` in the stream is handled — and go to
+            // `Seeking`. A seek sent before `play` (in `Loaded`) never
+            // confirms on the device: the service emits no `seekDone` and no
+            // `currentTime` for it, so the old seek-before-play startup timed
+            // out at 15 s and handed every resumed play to the feed, while
+            // the reverse order (play, then seek) is the one runtime seeks
+            // already prove. `begin_seek` now discards every pre-seek sample
+            // near 0 until the landing, so the pending T10 above can only
+            // speak on the landing sample (its `pos` near the target), never
+            // on a 0 sampled between `playing` and the seek. No second
+            // `play` is sent: `play_sent_ms` is taken, the state leaves
+            // `Playing` for `Seeking`, and the landing returns to `Playing`.
+            if !self.startup_seek_done {
+                if let Some(target) = self.resume_ms {
+                    match self.client.seek(target, now_ms) {
+                        Ok(_) => {
+                            self.clock.begin_seek(target, now_ms);
+                            crate::player::SHARED.seeking.store(true, Relaxed);
+                            self.seek = Some(SeekNow {
+                                target_ms: target,
+                                sent_ms: now_ms,
+                                startup_resume: true,
+                                seek_done: false,
+                            });
+                            self.state = SessionState::Seeking;
+                        }
+                        Err(_) => self.fail("seek-refused", now_ms),
+                    }
+                } else {
+                    self.startup_seek_done = true;
+                }
+            }
         } else if self.state == SessionState::Playing && !self.paused {
             // A duplicate `playing` while already playing is harmless.
+        } else if self.state == SessionState::Seeking
+            && (self.play_ok_pending.is_some()
+                || self.seek.as_ref().is_some_and(|seek| seek.startup_resume))
+        {
+            // A duplicate `playing` while the startup resume seek is in
+            // flight: the play it confirms has already landed once above, so
+            // this is that same play speaking again, not an unsolicited one.
+            // Harmless exactly like the `Playing` duplicate — and it must not
+            // touch the clock, whose seek freeze the landing still owns.
         } else {
             // Plan rule: `playing` without a `play` we sent is a failure, not a success.
             UriDiag::Play {
@@ -1283,9 +1353,14 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         }
     }
 
-    /// The startup sequence once loaded: track (settled by `audioInfo`), then the
-    /// resume seek if any — before the first play — then play. Each confirmed before
-    /// the next is sent.
+    /// The startup sequence once loaded: track (settled by `audioInfo`), then
+    /// `play`. A resume position is seeked to only after that play's `playing`
+    /// lands (in `on_playing`, which sends the seek in the same event) — never
+    /// before the first play: device evidence (LG G5/webOS 25) shows a seek
+    /// sent in `Loaded` never confirms (no `seekDone`, no `currentTime`), so
+    /// seek-before-play timed out at 15 s and handed every resumed play to
+    /// the feed, while runtime seeks in `Playing` land normally. The first
+    /// frames may therefore start at 0 briefly before the resume seek lands.
     fn maybe_start_playback(&mut self, now_ms: u64) {
         if self.terminal.is_some() || self.play_sent_ms.is_some() || self.seek.is_some() {
             return;
@@ -1326,27 +1401,10 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         if self.desired_audio.is_some() && self.selected_audio.is_none() {
             return;
         }
-        if !self.startup_seek_done {
-            let Some(target) = self.resume_ms else {
-                self.startup_seek_done = true;
-                return;
-            };
-            match self.client.seek(target, now_ms) {
-                Ok(_) => {
-                    self.clock.begin_seek(target, now_ms);
-                    crate::player::SHARED.seeking.store(true, Relaxed);
-                    self.seek = Some(SeekNow {
-                        target_ms: target,
-                        sent_ms: now_ms,
-                        resume_play: true,
-                        seek_done: false,
-                    });
-                    self.state = SessionState::Seeking;
-                }
-                Err(_) => self.fail("seek-refused", now_ms),
-            }
-            return;
-        }
+        // No startup seek here, before or after the audio gates: with a
+        // resume armed the seek follows `playing` (see `on_playing`), so
+        // this entry point only ever sends the play — after the track
+        // mapping above has settled, exactly as a no-resume play does.
         self.send_play(now_ms);
     }
 
@@ -1747,7 +1805,7 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.seek = Some(SeekNow {
             target_ms,
             sent_ms: now_ms,
-            resume_play: false,
+            startup_resume: false,
             seek_done: false,
         });
         self.state = SessionState::Seeking;
@@ -2135,6 +2193,54 @@ mod tests {
         session
     }
 
+    /// Drive a resume-armed session to the startup resume seek in flight, in
+    /// the device's order: loadCompleted -> audioInfo -> `play` sent (and no
+    /// seek anywhere yet) -> play ack -> `playing` -> the resume seek sent in
+    /// that same event, state `Seeking` at t=21.
+    fn resume_seek_in_flight(target: u64) -> TestSession {
+        let mut session = begun(None, Some(target));
+        loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
+        assert_eq!(session.state(), SessionState::PlaySent, "play sent after audioInfo");
+        assert!(
+            !session.client_mut().transport().methods().contains(&"seek"),
+            "no seek before play/playing, however long the resume is"
+        );
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"seek"),
+            "still no seek: `playing` has not landed"
+        );
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.state(), SessionState::Seeking, "playing sends the resume seek at once");
+        assert!(!session.startup_seek_done, "the startup seek has not landed yet");
+        let sent = &session.client_mut().transport().sent;
+        let seek = sent
+            .iter()
+            .find(|(_, m, _)| m == "seek")
+            .expect("the resume seek was sent on playing");
+        assert!(
+            seek.2.contains(&format!("\"position\":{target}")),
+            "the seek targets the resume position: {}",
+            seek.2
+        );
+        let methods = session.client_mut().transport().methods();
+        let play_at = methods.iter().position(|m| *m == "play").expect("play sent");
+        let seek_at = methods.iter().position(|m| *m == "seek").expect("seek sent");
+        assert!(play_at < seek_at, "call order is play before seek: {methods:?}");
+        session
+    }
+
     #[test]
     fn handoff_permission_is_a_linear_token() {
         let _serial = nj_base::testlock::serial();
@@ -2187,6 +2293,10 @@ mod tests {
         let effects = tick(&mut session, 21);
         assert!(effects.is_empty());
         assert_eq!(session.state(), SessionState::Playing);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"seek"),
+            "no resume armed: the direct play is the whole startup, no seek follows playing"
+        );
     }
 
     #[test]
@@ -2266,6 +2376,10 @@ mod tests {
         assert!(
             effects.iter().any(|e| matches!(e, UriEffect::HandedOff { reason, .. } if *reason == "unsolicited-playing")),
             "{effects:?}"
+        );
+        assert!(
+            !session.client_mut().transport().methods().contains(&"seek"),
+            "an unsolicited playing sends no resume seek: there was no play to resume from"
         );
     }
 
@@ -2351,6 +2465,275 @@ mod tests {
             effects.iter().any(|e| matches!(e, UriEffect::PrepareFeed { position_ms: Some(4_000) })),
             "prepare targets confirmed (5000) minus PRE_ROLL (1000): {effects:?}"
         );
+    }
+
+    /// The device sequence that used to fail every resumed play (LG G5,
+    /// resume=833749): loadCompleted -> play -> `playing` -> seek to the
+    /// resume target -> attributed seekDone + first currentTime near the
+    /// target -> `Playing`, with no second play and T10 speaking the landing
+    /// position, never a pre-seek 0.
+    #[test]
+    fn startup_resume_plays_first_then_seeks_and_lands_playing() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = resume_seek_in_flight(833_749);
+        assert!(session.play_ok_pending.is_some(), "premise: T10 waits for its landing sample");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        // A duplicate `playing` while the resume seek is in flight confirms
+        // the same play again: harmless, never unsolicited, never a seek.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 22);
+        assert_eq!(session.state(), SessionState::Seeking, "the duplicate playing lands nothing");
+        assert!(!session.is_closing(), "the duplicate playing is not a failure");
+        // A pre-seek currentTime near 0 is discarded by the seek epoch and
+        // must not speak T10 (pos=0) — the play is not landed yet.
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":0,"mediaId":"m1"}"#);
+        tick(&mut session, 23);
+        assert_eq!(session.state(), SessionState::Seeking);
+        assert!(session.play_ok_pending.is_some(), "the discarded 0 spoke no T10");
+        assert_eq!(session.clock().confirmed_ms(), None, "the 0 was discarded, not confirmed");
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(!tail.contains("play ok"), "no T10 pos=0 from a pre-seek sample: {tail:?}");
+        // The seek ack alone never lands it; neither does an unattributed
+        // seekDone.
+        let seek = session.client_mut().transport().request_of("seek");
+        session
+            .client_mut()
+            .transport()
+            .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 24);
+        assert_eq!(session.state(), SessionState::Seeking, "an ack is never a landing");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":true}"#);
+        tick(&mut session, 25);
+        assert_eq!(session.state(), SessionState::Seeking, "an unattributed seekDone lands nothing");
+        // The attributed seekDone arms the landing; a stale pre-seek sample
+        // far from the target is discarded, the first sample near the target
+        // lands it.
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"}}"#);
+        tick(&mut session, 26);
+        assert_eq!(session.state(), SessionState::Seeking, "seekDone alone still owes its sample");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":5000,"mediaId":"m1"}"#);
+        tick(&mut session, 27);
+        assert_eq!(session.state(), SessionState::Seeking, "a far-from-target sample is stale");
+        assert!(session.play_ok_pending.is_some(), "the stale sample spoke no T10");
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":833200,"mediaId":"m1"}"#);
+        tick(&mut session, 28);
+        assert_eq!(session.state(), SessionState::Playing, "the landing returns to Playing");
+        assert!(session.startup_seek_done, "the startup seek is settled by its landing");
+        assert!(session.play_ok_pending.is_none(), "the landing sample spoke the T10");
+        assert_eq!(session.clock().confirmed_ms(), Some(833_200));
+        let methods = session.client_mut().transport().methods();
+        assert_eq!(
+            methods.iter().filter(|m| **m == "play").count(),
+            1,
+            "no second play after the resume landing: {methods:?}"
+        );
+        assert_eq!(
+            methods.iter().filter(|m| **m == "seek").count(),
+            1,
+            "exactly the one resume seek: {methods:?}"
+        );
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("play ok") && tail.contains("pos=833200"),
+            "T10 speaks the landing position near the target: {tail:?}"
+        );
+        assert!(
+            tail.contains("control seek done target=833749 got=833200"),
+            "the control line grades the landing against the target: {tail:?}"
+        );
+        let effects = tick(&mut session, 28 + SEEK_TIMEOUT_MS + PLAY_TIMEOUT_MS);
+        assert_eq!(session.state(), SessionState::Playing, "no deadline handoff after the landing");
+        assert!(
+            !effects.iter().any(|e| matches!(e, UriEffect::HandedOff { .. })),
+            "{effects:?}"
+        );
+    }
+
+    /// The resume seek after `playing` never confirming is the old failure
+    /// mode with the order fixed: 15 s of silence -> `control seek
+    /// unconfirmed ... refused (TimedOut)` -> the one handoff at the resume
+    /// target (never at 0, even if a pre-play currentTime 0 was accepted),
+    /// and no retry loop of plays or seeks.
+    #[test]
+    fn startup_resume_seek_timeout_hands_off_at_the_target() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(None, Some(833_749));
+        loaded_session(&mut session, 10);
+        audio_info_then_play(&mut session, 12);
+        // A currentTime 0 accepted before `playing` (the service starting at
+        // 0): it must not become the handoff answer once the resume seek is
+        // in flight.
+        let play = session.client_mut().transport().request_of("play");
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 20);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"currentTime":0,"mediaId":"m1"}"#);
+        tick(&mut session, 21);
+        assert_eq!(session.clock().confirmed_ms(), Some(0), "premise: the 0 sample was accepted");
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 22);
+        assert_eq!(session.state(), SessionState::Seeking, "premise: resume seek in flight");
+        assert_eq!(
+            session.handoff_position_ms(),
+            Some(833_749),
+            "the unlanded resume target wins over the pre-seek 0"
+        );
+        let log_path = nj_base::eventlog::events_log();
+        let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        let effects = tick(&mut session, 22 + SEEK_TIMEOUT_MS + 1);
+        assert!(
+            effects.iter().any(|e| matches!(e, UriEffect::HandedOff { position_ms: Some(833_749), reason, .. } if *reason == "seek-timeout")),
+            "the seek-timeout handoff resumes at the target: {effects:?}"
+        );
+        assert_eq!(session.state(), SessionState::HandedOff);
+        let tail = std::fs::read(&log_path)
+            .ok()
+            .filter(|b| b.len() as u64 >= before)
+            .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+            .unwrap_or_default();
+        assert!(
+            tail.contains("control seek unconfirmed target=833749 got=none"),
+            "the unconfirmed control line: {tail:?}"
+        );
+        assert!(
+            tail.contains("handed off (seek-timeout) pos=833749"),
+            "the handoff line carries the target: {tail:?}"
+        );
+        assert!(!tail.contains("play ok"), "no T10 ever spoke for this play: {tail:?}");
+        let methods = session.client_mut().transport().methods();
+        assert_eq!(methods.iter().filter(|m| **m == "play").count(), 1, "no play retry: {methods:?}");
+        assert_eq!(methods.iter().filter(|m| **m == "seek").count(), 1, "no seek retry: {methods:?}");
+        let effects = tick(&mut session, 22 + SEEK_TIMEOUT_MS + 10_000);
+        assert!(effects.is_empty(), "the handoff fires exactly once: {effects:?}");
+    }
+
+    /// With a desired-audio pick staged before play, the whole startup waits
+    /// for the verified selection first (the session's pending select and the
+    /// route handshake alike): selectTrack -> confirmation -> play ->
+    /// `playing` -> resume seek, in that order and no earlier.
+    #[test]
+    fn startup_resume_seek_waits_for_the_audio_pick() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = begun(Some(2), Some(180_000));
+        session.require_startup_audio_settle();
+        loaded_session(&mut session, 10);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AAC","channels":6},{"index":2,"codec":"DTS","channels":6}],"mediaId":"m1"}}"#,
+        );
+        tick(&mut session, 100);
+        let methods = session.client_mut().transport().methods();
+        assert!(methods.contains(&"selectTrack"), "the pick is sent pre-play: {methods:?}");
+        assert!(!methods.contains(&"play"), "no play before the selection verifies: {methods:?}");
+        assert!(!methods.contains(&"seek"), "no resume seek before play/playing: {methods:?}");
+        assert!(session.awaiting_startup_audio(), "premise: the handshake is still open");
+        session.mark_startup_audio_settled();
+        tick(&mut session, 101);
+        let methods = session.client_mut().transport().methods();
+        assert!(
+            !methods.contains(&"play"),
+            "the settled handshake still waits on the pending selection: {methods:?}"
+        );
+        assert!(!methods.contains(&"seek"), "still no seek while the pick is in flight");
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session
+            .client_mut()
+            .transport()
+            .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 102);
+        assert!(
+            !session.client_mut().transport().methods().contains(&"play"),
+            "the ack alone does not release play"
+        );
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+        tick(&mut session, 103);
+        assert_eq!(session.selected_audio(), Some(2), "the pick verified");
+        let methods = session.client_mut().transport().methods();
+        assert!(methods.contains(&"play"), "play follows the verified pick: {methods:?}");
+        assert!(!methods.contains(&"seek"), "the resume seek still waits for `playing`");
+        let play = session.client_mut().transport().request_of("play");
+        session
+            .client_mut()
+            .transport()
+            .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 110);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+        tick(&mut session, 111);
+        assert_eq!(session.state(), SessionState::Seeking, "playing sends the resume seek");
+        let sent = &session.client_mut().transport().sent;
+        assert!(
+            sent.iter().any(|(_, m, p)| m == "seek" && p.contains("\"position\":180000")),
+            "the seek targets the resume position: {sent:?}"
+        );
+        let methods = session.client_mut().transport().methods();
+        let at = |needle: &str| methods.iter().position(|m| *m == needle).expect(needle);
+        assert!(
+            at("selectTrack") < at("play") && at("play") < at("seek"),
+            "order is select, play, seek: {methods:?}"
+        );
+        let seek = session.client_mut().transport().request_of("seek");
+        session
+            .client_mut()
+            .transport()
+            .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+        tick(&mut session, 112);
+        session
+            .client_mut()
+            .transport()
+            .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":179500}"#);
+        tick(&mut session, 113);
+        assert_eq!(session.state(), SessionState::Playing, "the resume landing plays on");
+        assert!(session.startup_seek_done);
+        assert_eq!(session.clock().confirmed_ms(), Some(179_500));
     }
 
     /// T15 is emitted once per play, immediately after the audio selection
