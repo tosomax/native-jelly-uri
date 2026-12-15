@@ -1932,10 +1932,19 @@ fn switch_audio_uri_snapshot<T: UriMedia, W: ExportedWindow>(
         return Err(TrackMapError::NoMatch);
     };
     let target = map[pos];
-    if u.selected_audio() == Some(target)
-        || service.iter().any(|t| t.index == target && t.selected)
-        || source.iter().any(|t| t.index == target && t.selected)
-    {
+    // `selected_audio` is authoritative when the session holds one: the `selected`
+    // FLAGS on a fused list are rebuilt only by `audioInfo`, so after a landed
+    // `trackSelected` they still name the PREVIOUS track — trusting them here would
+    // settle "already playing" on a track the session knows it left. Flags count
+    // only while the session has named no selection at all.
+    let already_selected = match u.selected_audio() {
+        Some(selected) => selected == target,
+        None => {
+            service.iter().any(|t| t.index == target && t.selected)
+                || source.iter().any(|t| t.index == target && t.selected)
+        }
+    };
+    if already_selected {
         return Ok(AudioSwitchOutcome::Kept);
     }
     select_settled(u, target, now_ms, snapshot.len() as u32)
