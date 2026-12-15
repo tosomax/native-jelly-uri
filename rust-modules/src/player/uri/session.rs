@@ -69,8 +69,8 @@ use nj_platform::tv::uri::diag::{
     codec_class_token, container_token, video_token, ExpectationBasis, Stage, UriDiag,
 };
 use nj_platform::tv::uri::{
-    ClientError, ClientPhase, ExportedWindow, UriMedia, ServiceTrack, TrackKind, UriClient,
-    UriEvent,
+    ClientError, ClientPhase, ExportedWindow, ServiceTrack, SubtitleTrackInfo, TrackKind,
+    UriClient, UriEvent, UriMedia,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -299,6 +299,16 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     /// Coalesced seek target while one is in flight (latest wins, numeric §7).
     queued_seek: Option<u64>,
     pending_select: Option<PendingSelect>,
+    /// A refused native-text command landed in the last client poll and has
+    /// not been taken by the glue yet: `(track index if a select named one,
+    /// service code)`. A text refusal never fails the session (the glue
+    /// falls back to its overlay), so it travels here instead of through
+    /// `UriEvent::Error`.
+    pending_native_refusal: Option<(Option<i64>, i64)>,
+    /// The last index [`Self::select_native_text`] sent, so a refused
+    /// `setSubtitleEnable` (which names no index) still speaks its T7 with
+    /// the track it belonged to.
+    last_native_text_index: Option<i64>,
     terminal: Option<Terminal>,
     terminal_since_ms: u64,
     /// The feed resume position latched at the failure (see [`Self::handoff_position_ms`]).
@@ -362,6 +372,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             seek: None,
             queued_seek: None,
             pending_select: None,
+            pending_native_refusal: None,
+            last_native_text_index: None,
             terminal: None,
             terminal_since_ms: 0,
             handoff_at_ms: None,
@@ -450,6 +462,32 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// The latest `sourceInfo.audioTrackInfo` list (PID identity), for `map_tracks`.
     pub fn source_tracks(&self) -> &[ServiceTrack] {
         &self.source_tracks
+    }
+
+    /// The text tracks the TV pipeline listed in `sourceInfo` — the ones it
+    /// can draw itself with `selectTrack type=text` — for the glue's
+    /// native-vs-overlay decision. Empty until such a list with entries
+    /// arrives.
+    pub fn text_tracks(&self) -> &[SubtitleTrackInfo] {
+        self.client.last_source_info_subtitles()
+    }
+
+    /// How many native text tracks the pipeline listed.
+    pub fn native_text_track_count(&self) -> usize {
+        self.client.last_source_info_subtitles().len()
+    }
+
+    /// A `sourceInfo` object has arrived this play (even with an empty
+    /// stated subtitle list): the glue may decide the subtitle's transport.
+    pub fn source_info_seen(&self) -> bool {
+        self.client.source_info_seen()
+    }
+
+    /// Take a native-text refusal latched during the last poll, if any:
+    /// `(track index where a select named one, service code)`. Taken once;
+    /// the glue answers it with its overlay fallback, never a handoff.
+    pub fn take_native_text_refusal(&mut self) -> Option<(Option<i64>, i64)> {
+        self.pending_native_refusal.take()
     }
 
     /// Whether `tracks` is the fused list derived from `source_tracks` (see
@@ -596,6 +634,8 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
         self.seek = None;
         self.queued_seek = None;
         self.pending_select = None;
+        self.pending_native_refusal = None;
+        self.last_native_text_index = None;
         self.terminal = None;
         self.handoff_at_ms = None;
         self.queued_effects.clear();
@@ -784,6 +824,26 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             return effects;
         }
         let events = self.client.poll(now_ms);
+        // A refused native text command latches here instead of arriving as
+        // a fatal `UriEvent::Error`: speak its T7 (the grammar already admits
+        // `kind=text`) and hand the latch to the glue, which falls back to
+        // the overlay renderer. The play itself is untouched.
+        if let Some((index, code)) = self.client.take_native_text_refusal() {
+            self.pending_native_refusal = Some((index, code));
+            if let Some(track) = index.or(self.last_native_text_index) {
+                if track >= 0 {
+                    UriDiag::Select {
+                        attempt: self.attempt,
+                        outcome: nj_platform::tv::uri::diag::SelectOutcome::Refused,
+                        kind: "text",
+                        index: track,
+                        code: Some(code),
+                        reason: None,
+                    }
+                    .emit();
+                }
+            }
+        }
         if !self.client.last_source_info_tracks().is_empty() {
             self.source_tracks = self.client.last_source_info_tracks().to_vec();
         }
@@ -1916,6 +1976,88 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
             resume_after: crosses && self.state == SessionState::Playing && !was_paused,
         });
         Ok(SelectAudioOutcome::Sent)
+    }
+
+    /// Whether a native-text command may be sent now: the play is loaded (or
+    /// further) and no terminal is pending. Registration/window/load states
+    /// have no media to name yet, and a closing session must receive nothing.
+    fn native_text_ready(&self) -> bool {
+        self.terminal.is_none()
+            && matches!(
+                self.state,
+                SessionState::Loaded
+                    | SessionState::Mapped
+                    | SessionState::Selected
+                    | SessionState::PlaySent
+                    | SessionState::Playing
+                    | SessionState::Seeking
+            )
+    }
+
+    /// Ask the TV pipeline to draw text track `track_num` itself:
+    /// `selectTrack {"type":"text","index":track_num}`. No confirmation is
+    /// waited for (the pipeline may never send one — measured on webOS 25,
+    /// where the subtitle simply appears); the send speaks T7
+    /// `kind=text` (the closed grammar already admits it, index
+    /// non-negative). A synchronous refusal speaks T7 refused and returns
+    /// the error for the glue's overlay fallback; an asynchronous refusal
+    /// arrives through [`take_native_text_refusal`](Self::take_native_text_refusal)
+    /// after a later poll — neither fails the play.
+    pub fn select_native_text(
+        &mut self,
+        track_num: i64,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        if track_num < 0 {
+            return Err(ClientError::Refused("text-track-index".into()));
+        }
+        if !self.native_text_ready() {
+            return Err(ClientError::Busy);
+        }
+        self.last_native_text_index = Some(track_num);
+        match self.client.select_track(TrackKind::Text, track_num, now_ms) {
+            Ok(_) => {
+                UriDiag::Select {
+                    attempt: self.attempt,
+                    outcome: nj_platform::tv::uri::diag::SelectOutcome::Sent,
+                    kind: "text",
+                    index: track_num,
+                    code: None,
+                    reason: None,
+                }
+                .emit();
+                Ok(())
+            }
+            Err(err) => {
+                UriDiag::Select {
+                    attempt: self.attempt,
+                    outcome: nj_platform::tv::uri::diag::SelectOutcome::Refused,
+                    kind: "text",
+                    index: track_num,
+                    code: None,
+                    reason: None,
+                }
+                .emit();
+                Err(err)
+            }
+        }
+    }
+
+    /// Show or hide the pipeline's text track: `setSubtitleEnable`. `false`
+    /// is measured to hide a drawn native subtitle, so Off/PGS/sidecar
+    /// transitions disable through here. No T7 line (it is not a select) and
+    /// no confirmation waited for; refusals follow the same non-fatal path
+    /// as [`select_native_text`](Self::select_native_text).
+    pub fn set_subtitle_enable(
+        &mut self,
+        enable: bool,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        if !self.native_text_ready() {
+            return Err(ClientError::Busy);
+        }
+        self.client.set_subtitle_enable(enable, now_ms)?;
+        Ok(())
     }
 
     /// User stop: unload → fence → destroy, driven by `poll`. This is the verb
@@ -4387,5 +4529,107 @@ mod tests {
             .queue(sub, "subscribe", r#"{"currentTime":1234,"mediaId":"m1"}"#);
         tick(&mut session, 22);
         assert!(session.play_ok_pending.is_none(), "the first sample carried the T10 pos");
+    }
+
+    #[test]
+    fn native_text_select_and_enable_send_the_device_payloads() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        // The payloads measured on the LG G5: select the Italian text track,
+        // then enable the pipeline's own subtitle rendering.
+        session.select_native_text(2, 100).unwrap();
+        let sent = session.client_mut().transport().sent.last().unwrap().clone();
+        assert_eq!(sent.1, "selectTrack");
+        assert!(sent.2.contains(r#""type":"text""#), "{}", sent.2);
+        assert!(sent.2.contains(r#""index":2"#), "{}", sent.2);
+        session.set_subtitle_enable(true, 101).unwrap();
+        let sent = session.client_mut().transport().sent.last().unwrap().clone();
+        assert_eq!(sent.1, "setSubtitleEnable");
+        assert!(sent.2.contains(r#""enable":true"#), "{}", sent.2);
+        session.set_subtitle_enable(false, 102).unwrap();
+        let sent = session.client_mut().transport().sent.last().unwrap().clone();
+        assert!(sent.2.contains(r#""enable":false"#), "{}", sent.2);
+        // A negative index is refused before anything is sent (the T7
+        // grammar admits only non-negative indices).
+        let before = session.client_mut().transport().sent.len();
+        assert!(session.select_native_text(-1, 103).is_err());
+        assert_eq!(session.client_mut().transport().sent.len(), before);
+    }
+
+    #[test]
+    fn text_tracks_are_exposed_once_source_info_lands() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        assert!(!session.source_info_seen());
+        assert_eq!(session.native_text_track_count(), 0);
+        let sub = session.client_mut().transport().request_of("subscribe");
+        session.client_mut().transport().queue(
+            sub,
+            "subscribe",
+            r#"{"sourceInfo":{"programInfo":[{"numSubtitleTracks":4,"subtitleTrackInfo":[{"trackNum":0,"language":"en","type":"text","languageName":"English"},{"trackNum":2,"language":"it","type":"text","languageName":"Italian"}]}]},"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 100);
+        assert!(session.source_info_seen());
+        assert_eq!(session.native_text_track_count(), 2);
+        assert_eq!(session.text_tracks()[1].track_num, 2);
+        assert_eq!(session.text_tracks()[1].language, "it");
+        assert_eq!(session.text_tracks()[1].language_name, "Italian");
+    }
+
+    #[test]
+    fn refused_text_reply_latches_without_failing_the_play() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        let mut session = playing_session();
+        session.select_native_text(2, 100).unwrap();
+        let select = session.client_mut().transport().request_of("selectTrack");
+        session.client_mut().transport().queue(
+            select,
+            "selectTrack",
+            r#"{"returnValue":false,"mediaId":"m1","error":{"errorCode":200,"errorText":"refused"}}"#,
+        );
+        let effects = tick(&mut session, 101);
+        assert_eq!(session.state(), SessionState::Playing, "a text refusal never hands off");
+        assert!(
+            effects.iter().all(|e| !matches!(e, UriEffect::HandedOff { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(session.take_native_text_refusal(), Some((Some(2), 200)));
+        assert_eq!(session.take_native_text_refusal(), None, "taken once");
+        // A normal ack afterwards is not an error either (measured device shape).
+        session.set_subtitle_enable(true, 102).unwrap();
+        let enable = session.client_mut().transport().request_of("setSubtitleEnable");
+        session.client_mut().transport().queue(
+            enable,
+            "setSubtitleEnable",
+            r#"{"errorCode":0,"returnValue":true,"mediaId":"m1"}"#,
+        );
+        tick(&mut session, 103);
+        assert_eq!(session.state(), SessionState::Playing);
+        assert_eq!(session.take_native_text_refusal(), None);
+    }
+
+    #[test]
+    fn native_text_commands_refuse_before_loaded_and_when_closing() {
+        let _serial = nj_base::testlock::serial();
+        reset_quarantine_for_test();
+        // Registering/window phase: no mediaId exists to name yet.
+        let mut session = begun(None, None);
+        assert!(matches!(
+            session.select_native_text(0, 10),
+            Err(ClientError::Busy)
+        ));
+        assert!(matches!(
+            session.set_subtitle_enable(true, 10),
+            Err(ClientError::Busy)
+        ));
+        // Closing (a stop is pending): nothing more may be sent.
+        loaded_session(&mut session, 20);
+        session.stop(30);
+        assert!(session.is_closing());
+        assert!(session.select_native_text(0, 31).is_err());
+        assert!(session.set_subtitle_enable(false, 31).is_err());
     }
 }
