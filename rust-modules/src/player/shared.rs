@@ -1581,6 +1581,10 @@ impl Shared {
         // free it with the rest (its raw stream, decoder and bitmaps) before
         // anything else resets, on reloads too — a reload re-prepares.
         crate::player::uri::pgs::stop();
+        // The same for an embedded TEXT fetch still in flight for this
+        // session: cancel it so its late result can never install into the
+        // next one (a reload re-prepares).
+        crate::player::uri::text_fetch::cancel_pending();
         // This lock is held through the whole reset. A callback that entered before retirement
         // finishes first; one arriving afterwards sees no owner. It can therefore never validate
         // session A and then publish into the zeroed/reused storage of session B.

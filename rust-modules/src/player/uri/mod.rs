@@ -13,6 +13,7 @@ pub mod cues;
 pub mod pgs;
 pub mod preflight;
 pub mod session;
+pub mod text_fetch;
 pub mod tracks;
 
 #[allow(unused_imports)] // staged for the route lane

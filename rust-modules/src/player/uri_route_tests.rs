@@ -174,6 +174,7 @@ fn reset_shared() {
     // The PGS overlay is process-global like the sidecar: no test may inherit
     // a previous test's source (or its render ordinal).
     super::uri::pgs::stop();
+    super::uri::text_fetch::cancel_pending();
     SHARED.desired_sub_idx.store(-1, Relaxed);
     // Process-global route/quarantine state a panicked or failed test could
     // strand: a claim left `Prepared`/`Applying` or a sealed URI quarantine
@@ -818,6 +819,7 @@ struct PgsGuard;
 impl Drop for PgsGuard {
     fn drop(&mut self) {
         super::uri::pgs::stop();
+        super::uri::text_fetch::cancel_pending();
         crate::player::request_subtitle(-1);
         super::sidecar::reset();
     }
@@ -836,6 +838,25 @@ fn pump_until_pgs_installed(
     for step in 0..300_u64 {
         pump(ps, session, glue, from_now + step);
         if super::uri::pgs::is_installed_for(identity) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Pump (briefly, on a 1 ms cadence) until the embedded-text worker's result
+/// installs — the text twin of [`pump_until_pgs_installed`].
+fn pump_until_text_installed(
+    ps: &mut crate::route::PlaybackSession,
+    session: &mut TestSession,
+    glue: &mut UriGlue,
+    sid: i64,
+    from_now: u64,
+) -> bool {
+    for step in 0..300_u64 {
+        pump(ps, session, glue, from_now + step);
+        if super::sidecar::selected_stream_id() == Some(sid) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3241,6 +3262,10 @@ fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
         100,
         recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 5, 101),
+        "the worker result installs on a later pump frame, never on the starting frame"
+    );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
@@ -3256,7 +3281,7 @@ fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
         "no stop was sent for a successful hot switch"
     );
     // And the production pump agrees the install landed: no prep, no handoff, still live.
-    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 500);
     assert!(matches!(outcome, UriPumpOutcome::Live), "the pump leaves the switched play alone");
     super::sidecar::reset();
 }
@@ -3284,6 +3309,10 @@ fn embedded_hot_switch_with_decimal_rating_key_fetches_the_guid_endpoint() {
         100,
         recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 5, 101),
+        "the worker result installs on a later pump frame"
+    );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
@@ -3306,6 +3335,7 @@ fn embedded_hot_switch_failure_hands_off() {
     super::sidecar::reset();
     let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
     hot_switch_to_embedded_b(&mut ps, true);
+    let before = eventlog_len();
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     super::uri_route::check_embedded_hot_switch_with(
@@ -3315,9 +3345,18 @@ fn embedded_hot_switch_failure_hands_off() {
         100,
         recording_fetch_arc(calls.clone(), None),
     );
+    // The failure surfaces from the worker at a pump poll, not on the
+    // starting frame: pump until the one handoff lands.
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 102 + step);
+    }
     assert_eq!(calls.lock().unwrap().len(), 1, "B's planned key was attempted exactly once");
     assert_eq!(super::sidecar::selected_stream_id(), None, "no partial install survives");
-    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     match outcome {
         UriPumpOutcome::HandedOff { position_ms, reason } => {
             assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
@@ -3329,8 +3368,14 @@ fn embedded_hot_switch_failure_hands_off() {
         }
         _ => panic!("expected the one handoff to the feed"),
     }
-    let again = pump(&mut ps, &mut session, &mut glue, 102);
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
     assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+    let tail = eventlog_tail_from(before);
+    assert_eq!(
+        tail.matches("selected subtitle fetch failed").count(),
+        1,
+        "exactly one decline line for the one hot-switch failure:\n{tail}"
+    );
 
     // No carried facts for the pick: fail closed BEFORE any fetch — a guessed codec must
     // never fetch the wrong track, so the play hands off untouched by the network.
@@ -3476,9 +3521,10 @@ fn pgs_to_pgs_hot_switch_stops_the_old_source_first() {
     );
 }
 
-/// PGS→text with a FAILING text fetch: the prepare that fails stops the PGS
-/// source on that same path (no frame decodes PGS under the new ordinal),
-/// and the play hands off once, as any hot-switch failure does.
+/// PGS→text with a FAILING text fetch: starting the text worker stops the
+/// PGS source on that very frame (no frame decodes PGS under the new
+/// ordinal), and the worker's failure hands the play off once at a pump
+/// poll, as any hot-switch failure does.
 #[test]
 fn pgs_to_text_fetch_failure_stops_the_source_immediately() {
     let _serial = nj_base::testlock::serial();
@@ -3513,24 +3559,31 @@ fn pgs_to_text_fetch_failure_stops_the_source_immediately() {
         recording_fetch_arc(calls.clone(), None),
         || true,
     );
-    assert_eq!(calls.lock().unwrap().len(), 1, "the text track was attempted once");
     assert!(
         !super::uri::pgs::is_installed_for(&pgs_id(5, 6)),
-        "the failed prepare freed the PGS source on its own error path"
+        "starting the text fetch stopped the PGS source on the pick frame"
     );
     assert_eq!(
         super::uri::pgs::advance(5_000_000_000),
         0,
         "no PGS cue can decode under the new pick's ordinal"
     );
-    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 102 + step);
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1, "the text track was attempted once, on its worker");
     match outcome {
         UriPumpOutcome::HandedOff { reason, .. } => {
             assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
         }
         _ => panic!("the failed hot switch hands off exactly once"),
     }
-    let again = pump(&mut ps, &mut session, &mut glue, 102);
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
     assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
 }
 
@@ -3892,6 +3945,575 @@ fn superseded_pgs_worker_never_installs() {
     assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
 }
 
+
+/// Pre-play embedded TEXT is async like PGS: prepare returns `Ok` while its
+/// fetch is gated in flight (the frame thread never waits on the server
+/// extraction — the freeze this fixes), pump frames run freely meanwhile,
+/// and the pump installs the worker's decoded file when released. Covered
+/// for SRT (converted) and ASS (retained authored).
+#[test]
+fn preplay_text_fetch_installs_from_the_worker() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+
+    // SRT: sid 5, stream index 4.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nAsync preplay cue\n";
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), calls.clone(), srt.to_vec()),
+            || true,
+        ),
+        Ok(()),
+        "pre-play starts the worker and returns without waiting on it"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fetch is in flight");
+    assert_eq!(
+        super::sidecar::selected_stream_id(),
+        None,
+        "nothing installs on the prepare frame"
+    );
+    // Pump frames complete while the fetch is gated — the frame thread is
+    // never parked in the HTTP fetch — and start no second fetch.
+    for now in 100..110_u64 {
+        let outcome = pump(&mut ps, &mut session, &mut glue, now);
+        assert!(matches!(outcome, UriPumpOutcome::Live), "frames run during the flight");
+    }
+    for _ in 0..300_u64 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
+        "the planned .srt key was asked exactly once, on the worker"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "still gated in flight");
+    release.store(true, Relaxed);
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 5, 200),
+        "the worker result installs on a later pump frame"
+    );
+    assert!(installed_sidecar_script().contains("Async preplay cue"));
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    super::sidecar::reset();
+
+    // ASS: sid 3, stream index 2 — asked as .ass and retained authored.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 3, 2, "ass");
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let ass = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(300,100)}Signed async\n";
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), calls.clone(), ass.to_vec()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the ASS fetch is in flight");
+    assert_ne!(super::sidecar::selected_stream_id(), Some(3), "nothing installed yet");
+    release.store(true, Relaxed);
+    assert!(pump_until_text_installed(&mut ps, &mut session, &mut glue, 3, 200));
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/2/0/Stream.ass"), "ass".to_string())]
+    );
+    assert!(
+        installed_sidecar_script().contains("{\\pos(300,100)}Signed async"),
+        "authored ASS kept whole"
+    );
+    super::sidecar::reset();
+}
+
+/// A failing pre-play TEXT worker declines from the pump into the one
+/// handoff at the current (confirmed) position — one log line, once.
+#[test]
+fn preplay_text_fetch_failure_hands_off_once_at_the_current_position() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let before = eventlog_len();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), None),
+            || true,
+        ),
+        Ok(()),
+        "the failure surfaces from the worker, not at prepare"
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 101 + step);
+    }
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the position where the failure landed, not at 0"
+            );
+        }
+        _ => panic!("a failed pre-play text fetch hands off, once"),
+    }
+    assert!(!super::uri::text_fetch::has_pending());
+    assert_ne!(super::sidecar::selected_stream_id(), Some(5), "nothing installed on failure");
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+    let tail = eventlog_tail_from(before);
+    assert_eq!(
+        tail.matches("selected subtitle fetch failed").count(),
+        1,
+        "exactly one decline line for the one failure:\n{tail}"
+    );
+}
+
+/// Every abandonment of the pick cancels a gated pre-play text fetch, and
+/// its late result never installs: Off mid-flight (through the pump), a
+/// failed URI start, URI teardown (`take_reporter`), `reset_subtitle` and
+/// `reset_session`.
+#[test]
+fn preplay_text_pending_cancelled_by_off_failed_start_teardown_and_resets() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nNever installed\n".to_vec();
+
+    // Off during the flight.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated fetch in flight");
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 200);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "Off during the flight keeps the play");
+    assert!(!super::uri::text_fetch::has_pending(), "Off cancelled the flight");
+    release.store(true, Relaxed);
+    for now in 201..215_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_ne!(super::sidecar::selected_stream_id(), Some(5), "the late result never installs");
+    assert_eq!(session.state(), SessionState::Playing);
+
+    // A failed start after prepare frees the flight.
+    reset_shared();
+    super::sidecar::reset();
+    let ps = embedded_sub_session(4, "srt"); // sid 5
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
+    let mut pa = PlayerAdapter::new(mt());
+    let ticket = crate::route::begin_route_start().expect("mint a start transaction");
+    assert!(crate::route::prepare_route_start(ticket));
+    let mut bare = crate::route::PlaybackSession::default();
+    assert!(super::uri_route::start_uri_inner(&mut bare, &mut pa, ticket).is_err(), "no URL: the start refuses");
+    assert!(!super::uri::text_fetch::has_pending(), "the failed start freed the flight");
+    release.store(true, Relaxed);
+
+    // reset_subtitle frees the flight.
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
+    super::reset_subtitle();
+    assert!(!super::uri::text_fetch::has_pending(), "reset_subtitle freed the flight");
+    release.store(true, Relaxed);
+
+    // reset_session frees the flight.
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt.clone()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
+    SHARED.reset_session();
+    assert!(!super::uri::text_fetch::has_pending(), "reset_session freed the flight");
+    release.store(true, Relaxed);
+
+    // Teardown frees the flight.
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, _session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: fetch in flight");
+    let _ = super::uri_route::take_reporter(&mut glue);
+    assert!(!super::uri::text_fetch::has_pending(), "teardown freed the flight");
+    release.store(true, Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_ne!(super::sidecar::selected_stream_id(), Some(5), "the late result never installs");
+    super::sidecar::reset();
+}
+
+/// A TEXT hot switch never fetches on the pump frame and never re-fetches
+/// per frame while pending: the starting frame installs nothing and stops
+/// nothing, frames run freely during the flight, and the worker's result
+/// installs in place when it lands.
+#[test]
+fn text_hot_switch_is_async_and_never_refetches_while_pending() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo async switch\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        gated_fetch(release.clone(), calls.clone(), b_srt),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "the fetch is in flight");
+    assert_ne!(
+        super::sidecar::selected_stream_id(),
+        Some(5),
+        "the starting frame installs nothing itself"
+    );
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was sent for a text hot switch"
+    );
+    for _ in 0..300_u64 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1, "premise: B's worker entered its fetch");
+    for now in 101..111_u64 {
+        let outcome = pump(&mut ps, &mut session, &mut glue, now);
+        assert!(matches!(outcome, UriPumpOutcome::Live), "frames run during the flight");
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "no re-fetch per frame while the pick's fetch is pending"
+    );
+    assert!(super::uri::text_fetch::has_pending(), "still gated in flight");
+    release.store(true, Relaxed);
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 5, 200),
+        "the worker result installs on a later pump frame"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1, "B fetched exactly once");
+    let script = installed_sidecar_script();
+    assert!(script.contains("Bravo async switch"), "B's cues reached the renderer: {script}");
+    assert!(!script.contains("Alpha first"), "A is gone, not layered under B: {script}");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    super::sidecar::reset();
+}
+
+/// Two text picks in quick succession: only the newest fetch can install
+/// (single pending slot); the superseded worker's late result is discarded
+/// even after it completes.
+#[test]
+fn superseded_text_worker_never_installs() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true); // B: sid 5, index 4
+
+    let release = Arc::new(AtomicBool::new(false));
+    let gated_calls = Arc::new(Mutex::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo superseded\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        gated_fetch(release.clone(), gated_calls.clone(), b_srt),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: B's fetch is gated in flight");
+
+    // Pick C while B is still flying: B's slot is superseded by C's worker.
+    crate::route::commit_subtitle_selection(&mut ps, 2, 7, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 7, 6, "srt");
+    super::sidecar::deselect();
+    let c_calls = Arc::new(Mutex::new(Vec::new()));
+    let c_srt = b"1\n00:00:01,000 --> 00:00:03,000\nCharlie wins\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        101,
+        recording_fetch_arc(c_calls.clone(), Some(c_srt)),
+        || true,
+    );
+    release.store(true, Relaxed);
+    assert!(
+        pump_until_text_installed(&mut ps, &mut session, &mut glue, 7, 102),
+        "C installs from its worker"
+    );
+    for now in 400..420_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert_eq!(super::sidecar::selected_stream_id(), Some(7), "C is the installed selection");
+    let script = installed_sidecar_script();
+    assert!(script.contains("Charlie wins"), "C's cues reached the renderer: {script}");
+    assert!(!script.contains("Bravo superseded"), "B never installed: {script}");
+    assert_eq!(gated_calls.lock().unwrap().len(), 1, "B's worker ran (and was discarded)");
+    assert_eq!(c_calls.lock().unwrap().len(), 1, "C fetched exactly once");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    super::sidecar::reset();
+}
+
+/// A sidecar pick made while an embedded TEXT fetch is in flight cancels
+/// that flight and its late result never installs over the sidecar — even
+/// when the carried embedded facts for the same sid survive the commit
+/// (same-sid re-commit keeps them), so only the explicit sidecar check in
+/// `current_text_identity` keeps the poll from matching them. Regression
+/// test for review #57 §2.1.
+#[test]
+fn sidecar_pick_during_text_flight_never_installs_the_text() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    let release = Arc::new(AtomicBool::new(false));
+    let srt = b"1\n00:00:01,000 --> 00:00:03,000\nEmbedded never installed\n".to_vec();
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), srt),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated text fetch in flight");
+
+    // The viewer picks the sidecar for the SAME stream id: the commit marks
+    // the pick a sidecar but keeps the carried facts (same sid), and the
+    // renderer's selection is the sidecar's (test selection, no file).
+    crate::route::commit_subtitle_selection(&mut ps, -1, 5, false);
+    assert!(crate::route::subtitle_is_sidecar(&ps), "premise: the pick is a sidecar");
+    assert!(
+        crate::route::cur_sub(&ps).is_some(),
+        "premise: same-sid commit kept the carried embedded facts"
+    );
+    super::sidecar::select_without_fetch_for_test(5);
+
+    release.store(true, Relaxed);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 200);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "a sidecar pick never disturbs the play");
+    for now in 201..215_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(!super::uri::text_fetch::has_pending(), "the sidecar pick cancelled the flight");
+    assert!(
+        super::sidecar::ass_source(false).is_none(),
+        "the embedded text result never installed over the sidecar pick"
+    );
+    assert_eq!(session.state(), SessionState::Playing);
+    super::sidecar::reset();
+}
+
+/// A pre-play text fetch whose body does not DECODE (a server error page in
+/// subtitle clothing) fails on the worker exactly like a fetch failure:
+/// `decode_fetched -> None -> Failed`, one handoff at the confirmed
+/// position. (Review #57 §4.2: the decode half of the worker was untested.)
+#[test]
+fn preplay_text_decode_failure_hands_off_once() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(
+                Arc::new(Mutex::new(Vec::new())),
+                Some(b"<html><body>not a subtitle</body></html>".to_vec()),
+            ),
+            || true,
+        ),
+        Ok(()),
+        "the decode failure surfaces from the worker, not at prepare"
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 101 + step);
+    }
+    match outcome {
+        UriPumpOutcome::HandedOff { position_ms, reason } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+            assert_eq!(
+                position_ms,
+                Some(5_000 - super::uri::session::PREPARE_FEED_BACKOFF_MS),
+                "handed off at the confirmed position, not at 0"
+            );
+        }
+        _ => panic!("a decode-failed pre-play text fetch hands off, once"),
+    }
+    assert!(super::sidecar::ass_source(false).is_none(), "no partial install survives");
+    assert_ne!(super::sidecar::selected_stream_id(), Some(5));
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+    super::sidecar::reset();
+}
+
+/// Cross-type pending: a PGS pick made while a TEXT fetch is still gated in
+/// flight supersedes it — the text result never installs (its poll sees no
+/// text identity for a bitmap plan) and the PGS pick installs in place.
+/// (Review #57 §4.2.)
+#[test]
+fn pgs_pick_supersedes_a_pending_text_fetch() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    hot_switch_to_embedded_b(&mut ps, true);
+
+    let release = Arc::new(AtomicBool::new(false));
+    let gated_calls = Arc::new(Mutex::new(Vec::new()));
+    let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo superseded by PGS\n".to_vec();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        gated_fetch(release.clone(), gated_calls.clone(), b_srt),
+        || true,
+    );
+    assert!(super::uri::text_fetch::has_pending(), "premise: gated text fetch in flight");
+
+    // Pick the same row as a PGS track while the text fetch is still flying.
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    let pgs_calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        101,
+        recording_fetch_arc(pgs_calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(!super::uri::text_fetch::has_pending(), "the PGS pick superseded the text flight");
+
+    release.store(true, Relaxed);
+    assert!(
+        pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 5), 102),
+        "the PGS pick installs from its worker"
+    );
+    for now in 400..420_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "PGS installed");
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no text source shadows the PGS pick");
+    assert!(super::sidecar::ass_source(false).is_none(), "the superseded text never installed");
+    assert_eq!(gated_calls.lock().unwrap().len(), 1, "the text worker ran (and was discarded)");
+    assert_eq!(pgs_calls.lock().unwrap().len(), 1, "the PGS stream fetched exactly once");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+}
 
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
 /// there is nothing left for a post-handoff claim to adopt as a stale target.

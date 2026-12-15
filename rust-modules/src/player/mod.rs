@@ -1690,6 +1690,7 @@ pub(crate) fn reset_audio_track() {
 pub(crate) fn reset_subtitle() {
     SHARED.desired_sub_idx.store(-1, Relaxed);
     uri::pgs::stop(); // …and the previous item's PGS overlay source with it
+    uri::text_fetch::cancel_pending(); // …and any embedded text fetch still in flight for it
     sidecar::reset(); // …and the previous item's external subtitle file with it
     SUBTITLE_OFFSET_MS.store(0, Relaxed); // …and the timing offset tuned against that file
 }

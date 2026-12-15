@@ -90,14 +90,17 @@ pub(crate) fn select(server: crate::catalog::ServerId, stream_id: i64, key: Stri
 }
 
 /// Install a file the CALLER already fetched, synchronously, on the main thread — the URI
-/// lane's pre-play path (`player::uri_route::prepare_uri_subtitles`): the bytes are decoded
-/// (charset, ASS retention / SRT conversion, exactly as the worker's [`decode`] does) and
-/// published as the loaded selection BEFORE any play starts, so a fetch or decode failure is
-/// known while the caller can still decline the play to the feed — never discovered after it.
+/// lane's synchronous prepare seam (`player::uri_route::prepare_uri_subtitles_with`,
+/// which host tests drive): the bytes are decoded (charset, ASS retention / SRT
+/// conversion, exactly as the worker's [`decode`] does) and published as the loaded
+/// selection. Production's URI lane instead splits this pair across threads
+/// ([`decode_fetched`] on its fetch worker, [`install_decoded`] on the pump) so no
+/// fetch or decode runs on a frame.
 /// Returns false on an unusable selection or an undecodable body, leaving NO selection behind
 /// (no failure notice, no `want`): the feed arm that takes the declined play draws its own
 /// embedded track through the demuxer, and a half-installed sidecar here would shadow it in
 /// `ass_subtitles` and show a spurious fetch notice over it.
+#[allow(dead_code)] // the synchronous seam: host tests only (production splits decode/install)
 pub(crate) fn install_fetched(
     server: crate::catalog::ServerId,
     stream_id: i64,
@@ -108,14 +111,46 @@ pub(crate) fn install_fetched(
     if stream_id <= 0 || key.is_empty() {
         return false;
     }
+    let Some(decoded) = decode_fetched(&codec, bytes) else {
+        return false;
+    };
+    install_decoded(server, stream_id, key, codec, decoded)
+}
+
+/// A fetched subtitle file decoded on a worker (charset, ASS retention / SRT
+/// conversion — exactly [`decode`]), carried to the pump thread for
+/// [`install_decoded`] so neither the HTTP fetch nor the decode hitches a
+/// frame. Opaque: only this module reads the content back.
+pub(crate) struct DecodedFetch {
+    content: Content,
+}
+
+/// Decode `bytes` as `codec` (the worker half of [`install_fetched`]). `None`
+/// is an undecodable body — the same refusal the synchronous install makes.
+pub(crate) fn decode_fetched(codec: &str, bytes: Vec<u8>) -> Option<DecodedFetch> {
+    decode(bytes, &codec.to_ascii_lowercase())
+        .ok()
+        .map(|content| DecodedFetch { content })
+}
+
+/// Publish a [`decode_fetched`] result as the loaded selection (the pump half
+/// of [`install_fetched`]: no decode runs here). Returns false on an unusable
+/// selection, leaving no selection behind.
+pub(crate) fn install_decoded(
+    server: crate::catalog::ServerId,
+    stream_id: i64,
+    key: String,
+    codec: String,
+    decoded: DecodedFetch,
+) -> bool {
+    if stream_id <= 0 || key.is_empty() {
+        return false;
+    }
     let selection = Selection {
         server,
         stream_id,
         key,
         codec: codec.to_ascii_lowercase(),
-    };
-    let Ok(content) = decode(bytes, &selection.codec) else {
-        return false;
     };
     let mut st = state();
     // Mirror the worker publication in `select`: the generation bump fences any fetch still
@@ -124,7 +159,7 @@ pub(crate) fn install_fetched(
     st.want = Some(selection.clone());
     st.pending = None;
     st.failed = None;
-    st.loaded = Some((selection, content));
+    st.loaded = Some((selection, decoded.content));
     true
 }
 
