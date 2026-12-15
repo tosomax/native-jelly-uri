@@ -6278,9 +6278,8 @@ fn native_disable_failure_on_off_logs_once_and_clears() {
 #[test]
 fn native_language_name_matching_when_the_code_is_missing() {
     let named_source_info = |name: &str| {
-        format!(
-            r#"{{"sourceInfo":{{"programInfo":[{{"numSubtitleTracks":1,"subtitleTrackInfo":[{{"trackNum":2,"language":"","type":"text","periodStart":0,"languageName":"{name}"}}]}}]},"mediaId":"m1"}}"#
-        )
+        r#"{"sourceInfo":{"programInfo":[{"numSubtitleTracks":1,"subtitleTrackInfo":[{"trackNum":2,"language":"","type":"text","periodStart":0,"languageName":"NAME"}]}]},"mediaId":"m1"}"#
+            .replace("NAME", name)
     };
     let _serial = nj_base::testlock::serial();
 
