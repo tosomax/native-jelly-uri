@@ -282,12 +282,14 @@ pub struct UriSession<T: UriMedia, W: ExportedWindow> {
     last_audio_info_single: bool,
     /// Whether `tracks` currently IS the fused list rebuilt from
     /// `source_tracks` (see `rebuild_tracks_from_source`): the service list
-    /// and the container list are then the same rows by construction, so a
-    /// container ordinal maps to a service index identically (`selectTrack`
-    /// takes the row's stated index) and no descriptor/PID mapping over the
-    /// two lists is meaningful. `false` for an explicit multi-track
-    /// `audioInfo` (kept exactly as sent), before any fuller `sourceInfo`
-    /// lands, and at `begin`.
+    /// then derives from the `sourceInfo` rows by construction. That says
+    /// NOTHING about container order — the service's own order can differ
+    /// from the container's, so with a route container snapshot the glue maps
+    /// by descriptor (`map_snapshot_tracks`) and this flag never licenses an
+    /// identity ordinal→index map; only the no-snapshot fallback selects by
+    /// the row's stated index, as it did before snapshots existed. `false`
+    /// for an explicit multi-track `audioInfo` (kept exactly as sent), before
+    /// any fuller `sourceInfo` lands, and at `begin`.
     tracks_follow_source: bool,
     resume_ms: Option<u64>,
     duration_ns: i64,
@@ -451,12 +453,15 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     }
 
     /// Whether `tracks` is the fused list derived from `source_tracks` (see
-    /// `rebuild_tracks_from_source`): on those lists a container ordinal
-    /// maps identically to the source row's stated service index, so the
-    /// route glue selects by ordinal and never runs `map_tracks` over two
-    /// identical lists (whose duplicate PIDs/descriptors would decline a
-    /// mapping that is identity by construction). An explicit multi-track
-    /// `audioInfo` reads `false` and still goes through `map_tracks`.
+    /// `rebuild_tracks_from_source`): the service list derives from
+    /// `sourceInfo` — NOT from the container, whose order the service can
+    /// permute — so with a container snapshot the glue still maps by
+    /// descriptor and never reads this flag as container order. Only the
+    /// no-snapshot fallback treats the fused rows identically (selecting the
+    /// row's stated index, never running `map_tracks` over two identical
+    /// lists whose duplicate PIDs/descriptors would decline an identity).
+    /// An explicit multi-track `audioInfo` reads `false` and, without a
+    /// snapshot, still goes through `map_tracks`.
     pub fn tracks_follow_source(&self) -> bool {
         self.tracks_follow_source
     }
@@ -661,9 +666,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// an already-full list just refreshes those flags — idempotent in
     /// shape. An explicit multi-track `audioInfo` (`last_audio_info_single`
     /// false), or a `sourceInfo` list of zero or one, is left exactly as
-    /// sent. While a rebuild stands, `tracks_follow_source` is true (the
-    /// two lists are then identical by construction — the route glue's
-    /// identity map); any round that does not rebuild clears it.
+    /// sent. While a rebuild stands, `tracks_follow_source` is true (the two
+    /// service lists are then identical by construction; the route glue maps
+    /// a container ordinal onto them by snapshot descriptor when it has one,
+    /// and only falls back to the row identity without one); any round that
+    /// does not rebuild clears it.
     fn rebuild_tracks_from_source(&mut self) {
         if !self.last_audio_info_single || self.source_tracks.len() <= 1 {
             // Not fused: either the last report was an explicit list kept as
@@ -1832,10 +1839,11 @@ impl<T: UriMedia, W: ExportedWindow> UriSession<T, W> {
     /// identical tracks the service took, so the select is skipped
     /// ([`SelectAudioError::SkippedSameDescriptor`], T7 skipped) and the caller
     /// keeps the current track. On a FUSED list (`tracks_follow_source`) the
-    /// row index is the identity and `trackSelected` confirms that exact
-    /// index, so the veto does not apply: the index is sent like any other
-    /// switch (T7 sent, pending confirmation, existing timeout behind it) —
-    /// this is the device's two identical AC3 tracks.
+    /// service index the glue mapped (by snapshot descriptor, or by the legacy
+    /// row identity without one) is confirmed exactly by `trackSelected`, so
+    /// the veto does not apply: the index is sent like any other switch (T7
+    /// sent, pending confirmation, existing timeout behind it) — this is the
+    /// device's two identical AC3 tracks.
     pub fn select_audio(
         &mut self,
         service_index: i64,

@@ -88,6 +88,35 @@ pub(crate) enum StartRefusal {
     ReleaseTimeout,
 }
 
+/// One audio track of the playing item's CONTAINER, frozen at the resolve from the fetched
+/// stream list (`plan.playing.audio`) — the container side of the URI lane's audio mapping.
+///
+/// The TV service enumerates the same file's tracks in its OWN order
+/// (`sourceInfo.programInfo[].audioTrackInfo`), which can differ from container order (device
+/// file `04a78e19…`: container `[dts 6 eng, ac3 6 ita]`, service `[ac3 6 it, dts 6 en]`), so the
+/// URI glue cannot treat a container ordinal as a service index. It maps these facts against the
+/// service list by descriptor instead (`player::uri::tracks::map_snapshot_tracks`). `ordinal` is
+/// [`crate::metadata::audio_ordinal`] of the stream in its list (its `Stream.index` order), the
+/// same container-ordinal domain as `cur_audio.ordinal` and the `desired_audio_idx` mailbox.
+/// Empty on the session = no snapshot was read (a plan that fetched no list, or a test session):
+/// the URI glue then keeps its legacy fallback mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AudioTrackFacts {
+    /// Container ordinal (`metadata::audio_ordinal`): what `cur_audio.ordinal` speaks.
+    pub(crate) ordinal: i32,
+    /// The stream's codec as the server spelled it (`"dts"`, `"ac3"`, …), for `codec_class`.
+    pub(crate) codec: String,
+    /// Channel count; `0` = unknown (the mapping treats it as compatible-with-anything only
+    /// inside a forced assignment, never as evidence on its own).
+    pub(crate) channels: u32,
+    /// The stream's ISO language code as stated (`"eng"`/`"ita"` — ISO 639-2/3); the mapping
+    /// canonicalizes it against the service's 639-1 spellings via `metadata::lang_key`.
+    pub(crate) lang_code: String,
+    /// Jellyfin stream id (`metadata::Stream.id`) — the track's wire identity, kept for
+    /// diagnostics and for matching a fact back to its stream row.
+    pub(crate) sid: i64,
+}
+
 pub(crate) struct PlaybackSession {
     /// Frozen for one logical playback, including its retries and track changes.
     direct_play_mode: DirectPlayMode,
@@ -266,6 +295,14 @@ pub(crate) struct PlaybackSession {
     /// old accessor kept as a projection: `.map_or(0, |a| a.sid)`, so every existing caller that
     /// only ever wanted the wire id keeps compiling unchanged.
     cur_audio: Option<CarriedAudio>,
+    /// EVERY audio track of the playing container, in fetched-list order, frozen by
+    /// [`apply_plan`] from `plan.playing.audio` BEFORE that list moves into the metadata store —
+    /// the container side of the URI lane's ordinal→service-index mapping (see
+    /// [`AudioTrackFacts`]). Installed whole by `apply_plan` (empty when the plan fetched no
+    /// list), carried unchanged by mid-play picks and recovery projections (the same item has
+    /// the same container), and read by the URI glue through [`cur_audio_tracks`]. It rides
+    /// [`AppliedRouteProjection`] so a rejected claim's restore cannot drop it.
+    cur_audio_tracks: Vec<AudioTrackFacts>,
     /// current subtitle selection (0 = none) — the picked stream id, regardless of how it renders:
     /// client-rendered on direct play (`player::request_subtitle`), and on a conversion however the
     /// negotiation delivered it ([`Self::cur_sub_delivery`]: drawn by the client, or burned).
@@ -489,6 +526,7 @@ impl PlaybackSession {
         cur_rk: String::new(),
         cur_sid: ServerId::UNSET,
         cur_audio: None,
+        cur_audio_tracks: Vec::new(),
         cur_sub_sid: 0,
         cur_sub_sidecar: false,
         cur_sub_delivery: None,
@@ -572,6 +610,7 @@ impl PlaybackSession {
             cur_rk,
             cur_sid,
             cur_audio,
+            cur_audio_tracks,
             cur_sub_sid,
             cur_sub_sidecar,
             cur_sub_delivery,
@@ -636,6 +675,7 @@ impl PlaybackSession {
             cur_rk: cur_rk.clone(),
             cur_sid: *cur_sid,
             cur_audio: cur_audio.clone(),
+            cur_audio_tracks: cur_audio_tracks.clone(),
             cur_sub_sid: *cur_sub_sid,
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_delivery: cur_sub_delivery.clone(),
@@ -961,6 +1001,7 @@ struct AppliedRouteProjection {
     auto_original_watched: bool,
     auto_original: Option<AutoOriginalCandidate>,
     audio: Option<CarriedAudio>,
+    audio_tracks: Vec<AudioTrackFacts>,
     subtitle_sid: i64,
     subtitle_sidecar: bool,
     subtitle_delivery: Option<crate::catalog::SubtitleDelivery>,
@@ -983,6 +1024,7 @@ fn route_projection(ps: &PlaybackSession) -> AppliedRouteProjection {
         auto_original_watched: s.cur_auto_original_watched,
         auto_original: s.auto_original.clone(),
         audio: s.cur_audio.clone(),
+        audio_tracks: s.cur_audio_tracks.clone(),
         subtitle_sid: s.cur_sub_sid,
         subtitle_sidecar: s.cur_sub_sidecar,
         subtitle_delivery: s.cur_sub_delivery.clone(),
@@ -1005,6 +1047,7 @@ fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteP
         s.cur_auto_original_watched = projection.auto_original_watched;
         s.auto_original = projection.auto_original.clone();
         s.cur_audio = projection.audio.clone();
+        s.cur_audio_tracks = projection.audio_tracks.clone();
         s.cur_sub_sid = projection.subtitle_sid;
         s.cur_sub_sidecar = projection.subtitle_sidecar;
         s.cur_sub_delivery = projection.subtitle_delivery.clone();
@@ -7291,6 +7334,30 @@ pub(crate) fn pump_play(ps: &mut PlaybackSession, meta: &mut crate::stores::meta
     ok.then_some(resume_ns)
 }
 
+/// The container audio snapshot [`apply_plan`] freezes onto the session: one [`AudioTrackFacts`]
+/// per fetched audio stream, in fetched-list order, each `ordinal` the stream's container
+/// ordinal (`metadata::audio_ordinal`). Read off `plan.playing.audio` BEFORE that list moves into
+/// the metadata store, exactly like `cur_sub` — the URI lane maps a container ordinal to a
+/// service index from these facts alone, because the service's own track order can differ from
+/// the container's. A plan that fetched no list (or no playing item) snapshots nothing.
+fn carried_audio_track_facts(playing: Option<&crate::metadata::PlayingItem>) -> Vec<AudioTrackFacts> {
+    playing
+        .map(|p| {
+            p.audio
+                .iter()
+                .enumerate()
+                .map(|(i, s)| AudioTrackFacts {
+                    ordinal: crate::metadata::audio_ordinal(&p.audio, i),
+                    codec: s.codec.clone(),
+                    channels: u32::try_from(s.channels).unwrap_or(0),
+                    lang_code: s.lang_code.clone(),
+                    sid: s.id,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// MAIN THREAD ONLY: the one place a resolved [`Session`] is installed, + the player's audio-track
 /// request. Everything here was previously written from inside `build_stream`, i.e. from whatever
 /// thread ran it.
@@ -7326,6 +7393,11 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
                 .map(CarriedSubtitle::from_stream)
         })
     }).flatten();
+    // The container's whole audio list, frozen beside `cur_sub` for the same reason and at the
+    // same moment — before `plan.playing` moves into the store below. The URI lane's
+    // ordinal→service-index mapping reads it from the session alone; a plan that fetched no
+    // list leaves it empty and the glue keeps its legacy fallback mapping.
+    let carried_audio_tracks = carried_audio_track_facts(plan.playing.as_ref());
     meta.run(crate::stores::metadata::MetadataCmd::InstallPlaying(
         plan.playing,
     ));
@@ -7414,6 +7486,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // The carried track, as `build_stream` froze it from the fetched stream. `None` = the
             // plan names the server default, or its track list was never fetched.
             cur_audio: plan.audio,
+            cur_audio_tracks: carried_audio_tracks,
             // the part/show-selected subtitle (0 = none), so the menu checkmark, the timeline report
             // and any later transcode of this item all agree with what the renderer is told below
             cur_sub_sid: plan.sub_sid,
@@ -9561,6 +9634,19 @@ pub(crate) fn mark_uri_spent(ps: &mut PlaybackSession) { ps.uri_spent = true; }
 /// the container ordinal the URI glue maps to a service index after `audioInfo`.
 pub(crate) fn cur_audio_ordinal(ps: &PlaybackSession) -> i64 {
     ps.cur_audio.as_ref().map_or(-1, |a| i64::from(a.ordinal))
+}
+/// The playing container's frozen audio snapshot ([`AudioTrackFacts`], fetched-list order) —
+/// the container side of the URI lane's ordinal→service-index mapping. Empty when the resolve
+/// fetched no track list: the glue then keeps its legacy fallback mapping (see
+/// `player::uri_route::switch_audio_uri`).
+pub(crate) fn cur_audio_tracks(ps: &PlaybackSession) -> &[AudioTrackFacts] {
+    &ps.cur_audio_tracks
+}
+/// Test-only: install a container audio snapshot the way `apply_plan` froze one (the field is
+/// private to this module; the URI glue's tests build the device's container facts here).
+#[cfg(test)]
+pub(crate) fn set_cur_audio_tracks_for_test(ps: &mut PlaybackSession, tracks: Vec<AudioTrackFacts>) {
+    ps.cur_audio_tracks = tracks;
 }
 /// Whether the selected subtitle is an external sidecar file (drawn by this app from
 /// its own file, so a URI play needs no cue source for it).

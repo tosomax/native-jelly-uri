@@ -124,6 +124,55 @@ fn apply_plan_installs_contract_outcome_audio() {
     assert_eq!(ps.cur_audio, None, "no fabricated track from the flat codec fields");
 }
 
+/// `apply_plan` freezes the container's WHOLE audio list onto the session (before `plan.playing`
+/// moves into the metadata store) — the container side of the URI lane's ordinal→service-index
+/// mapping, since the TV service can list the same file's tracks in a different order than the
+/// container. Each fact's `ordinal` is its stream's container ordinal (`metadata::audio_ordinal`,
+/// i.e. `Stream.index` order, not list position): the list below is deliberately NOT in stream
+/// order. A plan that fetched no list installs an empty snapshot, never fabricated facts.
+#[test]
+fn apply_plan_freezes_the_container_audio_snapshot() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let sid = unregistered_sid();
+    // Document order [ac3(stream 2, ita), dts(stream 1, eng)]: container ordinals are 1 and 0.
+    let audio = vec![
+        crate::metadata::Stream {
+            id: 3, index: 2, lang_code: "ita".into(), codec: "ac3".into(), channels: 6,
+            ..Default::default()
+        },
+        crate::metadata::Stream {
+            id: 2, index: 1, lang_code: "eng".into(), codec: "dts".into(), channels: 6,
+            ..Default::default()
+        },
+    ];
+    apply_plan(
+        &mut ps,
+        Plan {
+            url: "https://example.invalid/f.mkv".into(),
+            playing: Some(fourk_item(sid, audio)),
+            ..Default::default()
+        },
+        "rk-snap",
+    );
+    assert_eq!(
+        cur_audio_tracks(&ps).to_vec(),
+        vec![
+            AudioTrackFacts { ordinal: 1, codec: "ac3".into(), channels: 6, lang_code: "ita".into(), sid: 3 },
+            AudioTrackFacts { ordinal: 0, codec: "dts".into(), channels: 6, lang_code: "eng".into(), sid: 2 },
+        ],
+        "the snapshot rides the session in fetched-list order, ordinals by stream index"
+    );
+
+    // A plan that fetched no list leaves the snapshot empty (the URI glue's legacy fallback).
+    apply_plan(
+        &mut ps,
+        Plan { url: "https://example.invalid/g.mkv".into(), ..Default::default() },
+        "rk-none",
+    );
+    assert!(cur_audio_tracks(&ps).is_empty(), "no fetched list, no fabricated snapshot");
+}
+
 const HEVC_EAC3: &str = r#"{"Type":"Video","Codec":"hevc","Index":0},{"Type":"Audio","Codec":"eac3","Index":1,"Channels":6}"#;
 
 fn jf_part() -> String {

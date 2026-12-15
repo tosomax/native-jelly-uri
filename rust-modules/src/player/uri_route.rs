@@ -1644,10 +1644,21 @@ fn service_route_claim<T: UriMedia, W: ExportedWindow>(
             // keep naming the track that is actually playing. Either way the
             // claim closes in this frame: `Prepared` would strand every
             // later claim for the rest of the play.
+            // The mailbox speaks container ordinals: bound it by the snapshot when one
+            // exists (the snapshot regime then declines count mismatches precisely),
+            // else by the service source list the legacy fallback indexes.
+            let bound = {
+                let snapshot = crate::route::cur_audio_tracks(ps);
+                if snapshot.is_empty() {
+                    u.source_tracks().len()
+                } else {
+                    snapshot.len()
+                }
+            };
             let result = if ordinal < 0 {
                 // Unset mailbox: nothing was asked this claim.
                 crate::route::RouteApplyResult::Rejected
-            } else if (ordinal as usize) < u.source_tracks().len() {
+            } else if (ordinal as usize) < bound {
                 match switch_audio_uri(ps, u, ordinal, now_ms) {
                     // Only a switch this call actually sent is "sent"; a
                     // kept current track sent nothing.
@@ -1770,37 +1781,45 @@ fn select_settled<T: UriMedia, W: ExportedWindow>(
 }
 
 /// Map a container audio ordinal to its service index and select it, verified by
-/// the session (`audioInfo` agreement / attributed `trackSelected`). Two list
-/// regimes:
+/// the session (`audioInfo` agreement / attributed `trackSelected`). Three regimes,
+/// in precedence order:
 ///
-/// * Fused lists (`u.tracks_follow_source()`): the service's `audioInfo` was
-///   the single current-track report and the session rebuilt `tracks` from the
-///   very `sourceInfo` rows the container side is built from, so the two
-///   lists are identical by construction and the map is identity — the target
-///   is the stated index of the source row at `container_ordinal`.
-///   `map_tracks` never runs here: over identical lists it can only decline on
-///   duplicate PIDs or descriptors (`NoMatch`/`Ambiguous`), which is exactly
-///   the on-device mid-play switch refusal this bypass removes. That
-///   `selectTrack` takes that row's index (the Plyn ordinal reading: on the
-///   device the rows carry fallback indices `0..n`, so the index *is* the
-///   ordinal) remains a hypothesis the device confirms or denies through its
-///   own `trackSelected` / next `audioInfo` — verified by the session as
-///   always, never asserted here.
-/// * Explicit lists: an explicit multi-track `audioInfo` still goes through
-///   the forced `map_tracks` over the `sourceInfo` rows against the service
-///   list, unchanged — duplicate descriptors or PIDs there decline as before,
-///   never a guessed order.
+/// * **Container snapshot present** (`route::cur_audio_tracks` non-empty — the normal
+///   production case): the container side is the route-frozen facts and the service
+///   side is `sourceInfo` (`u.source_tracks()`), mapped by
+///   `tracks::map_snapshot_tracks` — canonical descriptors (codec class, channels,
+///   `metadata::lang_key`-canonical language), stable occurrence pairing for duplicates
+///   only under exact multiset coincidence, otherwise the one forced assignment or a
+///   decline. This is the device-correct map: the service's own order can differ from
+///   the container's (file `04a78e19…`: container `[dts eng, ac3 ita]`, service
+///   `[ac3 it, dts en]`), so a container ordinal is NEVER used as a service index here.
+///   The already-selected fast path compares the SERVICE index (`selected_audio` /
+///   `selected` flags stay in the service domain; `container_ordinal` stays in the
+///   container domain).
+/// * **Fused lists, no snapshot** (`u.tracks_follow_source()`): `tracks` was rebuilt
+///   from the very `sourceInfo` rows, so the service list and the rows the legacy
+///   container side is built from are identical by construction and the map is the
+///   identity over those rows (`source[container_ordinal].index`). NOTE what fused
+///   does NOT mean: `tracks_follow_source` says the service list derives from
+///   `sourceInfo` — it says nothing about container order, which is exactly why the
+///   snapshot regime above must win whenever facts exist. `map_tracks` never runs
+///   here: over identical lists it can only decline on duplicate PIDs/descriptors
+///   (`NoMatch`/`Ambiguous`), which is the on-device mid-play refusal this bypass
+///   removes. That `selectTrack` takes that row's index (Plyn ordinal reading: on the
+///   device the rows carry fallback indices `0..n`, so the index *is* the service
+///   position) remains a hypothesis the device confirms through its own
+///   `trackSelected` / next `audioInfo` — verified by the session as always.
+/// * **Explicit lists, no snapshot**: an explicit multi-track `audioInfo` goes through
+///   the forced `map_tracks` over the `sourceInfo` rows against the service list,
+///   unchanged — duplicate descriptors or PIDs there decline as before, never a
+///   guessed order.
 ///
 /// `Err` is a mapping/selection refusal, and every refusal except the
 /// same-descriptor keep-current settlement emits its T6 line before returning.
 /// `Ok` carries [`AudioSwitchOutcome`]: `Sent` only when this call really sent
 /// a `selectTrack`.
-///
-/// Fast path (both regimes, the Plyn hypothesis): when the service already
-/// plays the requested row there is nothing to select or verify, and duplicate
-/// descriptors cannot decline the track the service itself is already playing.
 pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
-    _ps: &crate::route::PlaybackSession,
+    ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
     container_ordinal: i64,
     now_ms: u64,
@@ -1810,6 +1829,14 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
     if service.is_empty() || source.is_empty() {
         emit_map_declined(u, service.len() as u32, TrackMapError::NoMatch);
         return Err(TrackMapError::NoMatch);
+    }
+    // Container snapshot (doc above): a true container→service map by canonical
+    // descriptors. The blind fused identity below must never run when facts exist —
+    // `tracks_follow_source` says the service list derives from `sourceInfo`, not
+    // that its order is the container's.
+    let snapshot = crate::route::cur_audio_tracks(ps);
+    if !snapshot.is_empty() {
+        return switch_audio_uri_snapshot(u, &service, &source, snapshot, container_ordinal, now_ms);
     }
     // Fused lists (doc above): identity map, no `map_tracks`. Bounds-checked
     // against the source rows the ordinal indexes; already-selected settles
@@ -1862,6 +1889,65 @@ pub(crate) fn switch_audio_uri<T: UriMedia, W: ExportedWindow>(
         return Ok(AudioSwitchOutcome::Kept);
     }
     select_settled(u, target, now_ms, container.len() as u32)
+}
+
+/// The snapshot regime of [`switch_audio_uri`]: map the route-frozen container facts
+/// (`snapshot`, fetched-list order) against the service `sourceInfo` rows by canonical
+/// descriptor, then select the mapped SERVICE index through the verified path.
+/// `container_ordinal` is looked up by ordinal in the facts (the map answers in
+/// ascending-ordinal order); an ordinal the snapshot does not hold declines `NoMatch`.
+/// Already-selected (service domain: `selected_audio` or a `selected` flag on either
+/// service list) settles `Kept` with nothing sent — duplicates cannot decline the
+/// track the service itself is already playing once the map has named it.
+fn switch_audio_uri_snapshot<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    service: &[ServiceTrack],
+    source: &[ServiceTrack],
+    snapshot: &[crate::route::AudioTrackFacts],
+    container_ordinal: i64,
+    now_ms: u64,
+) -> Result<AudioSwitchOutcome, TrackMapError> {
+    let container: Vec<ContainerTrack> = snapshot
+        .iter()
+        .map(|f| ContainerTrack {
+            ordinal: i64::from(f.ordinal),
+            pid: None,
+            codec: f.codec.clone(),
+            channels: f.channels,
+            lang: f.lang_code.clone(),
+        })
+        .collect();
+    let map = match tracks::map_snapshot_tracks(&container, source) {
+        Ok(map) => map,
+        Err(error) => {
+            emit_map_declined(u, snapshot.len() as u32, error);
+            return Err(error);
+        }
+    };
+    // `map[k]` answers the k-th smallest ordinal: find the requested ordinal's rank.
+    let mut ordinals: Vec<i64> = container.iter().map(|c| c.ordinal).collect();
+    ordinals.sort_unstable();
+    let Some(pos) = ordinals.iter().position(|&o| o == container_ordinal) else {
+        emit_map_declined(u, snapshot.len() as u32, TrackMapError::NoMatch);
+        return Err(TrackMapError::NoMatch);
+    };
+    let target = map[pos];
+    // `selected_audio` is authoritative when the session holds one: the `selected`
+    // FLAGS on a fused list are rebuilt only by `audioInfo`, so after a landed
+    // `trackSelected` they still name the PREVIOUS track — trusting them here would
+    // settle "already playing" on a track the session knows it left. Flags count
+    // only while the session has named no selection at all.
+    let already_selected = match u.selected_audio() {
+        Some(selected) => selected == target,
+        None => {
+            service.iter().any(|t| t.index == target && t.selected)
+                || source.iter().any(|t| t.index == target && t.selected)
+        }
+    };
+    if already_selected {
+        return Ok(AudioSwitchOutcome::Kept);
+    }
+    select_settled(u, target, now_ms, snapshot.len() as u32)
 }
 
 /// The one handoff of a play (plan: at most once, URI → feed, at the current

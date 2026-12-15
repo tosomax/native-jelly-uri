@@ -4878,3 +4878,455 @@ fn feed_conformance_half() {
     TX.reset();
     crate::route::reset_player_control_for_test(crate::route::idle_session_for_test());
 }
+
+// ---- Container-snapshot audio mapping (device file 04a78e19…) ----
+//
+// Container (Jellyfin/ffprobe) order: [dts 6 eng (sid 2), ac3 6 ita (sid 3)].
+// Service `sourceInfo` order is INVERTED: [ac3 6 it, dts 6 en], so container ordinal 0
+// (DTS English) is service index 1 and ordinal 1 (AC3 Italian) is service index 0. The
+// id-identity map used to confirm "ac3" while reporting the DTS pick; these cases pin the
+// descriptor map through startup, the already-selected fast path, and hot switches.
+
+/// The device file's container facts, frozen as `route::AudioTrackFacts` rows.
+fn facts_04a78e19() -> Vec<crate::route::AudioTrackFacts> {
+    vec![
+        crate::route::AudioTrackFacts {
+            ordinal: 0,
+            codec: "dts".into(),
+            channels: 6,
+            lang_code: "eng".into(),
+            sid: 2,
+        },
+        crate::route::AudioTrackFacts {
+            ordinal: 1,
+            codec: "ac3".into(),
+            channels: 6,
+            lang_code: "ita".into(),
+            sid: 3,
+        },
+    ]
+}
+
+/// The device file's service list: AC3 Italian FIRST, DTS English second, PIDs sanitized
+/// away (`pid:-1`) and indices left to the fallback positions `0..n`.
+const SOURCE_04A78E19: &str = r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"audioTrackInfo":[{"codec":"ac3","channels":6,"language":"it","pid":-1},{"codec":"dts","channels":6,"language":"en","pid":-1}]}],"mediaId":"m1"}}"#;
+
+/// Pre-play startup for `04a78e19…` with the viewer's DTS-English pick (container ordinal
+/// 0): the service starts on the Italian AC3 (`audioInfo track 0` = service index 0), so
+/// the settle must send `selectTrack` index **1** — never confirm the AC3 as the pick —
+/// and `play` waits for the `trackSelected` confirmation naming DTS.
+#[test]
+fn snapshot_startup_dts_english_selects_service_index_1() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    let mut session = begun_with_resume(90_000_000_000, None, None);
+    session.require_startup_audio_settle();
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    assert_eq!(session.state(), SessionState::WindowReady, "premise: load sent");
+    let load = session.client_mut().transport().request_of("load");
+    session.client_mut().transport().queue(
+        load,
+        "load",
+        r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, never played");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    // The viewer's pre-play pick: DTS English, container ordinal 0. Device order: the
+    // single-track audioInfo (track 0 = the service's AC3 Italian) lands BEFORE sourceInfo.
+    SHARED.desired_audio_idx.store(0, Relaxed);
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    let before_log = eventlog_len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 12);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "waiting for sourceInfo");
+    assert!(session.awaiting_startup_audio(), "premise: handshake still open");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "no play before the mapping can run"
+    );
+    session.client_mut().transport().queue(sub, "subscribe", SOURCE_04A78E19);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 13);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the settle sends in place, no stop");
+    assert!(session.tracks_follow_source(), "premise: the single report fused onto sourceInfo");
+    assert_eq!(session.tracks().len(), 2, "premise: two service rows");
+    assert_eq!(session.tracks()[0].codec, "ac3", "premise: service 0 is the Italian AC3");
+    assert_eq!(session.tracks()[1].codec, "dts", "premise: service 1 is the English DTS");
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed: still the AC3");
+    let sent = &session.client_mut().transport().sent;
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "DTS English (container 0) selects service index 1: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":0")),
+        "the AC3 the service already plays is never re-selected as the DTS pick: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "play"),
+        "still no play: the sent selection has not been confirmed"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(!tail.contains("audio confirmed"), "no premature (wrong-track) T8: {tail:?}");
+    assert!(!tail.contains("map declined"), "the forced snapshot map must not decline: {tail:?}");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 14);
+    assert!(matches!(outcome, UriPumpOutcome::Live));
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "no play while the selection verification is in flight"
+    );
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 15);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "the ack alone does not release play"
+    );
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 16);
+    assert_eq!(session.selected_audio(), Some(1), "trackSelected confirmed the DTS pick");
+    assert!(
+        session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "play follows select + confirmation, in that order"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a forced snapshot startup pick"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=1 want=dts/5.1 got=dts/5.1 via=trackselected"),
+        "T8 names the DTS the viewer picked, at the service index: {tail:?}"
+    );
+    assert!(
+        !tail.contains("want=ac3"),
+        "the Italian AC3 is never confirmed as the DTS pick: {tail:?}"
+    );
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+/// The same file with the viewer's AC3-Italian pick (container ordinal 1): its service
+/// index is 0, which `audioInfo` already reports selected — the settle sends NOTHING and
+/// confirms `ac3/5.1` at index 0, never a DTS line.
+#[test]
+fn snapshot_startup_ac3_italian_already_selected_sends_nothing() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    let mut session = begun_with_resume(90_000_000_000, None, None);
+    session.require_startup_audio_settle();
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    let load = session.client_mut().transport().request_of("load");
+    session.client_mut().transport().queue(
+        load,
+        "load",
+        r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, never played");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 12);
+    assert!(session.awaiting_startup_audio(), "premise: waiting for sourceInfo");
+    let before_log = eventlog_len();
+    session.client_mut().transport().queue(sub, "subscribe", SOURCE_04A78E19);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 13);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "settled in place, no stop");
+    assert!(session.tracks_follow_source(), "premise: the fused service list");
+    assert_eq!(session.selected_audio(), Some(0), "premise: service 0 (AC3) is playing");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "selectTrack"),
+        "the already-selected Italian AC3 sends no selectTrack"
+    );
+    // The handshake closed on the kept track, so play follows and the deferred T8 speaks
+    // for the AC3 — in the service domain, at index 0.
+    pump(&mut ps, &mut session, &mut glue, 14);
+    pump(&mut ps, &mut session, &mut glue, 15);
+    assert!(
+        session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "play"),
+        "play follows the settled startup choice"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for the already-selected pick"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=0 want=ac3/5.1 got=ac3/5.1 via=audioinfo"),
+        "T8 confirms the Italian AC3 at service index 0: {tail:?}"
+    );
+    assert!(!tail.contains("want=dts"), "no DTS confirmation for the AC3 pick: {tail:?}");
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+/// Hot switch on the inverted file, both ways: claiming container ordinal 0 (DTS English)
+/// sends service index 1 and confirms `dts/5.1`; claiming ordinal 1 (AC3 Italian) sends
+/// service index 0 and confirms `ac3/5.1`. The mailbox stays in container ordinals, the
+/// wire and T8 in service indices.
+#[test]
+fn snapshot_hot_switch_between_inverted_service_order() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    queue_tracks(&mut session, SOURCE_04A78E19, r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#);
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing");
+    assert_eq!(session.selected_audio(), Some(0), "premise: service 0 (AC3 Italian) playing");
+    crate::route::reset_player_control_for_test(&ps);
+    // Claim container ordinal 0: DTS English -> service index 1.
+    SHARED.desired_audio_idx.store(0, Relaxed);
+    crate::route::request_user_route_intent(&ps, crate::route::UserRouteIntent::NativeAudioReload);
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 31);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the claim is serviced in place");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "DTS English (container 0) selects service index 1: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":0")),
+        "the container ordinal is never sent as the service index: {sent:?}"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(tail.contains("player: TV-player audio switch sent"), "switch-sent line: {tail:?}");
+    assert!(crate::route::pending_route_start().is_none(), "the claim closed in place");
+    assert_eq!(session.selected_audio(), Some(0), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 32);
+    assert_eq!(session.selected_audio(), Some(0), "the ack alone does not land it");
+    let before_log = eventlog_len();
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 33);
+    assert_eq!(session.selected_audio(), Some(1), "the DTS switch landed");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=1 want=dts/5.1 got=dts/5.1 via=trackselected"),
+        "T8 names DTS at service index 1: {tail:?}"
+    );
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 34);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing again");
+    // Claim container ordinal 1 back: AC3 Italian -> service index 0.
+    SHARED.desired_audio_idx.store(1, Relaxed);
+    crate::route::request_user_route_intent(&ps, crate::route::UserRouteIntent::NativeAudioReload);
+    let before = session.client_mut().transport().sent.len();
+    let outcome = pump(&mut ps, &mut session, &mut glue, 35);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the return claim is serviced in place");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":0")),
+        "AC3 Italian (container 1) selects service index 0: {sent:?}"
+    );
+    assert_eq!(session.selected_audio(), Some(1), "sent is not landed");
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 36);
+    let before_log = eventlog_len();
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":0},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 37);
+    assert_eq!(session.selected_audio(), Some(0), "the return switch landed");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=0 want=ac3/5.1 got=ac3/5.1 via=trackselected"),
+        "T8 names AC3 at service index 0: {tail:?}"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for either snapshot hot switch"
+    );
+    SHARED.desired_audio_idx.store(-1, Relaxed);
+}
+
+/// The DTS:X duplicate shape through the snapshot: container `[dts 8 en, ac3 2 en,
+/// ac3 2 en]`, service the same order. Switching first AC3 → second AC3 (container
+/// ordinals 1 → 2) sends index 1 then index 2 — occurrence pairing under exact multiset
+/// coincidence, where the strict `map_tracks` would decline `Ambiguous`.
+#[test]
+fn snapshot_duplicate_ac3_second_occurrence_selects_index_2() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_cur_audio_tracks_for_test(
+        &mut ps,
+        vec![
+            crate::route::AudioTrackFacts { ordinal: 0, codec: "dts".into(), channels: 8, lang_code: "eng".into(), sid: 11 },
+            crate::route::AudioTrackFacts { ordinal: 1, codec: "ac3".into(), channels: 2, lang_code: "eng".into(), sid: 12 },
+            crate::route::AudioTrackFacts { ordinal: 2, codec: "ac3".into(), channels: 2, lang_code: "eng".into(), sid: 13 },
+        ],
+    );
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"codec":"dts","channels":8,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1},{"codec":"ac3","channels":2,"language":"en","pid":-1}]}}"#,
+        r#"{"audioInfo":{"track":0,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(session.tracks_follow_source(), "premise: the fused list");
+    assert_eq!(session.selected_audio(), Some(0), "premise: DTS playing");
+    // First AC3 occurrence (container ordinal 1) -> service index 1.
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 1, 100).expect("duplicate snapshot map is forced");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":1")),
+        "ordinal 1 selects service index 1: {sent:?}"
+    );
+    let select = session.client_mut().transport().request_of("selectTrack");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 101);
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":1},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 102);
+    assert_eq!(session.selected_audio(), Some(1), "the first AC3 landed");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 103);
+    assert_eq!(session.state(), SessionState::Playing, "premise: playing again");
+    // Second AC3 occurrence (container ordinal 2) -> service index 2.
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    switch_audio_uri(&ps, &mut session, 2, 104).expect("the second occurrence pairs by order");
+    let sent = &session.client_mut().transport().sent[before..];
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "selectTrack" && p.contains("\"index\":2")),
+        "ordinal 2 selects service index 2 despite the identical descriptor: {sent:?}"
+    );
+    let select = session.client_mut().transport().request_of("selectTrack");
+    session
+        .client_mut()
+        .transport()
+        .queue(select, "selectTrack", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 105);
+    assert_eq!(session.selected_audio(), Some(1), "the ack alone does not land it");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"trackSelected":{"type":"audio","index":2},"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 106);
+    assert_eq!(session.selected_audio(), Some(2), "the second AC3 landed");
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains("audio confirmed index=2 want=ac3/2.0 got=ac3/2.0 via=trackselected"),
+        "T8 confirms the second AC3 at index 2: {tail:?}"
+    );
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no handoff for a duplicate-descriptor snapshot switch"
+    );
+}
+
+/// A snapshot whose canonical multiset does NOT coincide with the service list declines
+/// in the closed vocabulary and sends nothing — never a guessed track.
+#[test]
+fn snapshot_multiset_mismatch_declines_without_sending() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"DTS","channels":6,"language":"en"},{"index":1,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"DTS","channels":6},{"index":1,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list, snapshot regime still maps");
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 0, 100),
+        Err(TrackMapError::NoMatch),
+        "the container AC3 matches nothing the service holds"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..].iter().any(|(_, m, _)| m == "selectTrack"),
+        "a declined snapshot switch sends nothing"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=no-match")),
+        "the T6 decline speaks: {tail:?}"
+    );
+}
+
+/// Post-rebase addition: a snapshot whose COUNT disagrees with the service list (the TV
+/// lists one track more than the container facts hold) declines `CountMismatch` at the
+/// route — T6 spoken with the snapshot count, nothing sent, never a guessed index.
+#[test]
+fn snapshot_count_mismatch_declines_without_sending() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_cur_audio_tracks_for_test(&mut ps, facts_04a78e19());
+    queue_tracks(
+        &mut session,
+        r#"{"sourceInfo":{"audioTrackInfo":[{"index":0,"codec":"AC3","channels":6,"language":"it"},{"index":1,"codec":"DTS","channels":6,"language":"en"},{"index":2,"codec":"AAC","channels":2,"language":"en"}]}}"#,
+        r#"{"audioInfo":{"track":0,"tracks":[{"index":0,"codec":"AC3","channels":6},{"index":1,"codec":"DTS","channels":6},{"index":2,"codec":"AAC","channels":2}],"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 30);
+    assert!(!session.tracks_follow_source(), "premise: explicit list, snapshot regime still maps");
+    let attempt = session.attempt();
+    let before_log = eventlog_len();
+    let before = session.client_mut().transport().sent.len();
+    assert_eq!(
+        switch_audio_uri(&ps, &mut session, 0, 100),
+        Err(TrackMapError::CountMismatch),
+        "two container facts against three service rows cannot map"
+    );
+    assert!(
+        !session.client_mut().transport().sent[before..].iter().any(|(_, m, _)| m == "selectTrack"),
+        "a count-mismatched snapshot switch sends nothing"
+    );
+    let tail = eventlog_tail_from(before_log);
+    assert!(
+        tail.contains(&format!("uri#{attempt}: map declined tracks=2 reason=count-mismatch")),
+        "the T6 decline speaks with the snapshot count: {tail:?}"
+    );
+}
