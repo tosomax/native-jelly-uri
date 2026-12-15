@@ -46,7 +46,7 @@
 //! feed at the choice point.
 //!
 //! A TEXT track additionally defers its transport decision to the pump,
-//! once the session is loaded and `sourceInfo` has answered: when the TV
+//! once the session is `Playing` and `sourceInfo` has answered: when the TV
 //! pipeline itself exposes that track as a text track (device-measured on
 //! webOS 25: `selectTrack type=text` + `setSubtitleEnable true` draws it,
 //! `false` hides it), the pipeline renders it natively and no Jellyfin
@@ -156,7 +156,7 @@ pub(crate) struct UriGlue {
     /// latched reply): its transport is the overlay fallback, and the native
     /// command is never retried for it (no per-frame loop, no spam).
     native_text_refused_sid: Option<i64>,
-    /// When the pump first saw this text pick loaded-but-undecided
+    /// When the pump first saw this text pick playing-but-undecided
     /// (`(sid, now_ms)`): a `sourceInfo` that never arrives must not strand
     /// the subtitle forever, so the decision times out into the fallback
     /// fetch after [`super::uri::session::PLAY_TIMEOUT_MS`].
@@ -417,7 +417,9 @@ fn clear_native_text_state(glue: &mut UriGlue) {
 /// pick and the overlay fallback all pass through here before their own
 /// source takes the screen. A no-op when nothing native is active, so the
 /// per-frame pump can call it freely; the state clears on the attempt, so a
-/// refused disable is never retried per frame either.
+/// failed disable is logged once and never retried per frame either (the
+/// next pick's own commands are unaffected: refusals are attributed to the
+/// track they belonged to, and stale ones are ignored downstream).
 fn disable_native_text<T: UriMedia, W: ExportedWindow>(
     u: &mut UriSession<T, W>,
     glue: &mut UriGlue,
@@ -427,30 +429,117 @@ fn disable_native_text<T: UriMedia, W: ExportedWindow>(
         glue.native_text_track = None;
         return;
     }
-    let _ = u.set_subtitle_enable(false, now_ms);
+    let sent = u.set_subtitle_enable(false, now_ms);
     glue.native_text_enabled = false;
     glue.native_text_track = None;
-    super::log("player: TV-player native text subtitle disabled");
+    match sent {
+        Ok(()) => super::log("player: TV-player native text subtitle disabled"),
+        Err(_) => {
+            super::log("player: TV-player native text subtitle disable unavailable")
+        }
+    }
+}
+
+/// The ISO code for an English language name (`"Italian"` → `"it"`), for
+/// the subtitle languages files commonly carry. `None` for a name outside
+/// the table: the caller must not guess at it.
+fn language_name_code(name: &str) -> Option<&'static str> {
+    let key = name.trim().to_ascii_lowercase();
+    Some(match key.as_str() {
+        "english" => "en",
+        "italian" => "it",
+        "french" => "fr",
+        "german" => "de",
+        "spanish" => "es",
+        "portuguese" => "pt",
+        "dutch" => "nl",
+        "russian" => "ru",
+        "japanese" => "ja",
+        "korean" => "ko",
+        "chinese" => "zh",
+        "arabic" => "ar",
+        "hindi" => "hi",
+        "turkish" => "tr",
+        "polish" => "pl",
+        "swedish" => "sv",
+        "norwegian" => "no",
+        "danish" => "da",
+        "finnish" => "fi",
+        "greek" => "el",
+        "czech" => "cs",
+        "hungarian" => "hu",
+        "romanian" => "ro",
+        "ukrainian" => "uk",
+        "indonesian" => "id",
+        "vietnamese" => "vi",
+        "thai" => "th",
+        "hebrew" => "he",
+        "persian" => "fa",
+        "bengali" => "bn",
+        "tamil" => "ta",
+        "telugu" => "te",
+        "malayalam" => "ml",
+        "marathi" => "mr",
+        "urdu" => "ur",
+        "bulgarian" => "bg",
+        "croatian" => "hr",
+        "serbian" => "sr",
+        "slovak" => "sk",
+        "slovenian" => "sl",
+        "lithuanian" => "lt",
+        "latvian" => "lv",
+        "estonian" => "et",
+        "catalan" => "ca",
+        "basque" => "eu",
+        "galician" => "gl",
+        "welsh" => "cy",
+        "irish" | "gaelic" => "ga",
+        "icelandic" => "is",
+        "albanian" => "sq",
+        "macedonian" => "mk",
+        "maltese" => "mt",
+        "esperanto" => "eo",
+        "latin" => "la",
+        _ => return None,
+    })
 }
 
 /// Do the carried language and one TV text track name the same language?
-/// Compared through the one canonical keyer (`metadata::lang_matches` folds
-/// `ita`/`it`/`Italian`-spellings of a code onto one key). An unknown
-/// language on either side is not a mismatch — only two stated, different
-/// languages refuse the native match (the caller then falls back).
+/// Codes compare through the one canonical keyer (`metadata::lang_matches`
+/// folds `ita`/`it`/`eng`/`en` onto one key) — it does NOT fold English
+/// names, so a track with no code is compared by its `languageName`
+/// through [`language_name_code`], and a stated name that does not match
+/// (or is not in the table) refuses the native match rather than waving
+/// any codeless track through. An unknown language on BOTH of the TV
+/// track's fields, or an unstated carried language, is not a mismatch.
 fn native_text_lang_ok(carried_lang: &str, track: &SubtitleTrackInfo) -> bool {
-    if carried_lang.trim().is_empty()
-        || (track.language.trim().is_empty() && track.language_name.trim().is_empty())
-    {
+    if carried_lang.trim().is_empty() {
         return true;
     }
-    if crate::metadata::lang_matches(carried_lang, &track.language) {
+    if !track.language.trim().is_empty() {
+        if crate::metadata::lang_matches(carried_lang, &track.language) {
+            return true;
+        }
+        // The carried tag itself may be an English name rather than a code.
+        return match language_name_code(carried_lang) {
+            Some(code) => crate::metadata::lang_matches(code, &track.language),
+            None => false,
+        };
+    }
+    let name = track.language_name.trim();
+    if name.is_empty() {
         return true;
     }
-    if crate::metadata::lang_matches(carried_lang, &track.language_name) {
-        return true;
+    match language_name_code(name) {
+        Some(code) => {
+            crate::metadata::lang_matches(carried_lang, code)
+                || match language_name_code(carried_lang) {
+                    Some(carried_code) => crate::metadata::lang_matches(carried_code, code),
+                    None => false,
+                }
+        }
+        None => false,
     }
-    track.language.trim().is_empty()
 }
 
 /// The TV `trackNum` for the current text pick, if the pipeline exposes it:
@@ -489,15 +578,21 @@ enum NativeTextDecision {
     Fallback,
 }
 
-/// The native-vs-overlay decision for an embedded text pick, taken once the
-/// session is loaded-or-later and `sourceInfo` has answered (or the wait
-/// for it timed out, or a native command was already refused for this
-/// pick). Activation sends `selectTrack type=text` then
-/// `setSubtitleEnable true` — the measured device order — exactly once per
-/// activation (a track switch while enabled sends only the select), stops
-/// every overlay source, and remembers the state in the glue so later
-/// frames send nothing. A synchronous refusal marks this pick refused (so
-/// it is never retried) and decides the fallback in the same frame.
+/// The native-vs-overlay decision for an embedded text pick, taken only
+/// once the session is `Playing` and `sourceInfo` has answered (or the
+/// wait for it timed out, or a native command was already refused for this
+/// pick). Activation is deliberately gated on `Playing`: the
+/// `selectTrack type=text` + `setSubtitleEnable true` pair was measured on
+/// the device while playing, and sending it in `Loaded` before `play` is
+/// unmeasured — the video starts, and the native subtitle follows in the
+/// first playing frames. Every activation and every native-to-native
+/// switch sends select-then-enable (the enable is idempotent, and a
+/// switch must not depend on the pipeline retracking while already
+/// enabled), exactly once per send, stops every overlay source, and
+/// remembers the state in the glue so later frames send nothing. A
+/// synchronous refusal marks this pick refused (so it is never retried),
+/// cleans up with a disable when a select already went out, and decides
+/// the fallback in the same frame.
 fn decide_native_text<T: UriMedia, W: ExportedWindow>(
     u: &mut UriSession<T, W>,
     glue: &mut UriGlue,
@@ -505,23 +600,15 @@ fn decide_native_text<T: UriMedia, W: ExportedWindow>(
     sid: i64,
     carried_lang: &str,
 ) -> NativeTextDecision {
-    if u.is_closing()
-        || !matches!(
-            u.state(),
-            SessionState::Loaded
-                | SessionState::Mapped
-                | SessionState::Selected
-                | SessionState::PlaySent
-                | SessionState::Playing
-                | SessionState::Seeking
-        )
-    {
-        return NativeTextDecision::Wait;
-    }
+    // Already drawing this pick: nothing to send in any state (a seek in
+    // flight must not fall through to a fetch either).
     if glue.native_text_enabled
         && glue.native_text_track.is_some_and(|(track_sid, _)| track_sid == sid)
     {
         return NativeTextDecision::Active;
+    }
+    if u.is_closing() || u.state() != SessionState::Playing {
+        return NativeTextDecision::Wait;
     }
     let refused = glue.native_text_refused_sid == Some(sid);
     if !refused && !u.source_info_seen() {
@@ -560,17 +647,9 @@ fn decide_native_text<T: UriMedia, W: ExportedWindow>(
         }
         return NativeTextDecision::Fallback;
     }
-    if was_enabled {
-        // A native-to-native switch: the enable already stands, only the
-        // select (just sent) moves the drawn track.
-        glue.native_text_track = Some((sid, track_num));
-        stop_embedded_subtitle_sources();
-        super::sidecar::deselect();
-        super::log(&format!(
-            "player: TV-player native text subtitle selected index={track_num}"
-        ));
-        return NativeTextDecision::Active;
-    }
+    // Select-then-enable on EVERY activation and native-to-native switch
+    // (the device-measured order; the enable is idempotent and the switch
+    // must not depend on the pipeline retracking while already enabled).
     match u.set_subtitle_enable(true, now_ms) {
         Ok(()) => {
             glue.native_text_enabled = true;
@@ -583,6 +662,12 @@ fn decide_native_text<T: UriMedia, W: ExportedWindow>(
             NativeTextDecision::Active
         }
         Err(_) => {
+            // The select already went out: hide whatever it may have armed
+            // (best effort, once) so the overlay cannot double the drawn
+            // track, leave no enabled state behind, and fall back now.
+            let _ = u.set_subtitle_enable(false, now_ms);
+            glue.native_text_enabled = false;
+            glue.native_text_track = None;
             glue.native_text_refused_sid = Some(sid);
             super::log("player: TV-player native text subtitle unavailable, using overlay");
             NativeTextDecision::Fallback
@@ -602,7 +687,7 @@ fn handle_native_text_refusal<T: UriMedia, W: ExportedWindow>(
     glue: &mut UriGlue,
     now_ms: u64,
 ) {
-    let Some((index, _code)) = u.take_native_text_refusal() else {
+    let Some((index, _code, _select)) = u.take_native_text_refusal() else {
         return;
     };
     if let (Some(refused), Some((_, current))) = (index, glue.native_text_track) {
@@ -1616,10 +1701,11 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
 /// on the worker for text and PGS alike. Off and sidecar picks simply free
 /// the embedded sources here.
 ///
-/// A TEXT pick first asks the pipeline: once loaded with `sourceInfo`
+/// A TEXT pick first asks the pipeline: once `Playing` with `sourceInfo`
 /// answered, a text track the TV exposes (render ordinal = `trackNum`,
 /// language compatible) is drawn natively — `selectTrack type=text` +
-/// `setSubtitleEnable true`, once, no fetch at all — and switching away
+/// `setSubtitleEnable true` (sent on every activation and switch), no
+/// fetch at all — and switching away
 /// (Off, sidecar, PGS, or the overlay fallback) hides it with
 /// `setSubtitleEnable false`. Only a track the pipeline does not expose,
 /// or a refused native command, takes the worker-fetch path above.
