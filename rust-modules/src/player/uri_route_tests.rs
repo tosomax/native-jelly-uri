@@ -2596,6 +2596,102 @@ fn device_sequence_holds_play_until_startup_mapping_settles() {
     SHARED.desired_audio_idx.store(-1, Relaxed);
 }
 
+/// The resumed-play device sequence through the pump (resume=833749 armed):
+/// loadCompleted -> audioInfo -> `play` (no seek anywhere) -> `playing` ->
+/// the resume seek -> attributed seekDone + a sample near the target ->
+/// `Playing`, with exactly one play. The pre-fix order (seek in `Loaded`
+/// before play) timed out at 15 s on the device and handed off to the feed.
+#[test]
+fn resume_sequence_plays_then_seeks_through_the_pump() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    let mut ps = crate::route::PlaybackSession::default();
+    let mut session = begun_with_resume(90_000_000_000, Some(833_749), None);
+    let mut glue = UriGlue::default();
+    pump(&mut ps, &mut session, &mut glue, 10);
+    assert_eq!(session.state(), SessionState::WindowReady, "premise: load sent");
+    let load = session.client_mut().transport().request_of("load");
+    session.client_mut().transport().queue(
+        load,
+        "load",
+        r#"{"returnValue":true,"mediaId":"m1","loadCompleted":true}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 11);
+    assert_eq!(session.state(), SessionState::Loaded, "premise: loaded, resume armed");
+    let sub = session.client_mut().transport().request_of("subscribe");
+    session.client_mut().transport().queue(
+        sub,
+        "subscribe",
+        r#"{"audioInfo":{"track":0,"codec":"AAC","channels":2,"mediaId":"m1"}}"#,
+    );
+    pump(&mut ps, &mut session, &mut glue, 12);
+    pump(&mut ps, &mut session, &mut glue, 13);
+    let sent = &session.client_mut().transport().sent;
+    assert!(sent.iter().any(|(_, m, _)| m == "play"), "play sent after audioInfo: {sent:?}");
+    assert!(
+        !sent.iter().any(|(_, m, _)| m == "seek"),
+        "no seek before play/playing, however long the resume is: {sent:?}"
+    );
+    let play = session.client_mut().transport().request_of("play");
+    session
+        .client_mut()
+        .transport()
+        .queue(play, "play", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 20);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "seek"),
+        "still no seek: `playing` has not landed"
+    );
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"playing":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 21);
+    assert_eq!(session.state(), SessionState::Seeking, "playing sends the resume seek");
+    let sent = &session.client_mut().transport().sent;
+    assert!(
+        sent.iter().any(|(_, m, p)| m == "seek" && p.contains("\"position\":833749")),
+        "the seek targets the resume position: {sent:?}"
+    );
+    let play_at = sent.iter().position(|(_, m, _)| m == "play").expect("play sent");
+    let seek_at = sent.iter().position(|(_, m, _)| m == "seek").expect("seek sent");
+    assert!(play_at < seek_at, "call order is play before seek");
+    // A pre-seek sample near 0 is discarded, not confirmed.
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"currentTime":0,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 22);
+    assert_eq!(session.state(), SessionState::Seeking);
+    assert_eq!(session.clock().confirmed_ms(), None, "the pre-seek 0 was discarded");
+    let seek = session.client_mut().transport().request_of("seek");
+    session
+        .client_mut()
+        .transport()
+        .queue(seek, "seek", r#"{"returnValue":true,"mediaId":"m1"}"#);
+    pump(&mut ps, &mut session, &mut glue, 23);
+    assert_eq!(session.state(), SessionState::Seeking, "the ack alone lands nothing");
+    session
+        .client_mut()
+        .transport()
+        .queue(sub, "subscribe", r#"{"seekDone":{"mediaId":"m1"},"currentTime":833200}"#);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 24);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the landing plays on in place");
+    assert_eq!(session.state(), SessionState::Playing, "seekDone + sample near target lands");
+    assert_eq!(session.clock().confirmed_ms(), Some(833_200));
+    let sent = &session.client_mut().transport().sent;
+    assert_eq!(
+        sent.iter().filter(|(_, m, _)| m == "play").count(),
+        1,
+        "no second play after the resume landing: {sent:?}"
+    );
+    assert_eq!(
+        sent.iter().filter(|(_, m, _)| m == "seek").count(),
+        1,
+        "exactly the one resume seek: {sent:?}"
+    );
+}
+
 /// With a carried pick and no `sourceInfo` ever arriving, the play waits
 /// (handshake open, glue cannot map) and the loaded deadline hands off with
 /// `play-timeout` — no hang, no unmapped default play.
