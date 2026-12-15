@@ -275,6 +275,17 @@ impl Client {
         paths.iter().find_map(|path| self.get_sidecar_bytes(path).filter(|b| !b.is_empty()))
     }
 
+    /// Fetch a subtitle stream RAW (the URI lane's bitmap path): the planned
+    /// server key verbatim — a `.pgs` key stays `.pgs`, never rewritten to `.srt`
+    /// like [`Self::sidecar_subtitle`] — bounded by the dedicated raw cap, not
+    /// the 4 MiB text cap. Jellyfin seats only: the URI lane is a Jellyfin
+    /// direct-play lane, and a seat without a Jellyfin backend has no such
+    /// endpoint to ask, so it answers `None` and the play declines to the feed.
+    pub fn subtitle_stream_raw(&self, key: &str, codec: &str) -> Option<Vec<u8>> {
+        if let Some(j) = self.jf() { return j.subtitle_stream_raw(key, codec); }
+        None
+    }
+
     /// The direct-play stream target of a part key, carrying this playback's PlaySessionId (see
     /// `jf::playback::Jf::direct_play_url`). A server without a Jellyfin seat gets the bare path.
     pub fn direct_play_url(&self, part_key: &str, session: &str) -> StreamUrl {

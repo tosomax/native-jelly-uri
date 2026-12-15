@@ -1689,6 +1689,7 @@ pub(crate) fn reset_audio_track() {
 /// instead of silently turning subtitles off.
 pub(crate) fn reset_subtitle() {
     SHARED.desired_sub_idx.store(-1, Relaxed);
+    uri::pgs::stop(); // …and the previous item's PGS overlay source with it
     sidecar::reset(); // …and the previous item's external subtitle file with it
     SUBTITLE_OFFSET_MS.store(0, Relaxed); // …and the timing offset tuned against that file
 }
@@ -1769,6 +1770,14 @@ pub(crate) fn request_subtitle(idx: i32) {
         // bitmap cues while off — see ff.rs's desired_sub_idx gate)
         SHARED.sub_bitmaps.lock().unwrap().clear();
     }
+}
+/// Empty the whole image-subtitle store now. The URI lane's PGS overlay
+/// (`player::uri::pgs`) is the store's only producer during a URI play (there is
+/// no feed demuxer), so "this track's cues" and "every cue in the store" are the
+/// same set there: a seek, a track switch or a stop must not leave a stale set
+/// to flash at the new position/track.
+pub(crate) fn clear_subtitle_bitmaps() {
+    SHARED.sub_bitmaps.lock().unwrap().clear();
 }
 /// The tone client-rendered subtitles are drawn in. An atomic rather than a field of [`SHARED`]
 /// because it OUTLIVES a playback — it is a preference, not session state (`route::QUALITY`'s

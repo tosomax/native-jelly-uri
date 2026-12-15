@@ -37,12 +37,17 @@
 //! window exactly as it draws a sidecar over the feed; and (3) the URI pump
 //! publishes the service clock into `SHARED.playpos_ns`, which that renderer
 //! samples. So [`prepare_uri_subtitles`] fetches and installs the selected
-//! track's file BEFORE the session begins: every cue is in memory before the
-//! first play, there is no post-play fetch left to fail, and anything that
-//! cannot be obtained that way (a bitmap track, an unsupported format, no
-//! carried facts, a failed fetch) declines to the feed at the choice point —
-//! never a silent loss. Bitmap (PGS/VobSub/DVB) tracks are the one case not
-//! carried today: the plan names them, this lane declines them with a dedicated
+//! track's file BEFORE the session begins: for text every cue is in memory
+//! before the first play, so no fetch exists after the play to fail; for PGS
+//! the bounded fetch runs on a worker and the pump installs it when it lands
+//! (a failure there declines into the one handoff, never a silent loss), and
+//! anything that cannot be obtained declines to the feed at the choice point.
+//! A PGS track is carried the same way, in bitmap form: the raw
+//! `Stream.pgs` bytes install as a `player::uri::pgs` source and the pump
+//! decodes due display sets through the existing bitmap renderer, so the play
+//! stays on the TV pipeline (Dolby Vision / DTS:X intact) instead of handing
+//! off to the feed for its demuxer. VobSub/DVB tracks remain the one case not
+//! carried: the plan names them, this lane declines them with a dedicated
 //! reason, and the feed's demuxer-drawn bitmap path shows them instead.
 //!
 //! An embedded pick made DURING a URI play is re-prepared in place by the pump
@@ -60,7 +65,8 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::adapter::{PlayerAdapter, Session};
 use super::shared::PlaybackState;
-use super::uri::cues::{self, CueError, CueSource, JfStream, SubtitleSelection};
+use super::uri::cues::{self, BitmapFormat, CueError, CueSource, JfStream, SubtitleSelection};
+use super::uri::pgs;
 use super::uri::preflight::{self, DvFacts, PreflightInput};
 use super::uri::session::{
     SelectAudioError, SelectAudioOutcome, SessionState, UriEffect, UriSession,
@@ -125,6 +131,9 @@ pub(crate) struct UriGlue {
     /// worker on a real stop, exactly as the feed's does).
     report_stop: Option<std::sync::Arc<super::threads::ReportStop>>,
     report_th: Option<std::thread::JoinHandle<()>>,
+    // A PGS fetch in flight (pre-play or hot-switch) lives in `pgs`'s single
+    // pending slot, not here: the pre-play fetch starts before any session —
+    // and therefore before this glue — exists. The pump polls it per frame.
 }
 
 /// Whether a URI play's picture is on the panel plane: its exported window is
@@ -227,11 +236,11 @@ pub(crate) enum SubtitleDecline {
     /// The plan's format has no path to this lane's renderer (TTML, an unlisted
     /// codec, an `Hls` delivery).
     FormatUnsupported,
-    /// A bitmap track (PGS/VobSub/DVB): planned by `cues::plan`, deliberately
-    /// NOT carried by this lane today — the feed's demuxer-decoded bitmap path
-    /// draws those, so the play declines there instead of fetching pictures it
-    /// cannot draw. The dedicated reason this lane declines the one case it
-    /// does not cover.
+    /// A bitmap track this lane cannot draw (VobSub/DVB): planned by
+    /// `cues::plan`, deliberately NOT carried — the feed's demuxer-decoded
+    /// bitmap path draws those, so the play declines there instead of fetching
+    /// pictures it cannot draw. (PGS is carried: see `player::uri::pgs`.) The
+    /// dedicated reason this lane declines the bitmap cases it does not cover.
     BitmapUnsupported,
     /// The pre-play fetch (or its decode) failed. Known BEFORE the session
     /// begins, so the play hands off to the feed and never starts without the
@@ -248,7 +257,7 @@ impl SubtitleDecline {
             SubtitleDecline::BitmapUnsupported => {
                 "selected bitmap subtitle not carried by the TV-player lane"
             }
-            SubtitleDecline::FetchFailed => "selected subtitle fetch failed before play",
+            SubtitleDecline::FetchFailed => "selected subtitle fetch failed",
         };
         format!(
             "player: TV-player play declined to the feed, {why} ({})",
@@ -329,6 +338,26 @@ fn subtitle_item_id(url_item: &str, rk: &str) -> String {
 /// below is then the verification, and a server that cannot extract the track
 /// fails that fetch and the play declines to the feed, exactly as a
 /// `ServerRefused` plan would have declined it before.
+/// The full identity of the session's selected embedded subtitle as a PGS
+/// source key (`pgs::SourceIdentity`): server + item + media source + stream
+/// index + sid, from the same carried facts [`uri_subtitle_stream`] reads.
+/// `None` exactly when that stream view is unavailable (no carried facts for
+/// the pick) — the installed-for guard then simply never matches.
+fn current_pgs_identity(ps: &crate::route::PlaybackSession) -> Option<pgs::SourceIdentity> {
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 {
+        return None;
+    }
+    let stream = uri_subtitle_stream(ps)?;
+    Some(pgs::SourceIdentity {
+        server: crate::route::cur_sid(ps),
+        item: stream.item_id,
+        media_source: stream.media_source_id,
+        stream_index: stream.index,
+        sid,
+    })
+}
+
 fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
     let carried = crate::route::cur_sub(ps)?;
     if carried.sid != crate::route::cur_sub_sid(ps) {
@@ -378,11 +407,14 @@ fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
 /// (`player::sidecar::install_fetched` — the same libass path that draws
 /// sidecars, sampling the `SHARED.playpos_ns` clock the URI pump publishes):
 /// plan with `cues::plan` over the session's carried facts, fetch the planned
-/// server key through the existing client (`jf::api::sidecar_subtitle` via the
-/// catalog facade), decode+install. `Ok` means every cue is already in memory,
-/// so no fetch exists after the play to fail; `Err` is the engine's cue to
-/// fall through to the feed arm, where the demuxer delivers the track —
-/// silent subtitle loss is never acceptable (plan v2 §7).
+/// server key through the existing client (text via `jf::api::sidecar_subtitle`,
+/// PGS via the raw `subtitle_stream_raw` fetch into `player::uri::pgs`),
+/// decode+install. For text `Ok` means every cue is already in memory, so no
+/// fetch exists after the play to fail; for PGS the bounded fetch+parse runs
+/// on a worker (see [`prepare_uri_subtitles_async`]) and installs on a later
+/// pump frame, its failure declining into the one handoff instead. `Err` is
+/// the engine's cue to fall through to the feed arm, where the demuxer
+/// delivers the track — silent subtitle loss is never acceptable (plan v2 §7).
 ///
 /// No subtitle selected is `Ok` untouched (Off needs no cues). A selected
 /// sidecar is drawn by this app from its own file, whose async fetch predates
@@ -392,23 +424,37 @@ fn uri_subtitle_stream(ps: &crate::route::PlaybackSession) -> Option<JfStream> {
 /// play off to the feed from the pump (see
 /// `check_sidecar_subtitle_failure`) rather than vanishing silently.
 pub(crate) fn prepare_uri_subtitles(ps: &crate::route::PlaybackSession) -> Result<(), SubtitleDecline> {
-    prepare_uri_subtitles_with(ps, |key, codec| {
-        crate::catalog::client_for(crate::route::cur_sid(ps))
-            .and_then(|c| c.sidecar_subtitle(key, codec))
-    })
+    // The fetch closure handed to a PGS worker must own its server id (it runs
+    // after this frame): capture the Copy handle, never the session borrowing
+    // this frame.
+    let server = crate::route::cur_sid(ps);
+    prepare_uri_subtitles_async(
+        ps,
+        move |key, codec| fetch_planned_subtitle(server, key, codec),
+        crate::ff::reset_pgs_decoder,
+    )
 }
 
-/// [`prepare_uri_subtitles`] over an injected fetch — the seam its tests drive
-/// (the production fetch is the catalog client's synchronous subtitle GET).
-pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
+/// [`prepare_uri_subtitles`] with the PGS track fetched ASYNCHRONOUSLY: the
+/// plan, sidecar and text paths are exactly [`prepare_uri_subtitles_seamed`]'s,
+/// but a PGS plan starts the bounded fetch+parse on a worker (the frame thread
+/// never waits on a whole-film download — no dev watchdog trip, no frozen UI)
+/// and returns `Ok` with the fetch in flight. The pump polls the pending slot
+/// and installs on a later frame; a failure there declines into the one
+/// handoff (`SubtitleUnobtainable`), and Off/stop cancels the flight. A spawn
+/// failure declines here, before play, like a fetch failure.
+pub(crate) fn prepare_uri_subtitles_async<F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
     ps: &crate::route::PlaybackSession,
     fetch: F,
+    opener: pgs::DecoderOpener,
 ) -> Result<(), SubtitleDecline> {
     let sid = crate::route::cur_sub_sid(ps);
     if sid == 0 {
+        pgs::stop();
         return Ok(());
     }
     if crate::route::subtitle_is_sidecar(ps) {
+        pgs::stop();
         return if super::sidecar::selection_failed() {
             Err(SubtitleDecline::FetchFailed)
         } else {
@@ -416,27 +462,193 @@ pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
         };
     }
     let Some(stream) = uri_subtitle_stream(ps) else {
+        pgs::stop();
+        return Err(SubtitleDecline::Unobtainable);
+    };
+    let plan = match cues::plan(
+        std::slice::from_ref(&stream),
+        SubtitleSelection::Stream(stream.index),
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            pgs::stop();
+            return Err(match e {
+                CueError::FormatUnsupported => SubtitleDecline::FormatUnsupported,
+                CueError::ExternalUnavailable | CueError::ServerRefused => {
+                    SubtitleDecline::Unobtainable
+                }
+            });
+        }
+    };
+    if let CueSource::Bitmap {
+        url,
+        format: BitmapFormat::Pgs,
+    } = plan.source
+    {
+        let identity = pgs::SourceIdentity {
+            server: crate::route::cur_sid(ps),
+            item: stream.item_id.clone(),
+            media_source: stream.media_source_id.clone(),
+            stream_index: stream.index,
+            sid,
+        };
+        super::sidecar::deselect();
+        // No previous source may survive into this play's pending window:
+        // stop first (the callers' teardowns already do, but the invariant
+        // belongs to the install path itself).
+        pgs::stop();
+        return if pgs::start_pending(fetch, opener, identity, url) {
+            Ok(())
+        } else {
+            pgs::stop();
+            Err(SubtitleDecline::FetchFailed)
+        };
+    }
+    // Text (or a decline the synchronous prepare owns verbatim).
+    prepare_uri_subtitles_seamed(ps, fetch, opener)
+}
+
+/// The production fetch behind [`prepare_uri_subtitles`] /
+/// [`check_embedded_hot_switch`]: a PGS plan rides the RAW fetch (the `.pgs`
+/// key verbatim, dedicated cap — a `.pgs` rewritten to `.srt` is a server
+/// error), every text plan rides the existing text sidecar fetch.
+fn fetch_planned_subtitle(
+    server: crate::catalog::ServerId,
+    key: &str,
+    codec: &str,
+) -> Option<Vec<u8>> {
+    let client = crate::catalog::client_for(server)?;
+    if codec.eq_ignore_ascii_case("pgs") {
+        // Bounded (cap in flight + finite total timeout, see
+        // `subtitle_stream_raw`) and labelled: callers run this on a worker
+        // (pre-play and hot-switch alike), where the guard is inert but
+        // harmless, and any residual inline caller is a deliberate exception
+        // rather than an unlabelled frame-thread block.
+        let _blocked = nj_base::task::allow_blocking(const {
+            &nj_base::task::BlockingLabel::new("URI PGS subtitle fetch")
+        });
+        client.subtitle_stream_raw(key, codec)
+    } else {
+        client.sidecar_subtitle(key, codec)
+    }
+}
+
+/// [`prepare_uri_subtitles`] over an injected fetch — the seam its tests drive
+/// (the production fetch is the catalog client's synchronous subtitle GET).
+/// Production itself uses the async prepare (below); this synchronous seam
+/// remains for the text path's tests and the seamed variant's own callers.
+#[allow(dead_code)]
+pub(crate) fn prepare_uri_subtitles_with<F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    fetch: F,
+) -> Result<(), SubtitleDecline> {
+    prepare_uri_subtitles_seamed(ps, fetch, crate::ff::reset_pgs_decoder)
+}
+
+/// [`prepare_uri_subtitles_with`] over an injected PGS decoder opener too —
+/// the seam that lets host tests install a PGS source without libavcodec
+/// (and lets one test make the decoder unavailable and watch the decline).
+pub(crate) fn prepare_uri_subtitles_seamed<F: Fn(&str, &str) -> Option<Vec<u8>>>(
+    ps: &crate::route::PlaybackSession,
+    fetch: F,
+    opener: pgs::DecoderOpener,
+) -> Result<(), SubtitleDecline> {
+    let sid = crate::route::cur_sub_sid(ps);
+    if sid == 0 {
+        // Off needs no cues — and any PGS source a previous pick installed is
+        // freed here, so its bitmaps/decoder cannot outlive the pick.
+        pgs::stop();
+        return Ok(());
+    }
+    if crate::route::subtitle_is_sidecar(ps) {
+        pgs::stop();
+        return if super::sidecar::selection_failed() {
+            Err(SubtitleDecline::FetchFailed)
+        } else {
+            Ok(())
+        };
+    }
+    // Every non-PGS outcome below stops a previously installed PGS source:
+    // this prepare call is the one place a pick becomes the screen's track,
+    // and no exit from it may leave the old track's overlay armed (24+ MB
+    // held, and `advance` would decode it under the NEW pick's ordinal).
+    let Some(stream) = uri_subtitle_stream(ps) else {
+        pgs::stop();
         return Err(SubtitleDecline::Unobtainable);
     };
     let selection = SubtitleSelection::Stream(stream.index);
     let plan = cues::plan(std::slice::from_ref(&stream), selection).map_err(|e| match e {
         CueError::FormatUnsupported => SubtitleDecline::FormatUnsupported,
         CueError::ExternalUnavailable | CueError::ServerRefused => SubtitleDecline::Unobtainable,
-    })?;
+    });
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(decline) => {
+            pgs::stop();
+            return Err(decline);
+        }
+    };
     let (key, codec) = match &plan.source {
         CueSource::Ass { url } => (url.clone(), "ass"),
         CueSource::Srt { url } => (url.clone(), "srt"),
-        CueSource::Bitmap { .. } => return Err(SubtitleDecline::BitmapUnsupported),
+        CueSource::Bitmap {
+            url,
+            format: BitmapFormat::Pgs,
+        } => {
+            // PGS is carried in place (no handoff): fetch the raw `.pgs`
+            // stream through the same injected seam, parse/index it and make
+            // it the active overlay source — the pump decodes it from here.
+            // A failed fetch or an unparseable stream declines exactly like a
+            // text fetch failure (the feed draws the track); the key itself
+            // never reaches a log line.
+            let identity = pgs::SourceIdentity {
+                server: crate::route::cur_sid(ps),
+                item: stream.item_id.clone(),
+                media_source: stream.media_source_id.clone(),
+                stream_index: stream.index,
+                sid,
+            };
+            let installed = fetch(url, "pgs")
+                .filter(|b| !b.is_empty())
+                .and_then(|bytes| {
+                    super::sidecar::deselect();
+                    pgs::install_with(bytes, identity, opener).ok()
+                });
+            return match installed {
+                Some(count) => {
+                    super::log(&format!(
+                        "player: TV-player PGS subtitle installed, {count} display sets"
+                    ));
+                    Ok(())
+                }
+                None => {
+                    pgs::stop();
+                    Err(SubtitleDecline::FetchFailed)
+                }
+            };
+        }
+        CueSource::Bitmap { .. } => {
+            pgs::stop();
+            return Err(SubtitleDecline::BitmapUnsupported);
+        }
         // `cues::plan` never plans the local demux (that needs the explicit
         // flag this lane does not take); if one ever appears, decline.
-        CueSource::LocalDemux { .. } => return Err(SubtitleDecline::Unobtainable),
+        CueSource::LocalDemux { .. } => {
+            pgs::stop();
+            return Err(SubtitleDecline::Unobtainable);
+        }
     };
-    let bytes = fetch(&key, codec)
-        .filter(|b| !b.is_empty())
-        .ok_or(SubtitleDecline::FetchFailed)?;
+    let Some(bytes) = fetch(&key, codec).filter(|b| !b.is_empty()) else {
+        pgs::stop();
+        return Err(SubtitleDecline::FetchFailed);
+    };
     if !super::sidecar::install_fetched(crate::route::cur_sid(ps), sid, key, codec.to_string(), bytes) {
+        pgs::stop();
         return Err(SubtitleDecline::FetchFailed);
     }
+    // A text track now owns the screen: any PGS source from an earlier pick
+    // stops here, so its advance can never push bitmaps under a text cue.
+    pgs::stop();
     Ok(())
 }
 
@@ -603,18 +815,24 @@ pub(crate) fn start_uri_inner(
     pa: &mut PlayerAdapter,
     route_start: crate::route::RouteStartTransaction,
 ) -> Result<crate::route::RouteStartAttempt, crate::route::RouteStartResult> {
+    // A failed start must free a PGS source `prepare_uri_subtitles` installed
+    // for this play: there is no session to tear down afterwards, so without
+    // this the raw stream/decoder/bitmaps would outlive the refused start.
     if pa.is_live() {
         // The tracked start already refuses a second live session; this is the same
         // rule at the install point — overwriting would drop a live session.
         super::log("start_bufferfeed: URI start refused, a session is already live");
+        pgs::stop();
         return Err(crate::route::RouteStartResult::StartFailed);
     }
     let url = crate::route::url(ps);
     if url.is_empty() {
+        pgs::stop();
         return Err(crate::route::RouteStartResult::NoRoute);
     }
     let Some(attempt) = crate::route::claim_route_start_attempt(route_start) else {
         super::log("start_bufferfeed: prepared route lost before URI construction");
+        pgs::stop();
         return Err(crate::route::RouteStartResult::StartFailed);
     };
     // A resume armed for the feed (`arm_seek` via `resume_at`) is this play's
@@ -754,18 +972,23 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
         SHARED.report_pos_ns.store(ns, Relaxed);
     }
     match u.state() {
-        SessionState::Ended => return UriPumpOutcome::Ended,
+        SessionState::Ended => {
+            pgs::stop();
+            return UriPumpOutcome::Ended;
+        }
         SessionState::HandedOff => {
             if glue.handoff_reported {
                 return UriPumpOutcome::Ended;
             }
             glue.handoff_reported = true;
+            pgs::stop();
             return UriPumpOutcome::HandedOff {
                 position_ms: handoff_position(u, effect_position),
                 reason: effect_reason.unwrap_or(RuntimeReason::ServiceError),
             };
         }
         SessionState::Released => {
+            pgs::stop();
             return match glue.handoff_reason.take() {
                 Some(reason) => UriPumpOutcome::HandedOff {
                     position_ms: handoff_position(u, effect_position),
@@ -789,6 +1012,13 @@ pub(crate) fn uri_pump<T: UriMedia, W: ExportedWindow>(
     settle_startup_audio(ps, u, glue, now_ms);
     check_sidecar_subtitle_failure(ps, u, glue, now_ms);
     check_embedded_hot_switch(ps, u, glue, now_ms);
+    // The PGS overlay's per-frame step: decode whatever display sets are due
+    // at the playhead the pump just published, for the selected render
+    // ordinal only. Off decodes nothing (and the hot-switch check above has
+    // already freed the source); a seek landing repositions inside `advance`.
+    if super::desired_sub_idx() >= 0 {
+        pgs::advance(SHARED.playpos_ns.load(Relaxed));
+    }
     publish_state(u);
     UriPumpOutcome::Live
 }
@@ -822,6 +1052,10 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
         && !u.clock().awaiting_anchor()
     {
         glue.seek_in_flight = false;
+        // The PGS overlay repositions at THIS landing (not at the send): its
+        // target was recorded by `on_seek`, and the frozen frame kept its cue
+        // for the whole flight.
+        pgs::on_seek_landed();
         // The landing commits the user's seek in the route epoch too (as the
         // feed pump does at the same point): without it a claim after a
         // handoff could still adopt this seek's stale target.
@@ -839,6 +1073,9 @@ fn consume_seek<T: UriMedia, W: ExportedWindow>(u: &mut UriSession<T, W>, glue: 
         Ok(()) => {
             TX.seek_to_ns.store(-1, Relaxed);
             glue.seek_in_flight = true;
+            // The PGS overlay repositions when the service clock lands at this
+            // target (its own jump detection is the backstop if they differ).
+            pgs::on_seek((target_ns / 1_000_000) as u64);
         }
         Err(_) => {
             TX.seek_to_ns.store(-1, Relaxed);
@@ -972,52 +1209,188 @@ fn check_sidecar_subtitle_failure<T: UriMedia, W: ExportedWindow>(
 /// The pump is where a live URI session is guaranteed, so it owns the reinstall: when the
 /// session's embedded pick (non-Off, not a sidecar) is not the file the renderer currently
 /// has installed, [`prepare_uri_subtitles`] fetches and installs it exactly as at play
-/// start. `Ok` leaves the play untouched; any `Err` (no carried facts for the pick, an
-/// unsupported/bitmap format, a failed fetch or decode) stops the play into the one
-/// handoff to the feed, whose demuxer draws the track — never a silent subtitle-less
-/// continuation. The installed-stream guard (`sidecar::selected_stream_id`) makes the
-/// check a no-op once the reinstall lands (and throughout a play whose embedded track was
-/// installed before it began); a re-pick of the same row re-prepares, because the pick
-/// deselected the renderer — the same synchronous fetch the play start already pays.
+/// start — for a PGS pick that installs the `player::uri::pgs` overlay source instead of
+/// the text renderer, and the play never stops. A PGS pick's fetch+parse run on a worker
+/// (starting it stops the old source first, so nothing decodes under the new pick while
+/// the new stream is in flight); the pump installs its result when it lands. `Ok` leaves
+/// the play untouched; any `Err`
+/// (no carried facts for the pick, an unsupported/VobSub/DVB format, a failed fetch or
+/// decode) stops the play into the one handoff to the feed, whose demuxer draws the track
+/// — never a silent subtitle-less continuation. The installed-stream guards
+/// (`sidecar::selected_stream_id`, `pgs::is_installed_for`) make the check a no-op once
+/// the reinstall lands (and throughout a play whose embedded track was installed before
+/// it began); a re-pick of the same row re-prepares, because the pick deselected the
+/// renderer — the same fetch the play start already pays (synchronous for text,
+/// on the worker for PGS). Off and sidecar picks simply free the PGS source here.
 fn check_embedded_hot_switch<T: UriMedia, W: ExportedWindow>(
     ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
     glue: &mut UriGlue,
     now_ms: u64,
 ) {
-    check_embedded_hot_switch_with(ps, u, glue, now_ms, |key, codec| {
-        crate::catalog::client_for(crate::route::cur_sid(ps))
-            .and_then(|c| c.sidecar_subtitle(key, codec))
+    // The fetch closure handed to a PGS worker must own its server id (it runs
+    // on the worker thread, long after this frame): capture the Copy handle,
+    // never the session borrowing this frame.
+    let server = crate::route::cur_sid(ps);
+    check_embedded_hot_switch_with(ps, u, glue, now_ms, move |key, codec| {
+        fetch_planned_subtitle(server, key, codec)
     });
 }
 
-/// [`check_embedded_hot_switch`] over an injected fetch — the seam its tests drive (the
-/// production fetch is the catalog client's synchronous subtitle GET, as in
-/// [`prepare_uri_subtitles`]).
-pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>>>(
+/// [`check_embedded_hot_switch`] over an injected fetch — the seam its tests
+/// drive. The fetch must be `Send + 'static`: a PGS pick's fetch runs on a
+/// worker (below), never on this frame thread.
+pub(crate) fn check_embedded_hot_switch_with<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
     ps: &crate::route::PlaybackSession,
     u: &mut UriSession<T, W>,
     glue: &mut UriGlue,
     now_ms: u64,
     fetch: F,
 ) {
+    check_embedded_hot_switch_seamed(ps, u, glue, now_ms, fetch, crate::ff::reset_pgs_decoder);
+}
+
+/// What one poll of the in-flight PGS fetch decided.
+enum PgsPoll {
+    /// Applied or declined this frame: the check is done.
+    Settled,
+    /// Still fetching for the current pick: the check waits (and the pump's
+    /// advance sees no source — the old one was stopped when the fetch began).
+    StillPending,
+    /// No fetch applies to the current pick any more: fall through to the
+    /// ordinary pick handling below.
+    Gone,
+}
+
+/// The one hot-switch decline: log the closed line, stop into the single
+/// handoff. (A PGS fetch failure lands here exactly once — at the poll that
+/// applies its result, never per frame.)
+fn decline_hot_switch<T: UriMedia, W: ExportedWindow>(
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    decline: SubtitleDecline,
+) {
+    super::log(&decline.log_line());
+    glue.handoff_reason = Some(RuntimeReason::SubtitleUnobtainable);
+    u.stop(now_ms);
+}
+
+/// Poll the in-flight PGS fetch once: install its result on THIS (pump)
+/// thread when it has landed for the still-current pick, decline once on
+/// failure, or drop it when the pick has moved on.
+fn poll_pgs_pending<T: UriMedia, W: ExportedWindow>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+) -> PgsPoll {
+    let current = current_pgs_identity(ps);
+    match pgs::poll_pending(current.as_ref()) {
+        pgs::PendingPoll::Installed(count) => {
+            super::log(&format!(
+                "player: TV-player PGS subtitle installed, {count} display sets"
+            ));
+            PgsPoll::Settled
+        }
+        pgs::PendingPoll::Failed => {
+            decline_hot_switch(u, glue, now_ms, SubtitleDecline::FetchFailed);
+            PgsPoll::Settled
+        }
+        pgs::PendingPoll::StillPending => PgsPoll::StillPending,
+        pgs::PendingPoll::None_ => PgsPoll::Gone,
+    }
+}
+
+/// Start the worker fetch+parse for a PGS hot switch. The previous source is
+/// stopped FIRST (this frame): under the new pick's render ordinal the pump
+/// must never decode the old track while the new one is in flight — the
+/// overlay simply pauses (no source) until the install lands. A spawn
+/// failure declines immediately, exactly like a fetch failure.
+fn start_pgs_fetch<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    fetch: F,
+    opener: pgs::DecoderOpener,
+    identity: pgs::SourceIdentity,
+    url: String,
+) {
+    pgs::stop();
+    super::sidecar::deselect();
+    if !pgs::start_pending(fetch, opener, identity, url) {
+        decline_hot_switch(u, glue, now_ms, SubtitleDecline::FetchFailed);
+    }
+}
+
+/// [`check_embedded_hot_switch_with`] over an injected PGS decoder opener too.
+/// A PGS pick never fetches on this frame thread: the worker (HTTP + parse)
+/// runs detached, the pump installs from its result, and a failure declines
+/// once to the one handoff. Text picks keep the synchronous prepare (a text
+/// file is small; its fetch seam and failure semantics are main's, unchanged).
+pub(crate) fn check_embedded_hot_switch_seamed<T: UriMedia, W: ExportedWindow, F: Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static>(
+    ps: &crate::route::PlaybackSession,
+    u: &mut UriSession<T, W>,
+    glue: &mut UriGlue,
+    now_ms: u64,
+    fetch: F,
+    opener: pgs::DecoderOpener,
+) {
     if glue.handoff_reason.is_some() {
         return;
     }
+    if pgs::has_pending() {
+        match poll_pgs_pending(ps, u, glue, now_ms) {
+            PgsPoll::Settled | PgsPoll::StillPending => return,
+            PgsPoll::Gone => {}
+        }
+    }
     let sid = crate::route::cur_sub_sid(ps);
     if sid == 0 || crate::route::subtitle_is_sidecar(ps) {
+        // Off (or a sidecar pick): the PGS overlay must not advance or linger,
+        // and any in-flight fetch for it is cancelled with it.
+        pgs::cancel_pending();
+        pgs::stop();
         return;
     }
     if super::sidecar::selected_stream_id() == Some(sid) {
+        pgs::cancel_pending();
         return;
     }
-    match prepare_uri_subtitles_with(ps, fetch) {
-        Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
-        Err(decline) => {
-            super::log(&decline.log_line());
-            glue.handoff_reason = Some(RuntimeReason::SubtitleUnobtainable);
-            u.stop(now_ms);
+    let Some(identity) = current_pgs_identity(ps) else {
+        // No carried facts for the pick: decline exactly as prepare would,
+        // before any fetch — a guessed codec must never fetch the wrong track.
+        decline_hot_switch(u, glue, now_ms, SubtitleDecline::Unobtainable);
+        return;
+    };
+    if pgs::is_installed_for(&identity) {
+        // The PGS source this pick installed is already the active one: the
+        // guard that keeps the pump from re-fetching the whole `.pgs` stream
+        // on every frame (the bitmap analogue of the sidecar guard above).
+        return;
+    }
+    // Classify the pick first (pure planning, no fetch): a PGS plan goes to
+    // the worker; anything else takes the synchronous prepare below, which
+    // re-plans identically and reproduces its declines.
+    if let Some(stream) = uri_subtitle_stream(ps) {
+        if let Ok(plan) = cues::plan(
+            std::slice::from_ref(&stream),
+            SubtitleSelection::Stream(stream.index),
+        ) {
+            if let CueSource::Bitmap {
+                url,
+                format: BitmapFormat::Pgs,
+            } = plan.source
+            {
+                start_pgs_fetch(u, glue, now_ms, fetch, opener, identity, url);
+                return;
+            }
         }
+    }
+    pgs::cancel_pending();
+    match prepare_uri_subtitles_seamed(ps, fetch, opener) {
+        Ok(()) => super::log("player: TV-player embedded subtitle hot switch installed"),
+        Err(decline) => decline_hot_switch(u, glue, now_ms, decline),
     }
 }
 
@@ -1319,6 +1692,12 @@ pub(crate) fn poll_uri_release<T: UriMedia, W: ExportedWindow>(
 /// Stop a live URI session's reporter and take its thread handle for the scrobble
 /// worker (the feed teardown's ownership shape). Called by engine teardown.
 pub(crate) fn take_reporter(glue: &mut UriGlue) -> Option<std::thread::JoinHandle<()>> {
+    // Every URI teardown (real stop, reload, handoff — `engine::teardown_uri`
+    // calls this unconditionally) frees the PGS overlay here: its in-flight
+    // fetch is cancelled and the raw stream, its decoder context and its
+    // bitmaps never outlive the play.
+    pgs::cancel_pending();
+    pgs::stop();
     if let Some(stop) = glue.report_stop.take() {
         stop.stop();
     }

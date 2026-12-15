@@ -1577,6 +1577,10 @@ impl Shared {
     }
 
     fn reset_session_inner(&self, for_reload: bool) {
+        // The URI lane's PGS overlay source belongs to this session alone:
+        // free it with the rest (its raw stream, decoder and bitmaps) before
+        // anything else resets, on reloads too — a reload re-prepares.
+        crate::player::uri::pgs::stop();
         // This lock is held through the whole reset. A callback that entered before retirement
         // finishes first; one arriving afterwards sees no owner. It can therefore never validate
         // session A and then publish into the zeroed/reused storage of session B.

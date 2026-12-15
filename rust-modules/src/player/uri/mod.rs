@@ -10,6 +10,7 @@
 
 pub mod clock;
 pub mod cues;
+pub mod pgs;
 pub mod preflight;
 pub mod session;
 pub mod tracks;

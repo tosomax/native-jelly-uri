@@ -497,6 +497,19 @@ fn plaintext(
     let extra_ptr = extra_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
 
     let mut hs = nj_net::stream::http_stream_boxed();
+    // A probe's WHOLE-transfer deadline, absolute from this request's start:
+    // the socket timeouts bound one connect/recv each, but only this deadline
+    // (passed to every read below, and to the open's whole connect/send/header
+    // chain) stops a slow-drip server from holding the request forever a byte
+    // at a time. The TLS arm gets the same bound from libcurl's total timeout.
+    let probe_deadline = match body_policy {
+        BodyPolicy::Probe { timeout_s, .. } => Some(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(timeout_s.max(0) as u64))
+                .unwrap_or_else(std::time::Instant::now),
+        ),
+        _ => None,
+    };
     let mut deadline_liveness = matches!(body_policy, BodyPolicy::Deadline { .. }).then(|| {
         std::time::Instant::now()
             .checked_add(nj_net::stream::media_stall_budget())
@@ -504,15 +517,34 @@ fn plaintext(
     });
     let mut response_status = None;
     let opened = match body_policy {
-        BodyPolicy::Probe { timeout_s, .. } => nj_net::stream::http_open_probe(
-            &mut *hs,
-            host_c.as_ptr(),
-            origin.port(),
-            path_c.as_ptr(),
-            extra_ptr,
-            method.as_str(),
-            timeout_s.saturating_mul(1000),
-        ),
+        // The probe opens inside its whole-transfer deadline: the connect
+        // itself keeps the socket layer's own 8 s handshake bound, and the
+        // deadline caps connect+send+headers together (a 45 s probe timeout
+        // no longer means a 45 s connect).
+        BodyPolicy::Probe { .. } => {
+            match nj_net::stream::http_open_until_result(
+                &mut *hs,
+                host_c.as_ptr(),
+                origin.port(),
+                path_c.as_ptr(),
+                extra_ptr,
+                method.as_str(),
+                probe_deadline.expect("probe deadline computed above"),
+                &mut nj_base::checkpoint::NoCheckpoint,
+            ) {
+                Ok(()) => 0,
+                Err(nj_net::stream::HttpOpenError::Status(status)) => {
+                    response_status = Some(status);
+                    -1
+                }
+                Err(
+                    nj_net::stream::HttpOpenError::Deadline
+                    | nj_net::stream::HttpOpenError::Aborted
+                    | nj_net::stream::HttpOpenError::Stopped
+                    | nj_net::stream::HttpOpenError::Transport,
+                ) => return RequestOutcome::Transport(None),
+            }
+        }
         BodyPolicy::Deadline { at } => {
             if std::time::Instant::now() >= at {
                 return RequestOutcome::Deadline;
@@ -591,6 +623,7 @@ fn plaintext(
     // handed back exactly as it is, and only the event log gains a fact.
     let mut recv_err = false;
     let mut overflowed = false;
+    let mut probe_timed_out = false;
     let mut deadline_failure = None;
     if opened == 0 {
         let mut chunk = vec![0u8; 65536];
@@ -629,6 +662,19 @@ fn plaintext(
                         Some(owner),
                     )
                 }
+                BodyPolicy::Probe { .. } => (
+                    // The absolute probe deadline, not the per-recv socket
+                    // timeout: bytes arriving a drip at a time still end at
+                    // `probe_deadline`.
+                    nj_net::stream::http_read_until(
+                        &mut *hs,
+                        chunk.as_mut_ptr(),
+                        want as i32,
+                        probe_deadline,
+                        &mut nj_base::checkpoint::NoCheckpoint,
+                    ),
+                    None,
+                ),
                 _ => (
                     nj_net::stream::http_read(&mut *hs, chunk.as_mut_ptr(), want as i32),
                     None,
@@ -636,6 +682,11 @@ fn plaintext(
             };
             if n < 0 {
                 recv_err = true;
+                if matches!(body_policy, BodyPolicy::Probe { .. })
+                    && n == nj_net::stream::HTTP_READ_DEADLINE
+                {
+                    probe_timed_out = true;
+                }
                 if matches!(body_policy, BodyPolicy::Deadline { .. }) {
                     deadline_failure = Some(if n == nj_net::stream::HTTP_READ_DEADLINE {
                         match read_deadline_owner.unwrap_or(DeadlineOwner::Caller) {
@@ -675,6 +726,23 @@ fn plaintext(
     }
     if overflowed {
         nj_base::eventlog::log("http: response exceeded body limit");
+        return RequestOutcome::Transport(None);
+    }
+    // A bounded probe never hands back a body the transport cannot prove
+    // whole: a recv error or timeout mid-body, a body short of its declared
+    // `Content-Length`, or chunked framing whose terminator never arrived
+    // are transport failures, not short answers. (The TLS arm already fails
+    // these in libcurl; this is the plaintext arm's same contract. A
+    // close-delimited body is whole by `hs_body_incomplete`'s measure at a
+    // clean EOF, and an error STATUS never reaches here — `opened != 0`
+    // keeps the status-carrying empty answer discovery verdicts read.)
+    if matches!(body_policy, BodyPolicy::Probe { .. })
+        && opened == 0
+        && (recv_err
+            || probe_timed_out
+            || nj_net::stream::hs_body_incomplete(&*hs))
+    {
+        nj_base::eventlog::log("http: response body incomplete");
         return RequestOutcome::Transport(None);
     }
     if matches!(body_policy, BodyPolicy::Deadline { .. })
@@ -771,7 +839,10 @@ fn tls(
         }
         BodyPolicy::Probe { max, timeout_s, .. } => (
             nj_net::net::Timeouts {
-                connect_s: timeout_s as _,
+                // The connect keeps the plaintext arm's 8 s handshake bound
+                // even when the whole-transfer timeout is longer (45 s for a
+                // whole-film raw subtitle); the total below is the real bound.
+                connect_s: timeout_s.min(8) as _,
                 total_s: timeout_s as _,
                 total_ms: 0,
                 low_speed_bps: 0,

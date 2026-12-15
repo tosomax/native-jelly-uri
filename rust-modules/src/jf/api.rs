@@ -924,6 +924,106 @@ impl<'a> Jf<'a> {
         let r = self.send(&path, Method::Get, None)?;
         (r.ok() && !r.body.is_empty() && r.body.len() <= crate::catalog::SIDECAR_MAX_BYTES).then_some(r.body)
     }
+
+    /// The whole-fetch ceiling for a raw bitmap stream: generous for a LAN
+    /// serving a whole-film PGS track, finite so a stalled server ends the
+    /// fetch (and the caller declines to the feed) instead of hanging a play.
+    const SUBTITLE_STREAM_RAW_TIMEOUT_S: i32 = 45;
+
+    /// A subtitle stream fetched RAW and BOUNDED: the server path exactly as
+    /// planned, format extension preserved — a `.pgs` key is asked as `.pgs`,
+    /// NEVER rewritten to `.srt` the way [`Self::sidecar_subtitle`] rewrites
+    /// every non-ASS sidecar (the server answers `Stream.srt` for a PGS track
+    /// with an error, and the bitmap bytes are the whole point of this fetch).
+    /// The caller owns the planned key (`uri::cues::plan`'s
+    /// `CueSource::Bitmap` url); `codec` rides the signature for symmetry with
+    /// `sidecar_subtitle` and is deliberately not consulted — the key already
+    /// names the format asked for.
+    ///
+    /// Bounded in the transport, not after it: the GET rides the probe policy
+    /// ([`Client::jf_send_bounded`]) with the dedicated raw cap
+    /// ([`crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES`]) applied DURING the
+    /// read — an over-cap or chunked-over-cap body aborts the transfer instead
+    /// of being buffered whole and refused afterwards — under a finite
+    /// whole-transfer timeout, follows no redirect, and only a `200` with a
+    /// non-empty in-cap body is a fetched stream (any other status, a
+    /// timeout or a transport failure is `None`, i.e. decline to the feed).
+    pub fn subtitle_stream_raw(&self, key: &str, codec: &str) -> Option<Vec<u8>> {
+        self.subtitle_stream_raw_limited(
+            key,
+            codec,
+            crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES,
+            Self::SUBTITLE_STREAM_RAW_TIMEOUT_S,
+        )
+    }
+
+    /// [`Self::subtitle_stream_raw`] under explicit limits — the seam the
+    /// loopback tests drive with a small cap/timeout.
+    fn subtitle_stream_raw_limited(
+        &self,
+        key: &str,
+        codec: &str,
+        max_body: usize,
+        timeout_s: i32,
+    ) -> Option<Vec<u8>> {
+        let _ = codec; // the key's extension is the format; never rewrite it here
+        let path = subtitle_stream_raw_path(key)?;
+        let auth = self.auth_header();
+        let r = self.c.jf_send_bounded(
+            &path,
+            &[crate::http::ACCEPT_JSON, &auth],
+            max_body,
+            timeout_s,
+        )?;
+        (r.status == 200 && raw_body_accepted(&r.body, max_body)).then_some(r.body)
+    }
+}
+
+/// The path a raw subtitle fetch may ask for, and nothing else: exactly
+/// `/Videos/<guid>/<guid>/Subtitles/<digits>/[0/]Stream.pgs` (the `/0/` start
+/// segment is the plan's spelling; the legacy shape without it is the same
+/// endpoint). Guid segments are 32 hex digits with optional dashes. Anything
+/// else — a query or fragment, percent-escapes, CR/LF or other control bytes,
+/// a traversal segment, a bare file URL, a path not ending in `Stream.pgs` —
+/// is refused before any request leaves the client. The stream is fetched from
+/// THIS client's origin only, so the strict grammar costs nothing: every
+/// legitimate key `cues::plan` builds already has this shape.
+fn subtitle_stream_raw_path(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("/Videos/")?;
+    let mut parts = rest.split('/');
+    if !is_guid_segment(parts.next()?) || !is_guid_segment(parts.next()?) {
+        return None;
+    }
+    if parts.next()? != "Subtitles" {
+        return None;
+    }
+    let index = parts.next()?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut tail = parts.next()?;
+    if tail == "0" {
+        tail = parts.next()?;
+    }
+    if tail != "Stream.pgs" || parts.next().is_some() {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// A Jellyfin GUID segment: 32 hex digits, dashes only as the usual grouping.
+fn is_guid_segment(segment: &str) -> bool {
+    let hex = segment.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+    hex == 32
+        && segment.len() <= 36
+        && segment.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// Whether a raw subtitle body is within its cap and non-empty — the predicate
+/// the fetch applies on top of the transport cap (split out so the cap logic is
+/// testable without a server; the transport enforces the same bound in flight).
+fn raw_body_accepted(body: &[u8], max_body: usize) -> bool {
+    !body.is_empty() && body.len() <= max_body
 }
 
 /// A person search hit as the search shelf's tag row.
@@ -1086,6 +1186,342 @@ mod tests {
         assert_eq!(Q::new("/Items").s("searchTerm", "tom & jerry").s("ParentId", "").i("Limit", 5).build(),
             "/Items?searchTerm=tom%20%26%20jerry&Limit=5");
         assert_eq!(Q::new("/x?a=1").b("Recursive", true).build(), "/x?a=1&Recursive=true");
+    }
+
+    #[test]
+    fn raw_subtitle_path_keeps_the_pgs_extension_and_refuses_non_server_paths() {
+        // The measured case: the plan's `.pgs` key rides verbatim — the raw fetch
+        // must never rewrite it to `.srt` the way the text sidecar fetch does.
+        let key = "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs";
+        assert_eq!(subtitle_stream_raw_path(key).as_deref(), Some(key));
+        // The legacy shape without the /0/ start segment is the same endpoint.
+        let legacy = "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/Stream.pgs";
+        assert_eq!(subtitle_stream_raw_path(legacy).as_deref(), Some(legacy));
+        // Dashed GUIDs are the same ids.
+        let dashed = "/Videos/01234567-89ab-cdef-0123-456789abcdef/fedcba98-7654-3210-fedc-ba9876543210/Subtitles/12/0/Stream.pgs";
+        assert_eq!(subtitle_stream_raw_path(dashed).as_deref(), Some(dashed));
+        // Everything outside the exact grammar is refused: non-server paths,
+        // traversal (raw or percent-encoded), query/fragment, CR/LF, and any
+        // path not ending in Stream.pgs.
+        for bad in [
+            "/library/streams/42",
+            "http://elsewhere/Subtitles/4/0/Stream.pgs",
+            "/Videos/x/Subtitles/../../identity/Stream.pgs",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/%2e%2e/0/Stream.pgs",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs?api_key=x",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs#frag",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs\r\nX: y",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.srt",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs/extra",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles//0/Stream.pgs",
+            "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4x/0/Stream.pgs",
+            "/Videos/not-a-guid/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs",
+        ] {
+            assert_eq!(subtitle_stream_raw_path(bad), None, "refused: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn raw_subtitle_cap_is_the_bitmap_cap_not_the_text_cap() {
+        // The accepted predicate honours the caller's bound: a PGS body larger
+        // than the 4 MiB text cap passes under the raw cap; past the bound (and
+        // empty bodies) are refused. The transport enforces the same bound in
+        // flight (loopback tests below); this pins the arithmetic.
+        let over_text_cap = vec![0u8; crate::catalog::SIDECAR_MAX_BYTES + 1];
+        assert!(
+            raw_body_accepted(&over_text_cap, crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES),
+            "a whole-film PGS exceeds the text cap"
+        );
+        assert!(!raw_body_accepted(&[], crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES), "an empty body is no subtitle");
+        let over_raw_cap = vec![0u8; crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES + 1];
+        assert!(
+            !raw_body_accepted(&over_raw_cap, crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES),
+            "past the raw cap refuses"
+        );
+        assert!(
+            crate::catalog::SUBTITLE_STREAM_RAW_MAX_BYTES > crate::catalog::SIDECAR_MAX_BYTES,
+            "the dedicated raw cap must stay above the text cap it replaces for bitmaps"
+        );
+    }
+
+    /// One loopback connection: reads the request head, hands the request line
+    /// and the socket to `respond`, and reports the request line back. The
+    /// server writes are best-effort — a bounded client that aborts mid-body
+    /// (cap/timeout) is exactly the behaviour under test.
+    fn one_shot_raw_server<F>(respond: F) -> (crate::catalog::Origin, std::thread::JoinHandle<String>)
+    where
+        F: FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    {
+        use std::io::{Read, Write};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
+        let handle = std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut req = [0u8; 8192];
+                let n = s.read(&mut req).unwrap_or(0);
+                line = String::from_utf8_lossy(&req[..n]).lines().next().unwrap_or("").to_owned();
+                respond(&mut s);
+                let _ = s.flush();
+            }
+            line
+        });
+        (origin, handle)
+    }
+
+    fn raw_test_client(origin: &crate::catalog::Origin) -> Client {
+        super::super::seat::register(origin);
+        crate::catalog::unregistered_client(origin.clone(), "", "cid")
+    }
+
+    const RAW_KEY: &str = "/Videos/0123456789abcdef0123456789abcdef/fedcba9876543210fedcba9876543210/Subtitles/4/0/Stream.pgs";
+
+    #[test]
+    fn raw_fetch_asks_the_pgs_key_verbatim_over_a_bounded_get() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        let body = b"PG-fake-pgs-bytes".to_vec();
+        let (origin, server) = one_shot_raw_server({
+            let body = body.clone();
+            move |s: &mut std::net::TcpStream| {
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = s.write_all(&body);
+            }
+        });
+        let client = raw_test_client(&origin);
+        let got = client.subtitle_stream_raw(RAW_KEY, "pgs");
+        assert_eq!(got.as_deref(), Some(body.as_slice()), "the stream rides back verbatim");
+        let line = server.join().unwrap();
+        assert!(line.contains("/Stream.pgs"), "asked as .pgs, never rewritten: {line}");
+        assert!(!line.contains("Stream.srt"), "the text rewrite must not happen: {line}");
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_non_200_and_timeout_are_none() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // A server error status declines (the caller falls to the feed).
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom");
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "500 is no subtitle");
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // A partial-content answer is not the whole stream either.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nPG");
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "206 is not the whole track");
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // A server that stalls past the whole-transfer timeout ends the fetch.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nPG");
+        });
+        let client = raw_test_client(&origin);
+        let started = std::time::Instant::now();
+        let j = client.jf().expect("a registered seat");
+        assert_eq!(j.subtitle_stream_raw_limited(RAW_KEY, "pgs", 1024, 1), None, "a stall times out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the fetch gave up at its timeout, not at the server's pace"
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+    }
+
+    /// Two complete display sets as a minimal valid `.sup` prefix/suffix pair
+    /// (PCS+WDS+END each) — only their byte lengths matter to the transport
+    /// tests: a body cut after the first set ends exactly on a set boundary.
+    fn two_pgs_sets() -> Vec<u8> {
+        fn seg(out: &mut Vec<u8>, typ: u8, payload: &[u8]) {
+            out.extend_from_slice(b"PG");
+            out.extend_from_slice(&90_000u32.to_be_bytes());
+            out.extend_from_slice(&90_000u32.to_be_bytes());
+            out.push(typ);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            seg(&mut out, 0x16, &[0u8; 11]);
+            seg(&mut out, 0x17, &[0u8; 10]);
+            seg(&mut out, 0x80, &[]);
+        }
+        out
+    }
+
+    #[test]
+    fn raw_fetch_truncated_bodies_are_none_never_partial_streams() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // Declared length covers both sets; the server sends only the first
+        // complete set and closes. A parser would accept that prefix as a
+        // valid (partial) PGS stream — the TRANSPORT must refuse it, so no
+        // partial track can ever install.
+        let full = two_pgs_sets();
+        let half = full.len() / 2;
+        let (origin, server) = one_shot_raw_server({
+            let part = full[..half].to_vec();
+            move |s: &mut std::net::TcpStream| {
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = s.write_all(&part);
+            }
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(
+            client.subtitle_stream_raw(RAW_KEY, "pgs"),
+            None,
+            "short Content-Length at a clean set boundary is still truncated"
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // Chunked and truncated: valid chunks, then close before the
+        // terminating zero chunk.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n",
+            );
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "unterminated chunked body");
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+
+        // Chunked and complete DOES ride back whole.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            );
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs").as_deref(), Some(b"hello".as_slice()));
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_slow_drip_body_hits_the_total_deadline() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // One byte every 50 ms under a huge declared length: every single recv
+        // is well inside any per-read inactivity timeout, so only the TOTAL
+        // deadline can end this fetch.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n");
+            for _ in 0..200 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        let client = raw_test_client(&origin);
+        let j = client.jf().expect("a registered seat");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            j.subtitle_stream_raw_limited(RAW_KEY, "pgs", 1024, 1),
+            None,
+            "a slow-drip body is refused at the total deadline"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the fetch ended at its deadline ({:?}), not the server's pace",
+            started.elapsed()
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_never_follows_a_redirect_and_carries_the_auth_header() {
+        let _g = nj_base::testlock::serial();
+        use std::io::{Read, Write};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+        let origin = crate::catalog::Origin::http("127.0.0.1", port as i32);
+        let server = std::thread::spawn(move || {
+            let mut head = String::new();
+            let mut accepts = 0usize;
+            // Serve the first request with a redirect, then keep accepting
+            // briefly: a following client would show up as a second accept.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                match srv.accept() {
+                    Ok((mut s, _)) => {
+                        accepts += 1;
+                        if accepts == 1 {
+                            let mut req = [0u8; 8192];
+                            let n = s.read(&mut req).unwrap_or(0);
+                            head = String::from_utf8_lossy(&req[..n]).into_owned();
+                            let _ = s.write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            (head, accepts)
+        });
+        let client = raw_test_client(&origin);
+        assert_eq!(client.subtitle_stream_raw(RAW_KEY, "pgs"), None, "a redirect is no stream");
+        let (head, accepts) = server.join().unwrap();
+        assert_eq!(accepts, 1, "the redirect was not followed: {head:?}");
+        assert!(head.contains("Authorization: MediaBrowser"), "auth rides the header: {head:?}");
+        assert!(head.contains("/Stream.pgs"), "and the .pgs path verbatim: {head:?}");
+        super::super::seat::forget(&origin);
+    }
+
+    #[test]
+    fn raw_fetch_cap_aborts_the_body_in_flight() {
+        let _g = nj_base::testlock::serial();
+        use std::io::Write;
+        // Content-Length far past the test cap: the bounded transport stops at
+        // the cap instead of buffering the whole body for a post-hoc refusal.
+        let (origin, server) = one_shot_raw_server(|s: &mut std::net::TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n");
+            let chunk = [b'x'; 4096];
+            for _ in 0..25 {
+                if s.write_all(&chunk).is_err() {
+                    break; // the client aborted at its cap — the expected ending
+                }
+            }
+        });
+        let client = raw_test_client(&origin);
+        let j = client.jf().expect("a registered seat");
+        assert_eq!(
+            j.subtitle_stream_raw_limited(RAW_KEY, "pgs", 1024, 10),
+            None,
+            "an over-cap body is refused in flight, never returned"
+        );
+        let _ = server.join();
+        super::super::seat::forget(&origin);
     }
 
     #[test]

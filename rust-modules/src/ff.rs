@@ -446,11 +446,13 @@ nj_base::dynlib! {
     fn av_packet_alloc() -> *mut AVPacket;
     fn av_packet_free(pkt: *mut *mut AVPacket);
     fn av_packet_unref(pkt: *mut AVPacket);
+    fn av_new_packet(pkt: *mut AVPacket, size: c_int) -> c_int;
     fn avcodec_get_name(id: c_int) -> *const c_char;
     fn av_bsf_get_by_name(name: *const c_char) -> *const AVBitStreamFilter;
     // Image-subtitle software decode (PGS/VobSub/DVB → paletted bitmap). The classic 3.x
     // API: decode_subtitle2 fills an AVSubtitle the caller must avsubtitle_free.
     fn avcodec_find_decoder(id: c_int) -> *const AVCodec;
+    fn avcodec_find_decoder_by_name(name: *const c_char) -> *const AVCodec;
     fn avcodec_alloc_context3(codec: *const AVCodec) -> *mut AVCodecContext;
     fn avcodec_parameters_to_context(ctx: *mut AVCodecContext, par: *const AVCodecParameters) -> c_int;
     fn avcodec_open2(ctx: *mut AVCodecContext, codec: *const AVCodec, opts: *mut *mut AVDictionary) -> c_int;
@@ -1517,12 +1519,26 @@ unsafe fn decode_bitmap_cue(
     track: c_int,
     st: *mut AVStream,
 ) {
+    let pts = pts_ns(pkt, st);
+    decode_bitmap_cue_pts(dec, pkt, track, pts);
+}
+
+/// [`decode_bitmap_cue`] with the display time handed in directly instead of read
+/// off the packet+stream: the URI lane's PGS overlay (`player::uri::pgs`) has no
+/// AVStream — its display-set times come from the `.pgs` stream's own 90 kHz
+/// segment timestamps — so the instant is a parameter here and the decode/copy/
+/// push body below is shared verbatim with the feed demux path, never duplicated.
+unsafe fn decode_bitmap_cue_pts(
+    dec: *mut AVCodecContext,
+    pkt: *mut AVPacket,
+    track: c_int,
+    pts: i64,
+) {
     let mut sub: AVSubtitle = std::mem::zeroed();
     let mut got: c_int = 0;
     if avcodec_decode_subtitle2(dec, &mut sub, &mut got, pkt) < 0 || got == 0 {
         return;
     }
-    let pts = pts_ns(pkt, st);
     if sub.num_rects == 0 {
         crate::player::close_subtitle_bitmap(track, pts);
         avsubtitle_free(&mut sub);
@@ -1561,6 +1577,138 @@ unsafe fn decode_bitmap_cue(
         }
     }
     avsubtitle_free(&mut sub);
+}
+
+thread_local! {
+    // The URI lane's PGS decoder context (null until first use/reset): opened ONCE
+    // per PGS source by `reset_pgs_decoder` and reused for every display set of
+    // that source, freed by `close_pgs_decoder` / the next reset. Thread-local
+    // because the only callers are the main-thread URI pump and the main-thread
+    // prepare/hot-switch installs — a context is never shared across threads, and
+    // pgssubdec carries per-stream state (palette/canvas) that must not leak from
+    // one subtitle source into the next.
+    static PGS_DECODER: std::cell::RefCell<*mut AVCodecContext> =
+        std::cell::RefCell::new(std::ptr::null_mut());
+}
+
+/// Open the PGS (pgssubdec) context for the URI overlay. By decoder NAME
+/// (`"pgssub"`, registered for `AV_CODEC_ID_HDMV_PGS_SUBTITLE`): the numeric codec
+/// id shifts between FFmpeg majors, and this lane has no `AVCodecParameters` for a
+/// Jellyfin-extracted `.pgs` stream to read an id from — the name is the stable
+/// handle. No extradata is needed: pgssubdec takes palette/canvas from the
+/// in-band PDS/PCS segments of each display set. Library-allocated; freed with
+/// `avcodec_free_context`. ABI-gated by the callers.
+unsafe fn open_pgs_decoder() -> *mut AVCodecContext {
+    let codec = avcodec_find_decoder_by_name(c"pgssub".as_ptr());
+    if codec.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ctx = avcodec_alloc_context3(codec);
+    if ctx.is_null() {
+        return std::ptr::null_mut();
+    }
+    if avcodec_open2(ctx, codec, std::ptr::null_mut()) < 0 {
+        let mut c = ctx;
+        avcodec_free_context(&mut c);
+        return std::ptr::null_mut();
+    }
+    ctx
+}
+
+/// Free the URI lane's PGS decoder context, if any. Safe no-op when the bundled
+/// FFmpeg never loaded (host builds/tests): nothing here may touch a dynlib
+/// symbol before [`abi_ok`] says the whole table resolved.
+unsafe fn free_pgs_decoder() {
+    PGS_DECODER.with(|cell| {
+        let mut dec = *cell.borrow();
+        if !dec.is_null() {
+            avcodec_free_context(&mut dec);
+            *cell.borrow_mut() = std::ptr::null_mut();
+        }
+    });
+}
+
+/// (Re)open the URI lane's PGS decoder: frees the previous source's context and
+/// opens a fresh one, called when a PGS source is installed. Returns whether a
+/// decoder is actually open afterwards — the installation gate: a source must
+/// DECLINE (feed draws the track) rather than install into an overlay that can
+/// never decode. One log line on failure (once per source, never per cue).
+pub(crate) fn reset_pgs_decoder() -> bool {
+    if !abi_ok() {
+        return false;
+    }
+    unsafe {
+        free_pgs_decoder();
+        let dec = open_pgs_decoder();
+        PGS_DECODER.with(|cell| *cell.borrow_mut() = dec);
+        if dec.is_null() {
+            crate::player::log("ff: PGS subtitle decoder unavailable");
+            false
+        } else {
+            true
+        }
+    }
+}
+
+
+/// Close the URI lane's PGS decoder (source stopped / track switched / teardown).
+pub(crate) fn close_pgs_decoder() {
+    if !abi_ok() {
+        return;
+    }
+    unsafe {
+        free_pgs_decoder();
+    }
+}
+
+/// Decode ONE PGS display set for the URI overlay and push it to the bitmap store
+/// under `track` (the render ordinal `player::desired_sub_idx` reads) at
+/// `pts_ns`. `data` is one display set in the packet form pgssubdec consumes —
+/// its segments as `type + size + payload` with the `.pgs` `PG`+PTS+DTS headers
+/// stripped (the same bytes a Matroska packet carries; `player::uri::pgs`
+/// produces them). A CLEAR set (`num_rects == 0` out of the decoder) closes the
+/// open cue at `pts_ns`, exactly as on the feed. No-op when FFmpeg is unavailable
+/// (host/tests) or the decoder could not be opened — the overlay simply has no
+/// cue, never a guessed one.
+pub(crate) fn decode_pgs_display_set(data: &[u8], pts_ns: i64, track: c_int) {
+    if !abi_ok() || data.is_empty() {
+        return;
+    }
+    let Ok(size) = c_int::try_from(data.len()) else {
+        return;
+    };
+    unsafe {
+        let dec = PGS_DECODER.with(|cell| {
+            let mut dec = *cell.borrow();
+            if dec.is_null() {
+                dec = open_pgs_decoder();
+                *cell.borrow_mut() = dec;
+            }
+            dec
+        });
+        if dec.is_null() {
+            return;
+        }
+        let pkt = av_packet_alloc();
+        if pkt.is_null() {
+            return;
+        }
+        if av_new_packet(pkt, size) < 0 || (*pkt).data.is_null() {
+            let mut p = pkt;
+            av_packet_free(&mut p);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), (*pkt).data, data.len());
+        // Informational (the display time is handed to the decode core directly):
+        // the `.pgs` stream's 90 kHz ticks for this instant, so any tool reading
+        // the packet sees the same time the caller asserted.
+        let ticks = pts_ns.saturating_mul(90_000) / 1_000_000_000;
+        (*pkt).pts = ticks;
+        (*pkt).dts = ticks;
+        decode_bitmap_cue_pts(dec, pkt, track, pts_ns);
+        let mut p = pkt;
+        av_packet_free(&mut p);
+    }
 }
 
 static REGISTER: Once = Once::new();

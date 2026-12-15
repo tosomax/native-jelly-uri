@@ -32,6 +32,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 type Log = Rc<RefCell<Vec<String>>>;
 
@@ -169,6 +171,10 @@ fn reset_shared() {
     SHARED.reset_session();
     TX.reset();
     SHARED.desired_audio_idx.store(-1, Relaxed);
+    // The PGS overlay is process-global like the sidecar: no test may inherit
+    // a previous test's source (or its render ordinal).
+    super::uri::pgs::stop();
+    SHARED.desired_sub_idx.store(-1, Relaxed);
     // Process-global route/quarantine state a panicked or failed test could
     // strand: a claim left `Prepared`/`Applying` or a sealed URI quarantine
     // would otherwise leak into every later case in this binary and fail
@@ -733,6 +739,110 @@ fn recording_fetch(
     }
 }
 
+/// A minimal valid `.pgs` stream: display sets at 1 s, 2 s and 3 s (90 kHz
+/// ticks), each a PCS segment closed by END — the bytes the injected fetch
+/// hands the preparer in place of Jellyfin's whole-film PGS track.
+fn synthetic_pgs() -> Vec<u8> {
+    fn seg(out: &mut Vec<u8>, pts_tick: u32, typ: u8, payload: &[u8]) {
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts_tick.to_be_bytes());
+        out.extend_from_slice(&pts_tick.to_be_bytes());
+        out.push(typ);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    // Realistic payloads (mirroring make_fixtures' pgs_build): PCS carries
+    // canvas/composition state/object count, WDS one window, PDS palette
+    // entries, ODS a solid object. A cue is epoch-start (state 0x80, one
+    // object); a CLEAR is normal state with zero objects.
+    fn pcs(state: u8, num_objects: u8) -> Vec<u8> {
+        let mut p = vec![0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, state, 0, 0, num_objects];
+        for i in 0..num_objects {
+            p.extend_from_slice(&[0, i, 0, 0, 0x02, 0x58, 0x01, 0x68]);
+        }
+        p
+    }
+    fn cue_set(out: &mut Vec<u8>, pts_tick: u32) {
+        seg(out, pts_tick, 0x16, &pcs(0x80, 1)); // PCS, epoch start, 1 object
+        seg(out, pts_tick, 0x17, &[1, 0, 0x02, 0x58, 0x01, 0x68, 0, 100, 0, 50]); // WDS
+        seg(out, pts_tick, 0x14, &[0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255]); // PDS
+        let mut ods_body = vec![0, 100, 0, 50];
+        for _ in 0..50 {
+            ods_body.extend_from_slice(&[0x00, 0xC0, 100, 0x01, 0x00, 0x00]);
+        }
+        let mut ods = vec![0, 0, 0, 0xC0];
+        ods.extend_from_slice(&(ods_body.len() as u32).to_be_bytes()[1..]);
+        ods.extend_from_slice(&ods_body);
+        seg(out, pts_tick, 0x15, &ods); // ODS
+        seg(out, pts_tick, 0x80, &[]); // END
+    }
+    fn clear_set(out: &mut Vec<u8>, pts_tick: u32) {
+        seg(out, pts_tick, 0x16, &pcs(0x00, 0)); // PCS, normal state, 0 objects
+        seg(out, pts_tick, 0x17, &[1, 0, 0x02, 0x58, 0x01, 0x68, 0, 100, 0, 50]); // WDS
+        seg(out, pts_tick, 0x80, &[]); // END
+    }
+    let mut out = Vec::new();
+    cue_set(&mut out, 1 * 90_000);
+    clear_set(&mut out, 2 * 90_000);
+    cue_set(&mut out, 3 * 90_000);
+    out
+}
+
+/// The identity `prepare_uri_subtitles` builds for an `embedded_sub_session`
+/// pick (server unset in these fixtures, item/source GUIDs as built there).
+fn pgs_id(index: i64, sid: i64) -> super::uri::pgs::SourceIdentity {
+    super::uri::pgs::SourceIdentity {
+        server: crate::catalog::ServerId::UNSET,
+        item: SUB_ITEM.into(),
+        media_source: SUB_SOURCE.into(),
+        stream_index: index,
+        sid,
+    }
+}
+
+/// The `Send` twin of [`recording_fetch`] for the seams that must outlive the
+/// frame (a PGS hot-switch fetch runs on its worker thread).
+fn recording_fetch_arc(
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    body: Option<Vec<u8>>,
+) -> impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static {
+    move |key: &str, codec: &str| {
+        calls.lock().unwrap().push((key.to_string(), codec.to_string()));
+        body.clone()
+    }
+}
+
+/// Drop guard for PGS tests: the overlay source, the render ordinal and the
+/// sidecar selection never leak into the next test, even on a panic halfway.
+struct PgsGuard;
+impl Drop for PgsGuard {
+    fn drop(&mut self) {
+        super::uri::pgs::stop();
+        crate::player::request_subtitle(-1);
+        super::sidecar::reset();
+    }
+}
+
+/// Pump (briefly, on a 1 ms cadence) until the PGS worker's result installs.
+/// The worker runs on its own thread; installation is the pump's job, so a
+/// bounded number of frames is the honest wait.
+fn pump_until_pgs_installed(
+    ps: &mut crate::route::PlaybackSession,
+    session: &mut TestSession,
+    glue: &mut UriGlue,
+    identity: &super::uri::pgs::SourceIdentity,
+    from_now: u64,
+) -> bool {
+    for step in 0..300_u64 {
+        pump(ps, session, glue, from_now + step);
+        if super::uri::pgs::is_installed_for(identity) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
 fn installed_sidecar_script() -> String {
     let source = super::sidecar::ass_source(false).expect("subtitle installed with the renderer");
     match &source.content {
@@ -1083,22 +1193,92 @@ fn subtitle_item_id_dashed_upper_guid_and_unminted_decimal_decline() {
     }
 }
 
-/// A bitmap track is planned by `cues::plan` but deliberately not carried by this
-/// lane today: it declines with its dedicated reason, without fetching, and the
-/// feed's demuxer-decoded bitmap path draws it instead.
+/// PGS is carried by this lane now: the plan's raw `Stream.pgs` key is fetched
+/// (never rewritten to `.srt`), parsed and installed as the overlay source —
+/// no decline, no handoff, nothing installed with the text renderer. A failed
+/// fetch declines exactly like a text track, installing nothing.
 #[test]
-fn unsupported_bitmap_subtitle_still_declines() {
+fn pgs_bitmap_subtitle_is_carried_by_the_uri_lane() {
     let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
     reset_shared();
     super::sidecar::reset();
+    super::uri::pgs::stop();
+    // embedded_sub_session(5, "pgs"): sid 6, stream index 5.
     let ps = embedded_sub_session(5, "pgs");
+
     let calls = Rc::new(RefCell::new(Vec::new()));
     let prepared = super::uri_route::prepare_uri_subtitles_with(
         &ps,
-        recording_fetch(calls.clone(), Some(b"not fetched".to_vec())),
+        recording_fetch(calls.clone(), None),
     );
-    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::BitmapUnsupported));
-    assert!(calls.borrow().is_empty(), "a bitmap track is never fetched for a play that declines");
+    assert_eq!(
+        prepared,
+        Err(super::uri_route::SubtitleDecline::FetchFailed),
+        "a PGS fetch that fails declines, like every other track"
+    );
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())],
+        "the planned .pgs key is asked verbatim, never rewritten to .srt"
+    );
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "nothing installed on failure");
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_seamed(
+        &ps,
+        recording_fetch(calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert_eq!(prepared, Ok(()), "a fetched PGS track is carried on the TV-player lane");
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/5/0/Stream.pgs"), "pgs".to_string())]
+    );
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "the overlay source is installed for the pick");
+    assert!(!super::sidecar::selected(), "no text renderer selection shadows the bitmap source");
+
+    // The pump's step hands every due set to the decoder hook exactly once.
+    // On the host the hook is ABI-gated off (no libavcodec bound), so the
+    // count and the cursor are the lane's half of the contract here; the
+    // C decode + rendering are exercised only on device.
+    crate::player::request_subtitle(0);
+    assert_eq!(super::uri::pgs::advance(0), 3, "the 1s/2s/3s sets are due at playhead 0");
+    assert_eq!(super::uri::pgs::advance(0), 0, "and are not handed over twice");
+    crate::player::request_subtitle(-1);
+    assert_eq!(super::uri::pgs::advance(0), 0, "Off decodes nothing");
+
+    assert!(super::uri::pgs::stop());
+    super::sidecar::reset();
+}
+
+/// The bitmap formats this lane still cannot draw (VobSub/DVB) keep declining
+/// with the dedicated reason, without fetching — the feed's demuxer-decoded
+/// bitmap path draws them instead.
+#[test]
+fn vobsub_and_dvb_bitmap_subtitles_still_decline() {
+    let _serial = nj_base::testlock::serial();
+    reset_shared();
+    super::sidecar::reset();
+    super::uri::pgs::stop();
+    for (index, codec) in [(5_i64, "dvdsub"), (6, "dvbsub")] {
+        let ps = embedded_sub_session(index, codec);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let prepared = super::uri_route::prepare_uri_subtitles_with(
+            &ps,
+            recording_fetch(calls.clone(), Some(synthetic_pgs())),
+        );
+        assert_eq!(
+            prepared,
+            Err(super::uri_route::SubtitleDecline::BitmapUnsupported),
+            "{codec} still declines"
+        );
+        assert!(calls.borrow().is_empty(), "a {codec} track is never fetched for a play that declines");
+        assert!(
+            !super::uri::pgs::is_installed_for(&pgs_id(index, index + 1)),
+            "no overlay source installed for {codec}"
+        );
+    }
     assert!(!super::sidecar::selected(), "nothing installed beside the feed's own track");
     assert!(
         super::uri_route::SubtitleDecline::BitmapUnsupported
@@ -1106,6 +1286,7 @@ fn unsupported_bitmap_subtitle_still_declines() {
             .contains("subtitle-unobtainable"),
         "the dedicated decline still rides the closed runtime vocabulary"
     );
+    super::sidecar::reset();
 }
 
 /// A sidecar whose fetch has not failed keeps its existing behaviour exactly:
@@ -2955,17 +3136,17 @@ fn embedded_hot_switch_installs_again_on_a_live_uri_play() {
     let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
     hot_switch_to_embedded_b(&mut ps, true);
 
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo hot switch\n";
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
         &mut glue,
         100,
-        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+        recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
     assert_eq!(
-        calls.borrow().as_slice(),
+        calls.lock().unwrap().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
         "B fetched by its own planned server key"
     );
@@ -2998,17 +3179,17 @@ fn embedded_hot_switch_with_decimal_rating_key_fetches_the_guid_endpoint() {
     assert_eq!(crate::route::cur_rk(&ps), rk, "premise: the decimal key is installed");
     hot_switch_to_embedded_b(&mut ps, true);
 
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo decimal rk\n";
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
         &mut glue,
         100,
-        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+        recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
     assert_eq!(
-        calls.borrow().as_slice(),
+        calls.lock().unwrap().as_slice(),
         &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.srt"), "srt".to_string())],
         "the hot-switch fetch rides the URL GUID, never the decimal cur_rk"
     );
@@ -3030,15 +3211,15 @@ fn embedded_hot_switch_failure_hands_off() {
     let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
     hot_switch_to_embedded_b(&mut ps, true);
 
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
         &mut glue,
         100,
-        recording_fetch(calls.clone(), None),
+        recording_fetch_arc(calls.clone(), None),
     );
-    assert_eq!(calls.borrow().len(), 1, "B's planned key was attempted exactly once");
+    assert_eq!(calls.lock().unwrap().len(), 1, "B's planned key was attempted exactly once");
     assert_eq!(super::sidecar::selected_stream_id(), None, "no partial install survives");
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     match outcome {
@@ -3061,16 +3242,16 @@ fn embedded_hot_switch_failure_hands_off() {
     super::sidecar::reset();
     let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
     hot_switch_to_embedded_b(&mut ps, false);
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let b_srt = b"1\n00:00:01,000 --> 00:00:03,000\nBravo hot switch\n";
     super::uri_route::check_embedded_hot_switch_with(
         &ps,
         &mut session,
         &mut glue,
         100,
-        recording_fetch(calls.clone(), Some(b_srt.to_vec())),
+        recording_fetch_arc(calls.clone(), Some(b_srt.to_vec())),
     );
-    assert!(calls.borrow().is_empty(), "no facts, no fetch: nothing is guessed");
+    assert!(calls.lock().unwrap().is_empty(), "no facts, no fetch: nothing is guessed");
     let outcome = pump(&mut ps, &mut session, &mut glue, 101);
     assert!(
         matches!(outcome, UriPumpOutcome::HandedOff { reason: RuntimeReason::SubtitleUnobtainable, .. }),
@@ -3078,6 +3259,543 @@ fn embedded_hot_switch_failure_hands_off() {
     );
     super::sidecar::reset();
 }
+
+/// The PGS hot switch: an embedded PGS pick made mid-play on a live URI play
+/// installs the overlay source in place — the play never stops (no `unload`,
+/// no handoff), so Dolby Vision + DTS:X survive the pick. The fetch+parse run
+/// on a worker: the starting frame installs nothing and blocks on nothing;
+/// a later pump frame installs the worker's result (decoder included).
+#[test]
+fn embedded_pgs_hot_switch_installs_without_stopping_the_play() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    // Pick embedded B (sid 5, stream index 4) as a PGS track: the commit drops
+    // A's facts and sets the render ordinal, the pick's own facts ride back in.
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    assert_eq!(crate::player::desired_sub_idx(), 1, "premise: the render ordinal is set");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(
+        !super::uri::pgs::is_installed_for(&pgs_id(4, 5)),
+        "the starting frame blocks on nothing and installs nothing itself"
+    );
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was sent for a PGS hot switch"
+    );
+    assert!(
+        pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 5), 101),
+        "the worker result installs on a later pump frame"
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[(format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.pgs"), "pgs".to_string())],
+        "B fetched once, by its own planned raw .pgs key, on the worker"
+    );
+    assert_eq!(super::sidecar::selected_stream_id(), None, "no text source shadows B");
+    assert_eq!(session.state(), SessionState::Playing);
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    // And the production pump agrees the install stands: no re-fetch (the
+    // production fetch would decline here and hand off), play stays live.
+    let outcome = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "the pump leaves the PGS play alone");
+    assert_eq!(calls.lock().unwrap().len(), 1, "the .pgs stream was fetched exactly once");
+}
+
+/// PGS→PGS: starting the new track's fetch stops the OLD source on that very
+/// frame — under the new pick's render ordinal the pump must never decode the
+/// old track while the new one is in flight — and the new source installs
+/// when its worker lands, still without stopping the play.
+#[test]
+fn pgs_to_pgs_hot_switch_stops_the_old_source_first() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 5), 101));
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "premise: B installed");
+
+    // Pick PGS track C (sid 7, stream index 6, render ordinal 2).
+    crate::route::commit_subtitle_selection(&mut ps, 2, 7, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 7, 6, "pgs");
+    super::sidecar::deselect();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        200,
+        recording_fetch_arc(calls.clone(), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(
+        !super::uri::pgs::is_installed_for(&pgs_id(4, 5)),
+        "the old source stopped on the pick frame, before any advance under the new ordinal"
+    );
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(6, 7)), "C installs only from its worker result");
+    assert_eq!(super::uri::pgs::advance(5_000_000_000), 0, "nothing decodes while C is in flight");
+    assert!(pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(6, 7), 201));
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "B stays gone");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[
+            (format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/4/0/Stream.pgs"), "pgs".to_string()),
+            (format!("/Videos/{SUB_ITEM}/{SUB_SOURCE}/Subtitles/6/0/Stream.pgs"), "pgs".to_string()),
+        ],
+        "each PGS pick fetched its own stream exactly once"
+    );
+}
+
+/// PGS→text with a FAILING text fetch: the prepare that fails stops the PGS
+/// source on that same path (no frame decodes PGS under the new ordinal),
+/// and the play hands off once, as any hot-switch failure does.
+#[test]
+fn pgs_to_text_fetch_failure_stops_the_source_immediately() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let installed_ps = embedded_sub_session(5, "pgs"); // sid 6
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_seamed(
+            &installed_ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: PGS installed");
+
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "srt");
+    super::sidecar::deselect();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(calls.clone(), None),
+        || true,
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1, "the text track was attempted once");
+    assert!(
+        !super::uri::pgs::is_installed_for(&pgs_id(5, 6)),
+        "the failed prepare freed the PGS source on its own error path"
+    );
+    assert_eq!(
+        super::uri::pgs::advance(5_000_000_000),
+        0,
+        "no PGS cue can decode under the new pick's ordinal"
+    );
+    let outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    match outcome {
+        UriPumpOutcome::HandedOff { reason, .. } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+        }
+        _ => panic!("the failed hot switch hands off exactly once"),
+    }
+    let again = pump(&mut ps, &mut session, &mut glue, 102);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+}
+
+/// No PGS decoder, no install: with the opener failing, the pre-play prepare
+/// declines `FetchFailed` (feed draws the track) and a mid-play PGS pick's
+/// worker result declines into the one handoff — never a silently empty
+/// overlay logged as "installed".
+#[test]
+fn decoder_unavailable_declines_prepare_and_hot_switch() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let ps = embedded_sub_session(5, "pgs");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let prepared = super::uri_route::prepare_uri_subtitles_seamed(
+        &ps,
+        recording_fetch_arc(calls.clone(), Some(synthetic_pgs())),
+        || false,
+    );
+    assert_eq!(prepared, Err(super::uri_route::SubtitleDecline::FetchFailed));
+    assert_eq!(calls.lock().unwrap().len(), 1, "the stream was fetched before the gate");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "nothing installed without a decoder");
+
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(synthetic_pgs())),
+        || false,
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 101);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 102 + step);
+    }
+    match outcome {
+        UriPumpOutcome::HandedOff { reason, .. } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+        }
+        _ => panic!("a decoder-less PGS pick hands off, once"),
+    }
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "still nothing installed");
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+}
+
+/// A sidecar pick replaced by a PGS pick installs in place the same way (the
+/// sidecar selection is dropped by the pick path; the worker result installs
+/// on a later pump frame, no stop sent).
+#[test]
+fn sidecar_to_pgs_hot_switch_installs_in_place() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::commit_subtitle_selection(&mut ps, -1, 9, false);
+    super::sidecar::select_without_fetch_for_test(9);
+    assert!(crate::route::subtitle_is_sidecar(&ps), "premise: a sidecar is picked");
+    // The PGS pick: commit (embedded), facts ride in, sidecar deselected.
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(synthetic_pgs())),
+        || true,
+    );
+    assert!(pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(4, 5), 101));
+    assert_eq!(super::sidecar::selected_stream_id(), None, "the sidecar selection is gone");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+    assert!(
+        !session.client_mut().transport().sent.iter().any(|(_, m, _)| m == "unload"),
+        "no stop was ever sent"
+    );
+}
+
+/// Lifecycle holes, closed: a URI start that fails AFTER prepare installed
+/// the PGS source frees it; `reset_subtitle` and `reset_session` free it; and
+/// the installed-for guard is the full identity — another item reusing the
+/// sid is not the installed track.
+#[test]
+fn failed_start_and_session_resets_stop_the_pgs_source() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let install = |ps: &crate::route::PlaybackSession| {
+        assert_eq!(
+            super::uri_route::prepare_uri_subtitles_seamed(
+                ps,
+                recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+                || true,
+            ),
+            Ok(())
+        );
+        assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: installed");
+    };
+
+    let ps = embedded_sub_session(5, "pgs");
+    install(&ps);
+    let other_item = super::uri::pgs::SourceIdentity {
+        item: "ffffffffffffffffffffffffffffffff".into(),
+        ..pgs_id(5, 6)
+    };
+    assert!(
+        !super::uri::pgs::is_installed_for(&other_item),
+        "a new item reusing the sid is not the installed source"
+    );
+
+    // start_uri_inner fails (no URL on this session): the source frees.
+    let mut pa = PlayerAdapter::new(mt());
+    let ticket = crate::route::begin_route_start().expect("mint a start transaction");
+    assert!(crate::route::prepare_route_start(ticket));
+    let mut bare = crate::route::PlaybackSession::default();
+    let started = super::uri_route::start_uri_inner(&mut bare, &mut pa, ticket);
+    assert!(started.is_err(), "no URL: the start refuses");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "the failed start freed the source");
+
+    install(&ps);
+    super::reset_subtitle();
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "reset_subtitle freed the source");
+
+    install(&ps);
+    SHARED.reset_session();
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "reset_session freed the source");
+}
+
+/// Off frees the PGS source (through the pump's hot-switch check, the path a
+/// live Off pick takes), and URI teardown frees it too (`take_reporter` is
+/// the unconditional teardown call): the 27 MB raw stream and its decoder
+/// never outlive the pick or the play.
+#[test]
+fn pgs_source_stops_on_off_and_on_teardown() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    super::uri::pgs::stop();
+    let ps = embedded_sub_session(5, "pgs"); // sid 6
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_seamed(
+            &ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: installed before play");
+
+    // Off mid-play: commit the Off pick, then one pump frame.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    assert_eq!(crate::route::cur_sub_sid(&ps), 0, "premise: the pick is Off");
+    let outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "Off never disturbs the play");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "Off freed the overlay source");
+
+    // Teardown: reinstall, then the teardown's reporter take frees it.
+    let ps = embedded_sub_session(5, "pgs");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_seamed(
+            &ps,
+            recording_fetch(Rc::new(RefCell::new(Vec::new())), Some(synthetic_pgs())),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "premise: reinstalled");
+    let mut glue = UriGlue::default();
+    let _ = super::uri_route::take_reporter(&mut glue);
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "teardown freed the overlay source");
+    super::sidecar::reset();
+}
+
+
+/// A fetch that parks until released (bounded by its own 10 s failsafe so a
+/// broken test can never hang the suite), recording its key on entry.
+fn gated_fetch(
+    release: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    body: Vec<u8>,
+) -> impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static {
+    move |key: &str, codec: &str| {
+        calls.lock().unwrap().push((key.to_string(), codec.to_string()));
+        let start = std::time::Instant::now();
+        while !release.load(Relaxed) && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Some(body.clone())
+    }
+}
+
+/// Pre-play PGS is async like the hot switch: prepare returns with the fetch
+/// in flight (no frame-thread wait on a whole-film download), the pump
+/// installs when the worker lands — and an Off during the flight cancels it
+/// so the late result can never install.
+#[test]
+fn preplay_pgs_fetch_installs_from_the_worker_and_off_cancels_it() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 6, 5, "pgs");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(calls.clone(), Some(synthetic_pgs())),
+            || true,
+        ),
+        Ok(()),
+        "pre-play starts the worker and returns without waiting on it"
+    );
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "nothing installs on the prepare frame");
+    assert!(super::uri::pgs::has_pending(), "the fetch is in flight");
+    assert!(pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(5, 6), 100));
+    assert_eq!(calls.lock().unwrap().len(), 1, "the stream was fetched exactly once");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+
+    // Off during the flight: the result is discarded, never installed.
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 6, 5, "pgs");
+    let release = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            gated_fetch(release.clone(), Arc::new(Mutex::new(Vec::new())), synthetic_pgs()),
+            || true,
+        ),
+        Ok(())
+    );
+    assert!(super::uri::pgs::has_pending(), "premise: the gated fetch is in flight");
+    crate::route::commit_subtitle_selection(&mut ps, -1, 0, true);
+    let outcome = pump(&mut ps, &mut session, &mut glue, 200);
+    assert!(matches!(outcome, UriPumpOutcome::Live), "Off during the flight keeps the play");
+    assert!(!super::uri::pgs::has_pending(), "Off cancelled the flight");
+    release.store(true, Relaxed);
+    for now in 201..215_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)), "the late result never installs");
+    assert_eq!(session.state(), SessionState::Playing);
+}
+
+/// A failing pre-play PGS worker declines into the one handoff from the pump
+/// (the async counterpart of the synchronous prepare decline).
+#[test]
+fn preplay_pgs_fetch_failure_hands_off_once() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = playing_session(90_000_000_000);
+    crate::route::set_url(
+        &mut ps,
+        &format!("http://tv.local:8096/Videos/{SUB_ITEM}/stream.mkv?static=true&MediaSourceId={SUB_SOURCE}"),
+    );
+    crate::route::set_carried_subtitle_for_test(&mut ps, 6, 5, "pgs");
+    assert_eq!(
+        super::uri_route::prepare_uri_subtitles_async(
+            &ps,
+            recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), None),
+            || true,
+        ),
+        Ok(()),
+        "the failure surfaces from the worker, not at prepare"
+    );
+    let mut outcome = pump(&mut ps, &mut session, &mut glue, 100);
+    for step in 0..300_u64 {
+        if matches!(outcome, UriPumpOutcome::HandedOff { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        outcome = pump(&mut ps, &mut session, &mut glue, 101 + step);
+    }
+    match outcome {
+        UriPumpOutcome::HandedOff { reason, .. } => {
+            assert_eq!(reason, RuntimeReason::SubtitleUnobtainable);
+        }
+        _ => panic!("a failed pre-play PGS fetch hands off, once"),
+    }
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(5, 6)));
+    let again = pump(&mut ps, &mut session, &mut glue, 500);
+    assert!(matches!(again, UriPumpOutcome::Ended), "the handoff fired exactly once");
+}
+
+/// A newer PGS pick supersedes a gated worker still in flight: only the
+/// newest fetch can ever install (single pending slot), and the superseded
+/// worker's late result is discarded even after it completes.
+#[test]
+fn superseded_pgs_worker_never_installs() {
+    let _serial = nj_base::testlock::serial();
+    let _guard = PgsGuard;
+    reset_shared();
+    super::sidecar::reset();
+    let (mut ps, mut session, mut glue) = uri_play_with_embedded_a_installed();
+    crate::route::commit_subtitle_selection(&mut ps, 1, 5, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 5, 4, "pgs");
+    super::sidecar::deselect();
+    let release = Arc::new(AtomicBool::new(false));
+    let gated_calls = Arc::new(Mutex::new(Vec::new()));
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        100,
+        gated_fetch(release.clone(), gated_calls.clone(), synthetic_pgs()),
+        || true,
+    );
+    assert!(super::uri::pgs::has_pending(), "premise: B's fetch is gated in flight");
+
+    // Pick C while B is still flying: B's slot is superseded by C's worker.
+    crate::route::commit_subtitle_selection(&mut ps, 2, 7, true);
+    crate::route::set_carried_subtitle_for_test(&mut ps, 7, 6, "pgs");
+    super::sidecar::deselect();
+    super::uri_route::check_embedded_hot_switch_seamed(
+        &ps,
+        &mut session,
+        &mut glue,
+        101,
+        recording_fetch_arc(Arc::new(Mutex::new(Vec::new())), Some(synthetic_pgs())),
+        || true,
+    );
+    release.store(true, Relaxed);
+    assert!(pump_until_pgs_installed(&mut ps, &mut session, &mut glue, &pgs_id(6, 7), 102));
+    for now in 400..420_u64 {
+        pump(&mut ps, &mut session, &mut glue, now);
+    }
+    assert!(super::uri::pgs::is_installed_for(&pgs_id(6, 7)), "C installed");
+    assert!(!super::uri::pgs::is_installed_for(&pgs_id(4, 5)), "B never installed");
+    assert_eq!(gated_calls.lock().unwrap().len(), 1, "B's worker ran (and was discarded)");
+    assert_eq!(session.state(), SessionState::Playing, "the play never stopped");
+}
+
 
 /// The URI seek landing commits the route's user-seek epoch (F7): afterwards
 /// there is nothing left for a post-handoff claim to adopt as a stale target.
