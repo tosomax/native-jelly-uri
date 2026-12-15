@@ -121,6 +121,26 @@ pub struct ServiceTrack {
     pub selected: bool,
 }
 
+/// One subtitle track as the service lists it in `sourceInfo`'s
+/// `subtitleTrackInfo`. On the LG G5/webOS 25 capture that carries the native
+/// text tracks the TV pipeline itself can draw, each entry is
+/// `{"trackNum":K,"language":"it","type":"text","periodStart":0,
+/// "languageName":"Italian"}`; a file whose subtitles the pipeline does not
+/// expose (the measured PGS shape) carries `"subtitleTrackInfo":""` and no
+/// entries at all. `track_type` is the service's `type` spelling, kept
+/// verbatim so the caller can restrict itself to `"text"` tracks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubtitleTrackInfo {
+    /// The `trackNum` `selectTrack type=text` takes for this track.
+    pub track_num: i64,
+    /// Empty when the service does not say.
+    pub language: String,
+    /// The service's spelling (`"text"` on the captured sets).
+    pub track_type: String,
+    /// Empty when the service does not say.
+    pub language_name: String,
+}
+
 /// One decoded service event: the plan's whitelist, and nothing else.
 ///
 /// PLAN-DEVIATION: the plan's enum omits `LoadCompleted` / `UnloadCompleted`, but its own
@@ -192,6 +212,12 @@ pub fn select_track_payload(media_id: &MediaId, kind: TrackKind, index: i64) -> 
     json!({ "mediaId": media_id, "type": kind.wire(), "index": index }).to_string()
 }
 
+/// `setSubtitleEnable {"mediaId":M,"enable":<bool>}` — the TV pipeline draws
+/// (or hides) the text track `selectTrack type=text` named, natively.
+pub fn set_subtitle_enable_payload(media_id: &MediaId, enable: bool) -> String {
+    json!({ "mediaId": media_id, "enable": enable }).to_string()
+}
+
 /// The most diagnostic characters of service error text a log line may carry.
 const SCRUBBED_TEXT_CHARS: usize = 120;
 
@@ -259,6 +285,16 @@ pub struct Decoded {
     /// channels) the mapping prefers (plan v3 §1). Exposed beside the events, not as
     /// one — it is metadata about the list, not an event.
     pub source_tracks: Vec<ServiceTrack>,
+    /// `sourceInfo.programInfo[].subtitleTrackInfo` (or the direct / top-level
+    /// shapes) when the message carried it: the subtitle list beside the audio
+    /// one. An empty list beside [`Decoded::source_info_seen`] is a stated
+    /// "the pipeline exposes no subtitles" (the PGS capture), never an
+    /// unknown — the caller decides native-vs-fetch on exactly that.
+    pub source_subtitles: Vec<SubtitleTrackInfo>,
+    /// The message carried a `sourceInfo` object at all, however empty its
+    /// lists: the pump's cue to decide (native text vs the Jellyfin fetch)
+    /// instead of waiting for a list that already answered.
+    pub source_info_seen: bool,
     /// Outer and nested identities disagreed, or an identity was not a string: the whole
     /// message is untrustworthy and carries no media id either.
     pub identity_conflict: bool,
@@ -459,6 +495,90 @@ fn source_tracks_of(object: &Map<String, Value>) -> Vec<ServiceTrack> {
         .unwrap_or_default()
 }
 
+fn subtitle_track_from(
+    value: &Value,
+    fallback_num: i64,
+) -> Option<SubtitleTrackInfo> {
+    let object = value.as_object()?;
+    let track_num = object
+        .get("trackNum")
+        .or_else(|| object.get("index"))
+        .or_else(|| object.get("track"))
+        .and_then(Value::as_i64)
+        .unwrap_or(fallback_num);
+    Some(SubtitleTrackInfo {
+        track_num,
+        language: short_word(object.get("language"))
+            .if_empty_then(short_word(object.get("lang"))),
+        track_type: short_word(object.get("type")),
+        language_name: short_word(object.get("languageName"))
+            .if_empty_then(short_word(object.get("language_name"))),
+    })
+}
+
+/// The service's subtitle list as [`SubtitleTrackInfo`]s, unioned over every
+/// programme exactly as [`source_tracks_of`] unions the audio list. The
+/// captured shape nests the list per programme —
+/// `sourceInfo.programInfo[].subtitleTrackInfo` (an array of
+/// `{trackNum, language, type, languageName}` on the text-capable capture,
+/// the empty string `""` on the PGS capture, which yields no entries) — so
+/// every programme's list is unioned here in programme-then-track order.
+/// The older direct `sourceInfo.subtitleTrackInfo` and top-level
+/// `subtitleTrackInfo` shapes remain as fallbacks: the first shape that
+/// yields a track wins, so an absent, empty or malformed `programInfo`
+/// never masks a later shape, and a service listing the same tracks in two
+/// shapes at once is not double-counted. An entry without a `trackNum`
+/// takes its position in the unioned list as its fallback number, exactly
+/// as the audio shapes enumerate theirs. The `type` is kept verbatim (the
+/// caller restricts itself to `"text"`); nothing here invents an event.
+fn source_subtitles_of(object: &Map<String, Value>) -> Vec<SubtitleTrackInfo> {
+    fn collect(lists: &[&[Value]]) -> Vec<SubtitleTrackInfo> {
+        let mut tracks = Vec::new();
+        let mut fallback = 0_i64;
+        for entry in lists.iter().flat_map(|list| list.iter()) {
+            if let Some(track) = subtitle_track_from(entry, fallback) {
+                tracks.push(track);
+            }
+            fallback += 1;
+        }
+        tracks
+    }
+
+    let source_info = object.get("sourceInfo");
+    let programmes: Vec<&[Value]> = source_info
+        .and_then(|info| info.get("programInfo"))
+        .and_then(Value::as_array)
+        .map(|programs| {
+            programs
+                .iter()
+                .filter_map(|program| {
+                    program
+                        .get("subtitleTrackInfo")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let programme_tracks = collect(&programmes);
+    if !programme_tracks.is_empty() {
+        return programme_tracks;
+    }
+    let direct = source_info
+        .and_then(|info| info.get("subtitleTrackInfo"))
+        .and_then(Value::as_array)
+        .map(|list| collect(&[list.as_slice()]))
+        .unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
+    }
+    object
+        .get("subtitleTrackInfo")
+        .and_then(Value::as_array)
+        .map(|list| collect(&[list.as_slice()]))
+        .unwrap_or_default()
+}
+
 /// Keys whose nested `mediaId`, when present, must agree with the message's own.
 const IDENTITY_KEYS: [&str; 10] = [
     "loadCompleted",
@@ -506,6 +626,10 @@ pub fn decode(payload: &str) -> Decoded {
 
     let current_time = object.get("currentTime").and_then(current_time_of);
     out.source_tracks = source_tracks_of(&object);
+    out.source_info_seen = object
+        .get("sourceInfo")
+        .is_some_and(Value::is_object);
+    out.source_subtitles = source_subtitles_of(&object);
 
     if object.get("mediaId").is_some_and(|id| !id.is_string()) {
         out.identity_conflict = true;
@@ -628,12 +752,16 @@ pub fn decode(payload: &str) -> Decoded {
     if out.identity_conflict {
         out.events.clear();
         out.source_tracks.clear();
+        out.source_subtitles.clear();
+        out.source_info_seen = false;
         out.media_id = None;
     } else if out.refused() {
         // A refusal still belongs to an opaque identity (the caller's ladder grades it),
         // but none of its payload is an event.
         out.events.clear();
         out.source_tracks.clear();
+        out.source_subtitles.clear();
+        out.source_info_seen = false;
     }
     out
 }
@@ -669,6 +797,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&select_track_payload(&id, TrackKind::Audio, 2)).unwrap(),
             json!({"mediaId":"m1","type":"audio","index":2})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&select_track_payload(&id, TrackKind::Text, 2)).unwrap(),
+            json!({"mediaId":"m1","type":"text","index":2})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&set_subtitle_enable_payload(&id, true)).unwrap(),
+            json!({"mediaId":"m1","enable":true})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&set_subtitle_enable_payload(&id, false)).unwrap(),
+            json!({"mediaId":"m1","enable":false})
         );
         assert_eq!(
             serde_json::from_str::<Value>(&media_payload(&id)).unwrap(),
@@ -991,6 +1131,95 @@ mod tests {
             assert!(d.source_tracks.is_empty(), "{payload}");
             assert!(d.events.is_empty(), "{payload}: {:?}", d.events);
         }
+    }
+
+    #[test]
+    fn captured_native_text_tracks_land_beside_the_audio_list() {
+        // The device capture that proves native text rendering (LG G5/webOS 25,
+        // file `04a78e19…`): four embedded TEXT tracks the pipeline itself
+        // exposes, in `sourceInfo.programInfo[0].subtitleTrackInfo`, beside the
+        // audio list the mapping already reads.
+        const CAPTURED: &str = r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"duration":90000,"numAudioTracks":2,"audioTrackInfo":[{"codec":"dts","channels":6,"language":"en","pid":257},{"codec":"ac3","channels":6,"language":"it","pid":258}],"numSubtitleTracks":4,"subtitleTrackInfo":[{"trackNum":0,"language":"en","type":"text","periodStart":0,"languageName":"English"},{"trackNum":1,"language":"en","type":"text","periodStart":0,"languageName":"English"},{"trackNum":2,"language":"it","type":"text","periodStart":0,"languageName":"Italian"},{"trackNum":3,"language":"it","type":"text","periodStart":0,"languageName":"Italian"}]}],"mediaId":"m1"}}"#;
+        let d = decode(CAPTURED);
+        assert!(d.source_info_seen, "the message carried sourceInfo");
+        assert_eq!(d.source_tracks.len(), 2, "the audio list is untouched");
+        assert_eq!(
+            d.source_subtitles,
+            [
+                SubtitleTrackInfo {
+                    track_num: 0,
+                    language: "en".into(),
+                    track_type: "text".into(),
+                    language_name: "English".into(),
+                },
+                SubtitleTrackInfo {
+                    track_num: 1,
+                    language: "en".into(),
+                    track_type: "text".into(),
+                    language_name: "English".into(),
+                },
+                SubtitleTrackInfo {
+                    track_num: 2,
+                    language: "it".into(),
+                    track_type: "text".into(),
+                    language_name: "Italian".into(),
+                },
+                SubtitleTrackInfo {
+                    track_num: 3,
+                    language: "it".into(),
+                    track_type: "text".into(),
+                    language_name: "Italian".into(),
+                },
+            ],
+            "four text tracks, trackNum 0..3, en/en/it/it"
+        );
+        assert!(d.events.is_empty(), "sourceInfo is metadata, never an event: {:?}", d.events);
+        assert!(!d.identity_conflict);
+    }
+
+    #[test]
+    fn empty_subtitle_string_is_seen_with_no_tracks_and_programmes_union() {
+        // The PGS capture's shape: `subtitleTrackInfo:""` states that the
+        // pipeline exposes no subtitles — seen, with an empty list, so the
+        // caller falls back to its own overlay instead of waiting forever.
+        let pgs = decode(
+            r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"numSubtitleTracks":0,"subtitleTrackInfo":""}],"mediaId":"m1"}}"#,
+        );
+        assert!(pgs.source_info_seen);
+        assert!(pgs.source_subtitles.is_empty(), "{:?}", pgs.source_subtitles);
+        // A sourceInfo object with no subtitle field at all reads the same.
+        let bare = decode(r#"{"sourceInfo":{"numPrograms":1,"programInfo":[{"duration":90000}]}}"#);
+        assert!(bare.source_info_seen);
+        assert!(bare.source_subtitles.is_empty());
+        // No sourceInfo at all: not seen, so nothing decides yet.
+        let none = decode(r#"{"playing":true,"mediaId":"m1"}"#);
+        assert!(!none.source_info_seen);
+        assert!(none.source_subtitles.is_empty());
+        // Multiple programmes union in programme-then-track order, with the
+        // list position as the fallback trackNum where none is stated.
+        let multi = decode(
+            r#"{"sourceInfo":{"programInfo":[{"subtitleTrackInfo":[{"language":"en","type":"text"}]},{"subtitleTrackInfo":[{"trackNum":7,"language":"it","type":"text","languageName":"Italian"},{"trackNum":8,"language":"fr","type":"image","languageName":"French"}]}]}}"#,
+        );
+        assert!(multi.source_info_seen);
+        let nums: Vec<i64> = multi.source_subtitles.iter().map(|t| t.track_num).collect();
+        assert_eq!(nums, [0, 7, 8], "fallback numbering continues across programmes");
+        assert_eq!(multi.source_subtitles[2].track_type, "image", "the type is kept verbatim");
+        // The direct and top-level shapes still serve.
+        let direct = decode(
+            r#"{"sourceInfo":{"subtitleTrackInfo":[{"trackNum":2,"language":"it","type":"text"}]}}"#,
+        );
+        assert_eq!(direct.source_subtitles.len(), 1);
+        assert_eq!(direct.source_subtitles[0].track_num, 2);
+        let top = decode(r#"{"subtitleTrackInfo":[{"trackNum":1,"language":"en","type":"text"}]}"#);
+        assert_eq!(top.source_subtitles.len(), 1);
+        assert!(!top.source_info_seen, "no sourceInfo object travelled with it");
+        // A refused message keeps none of it (the audio rule, mirrored).
+        let refused = decode(
+            r#"{"returnValue":false,"sourceInfo":{"programInfo":[{"subtitleTrackInfo":[{"trackNum":0,"language":"en","type":"text"}]}]}}"#,
+        );
+        assert!(refused.refused());
+        assert!(refused.source_subtitles.is_empty());
+        assert!(!refused.source_info_seen);
     }
 
     #[test]

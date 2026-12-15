@@ -30,9 +30,9 @@ pub use diag::{
     RefusalCode, RuntimeReason, SoundOut, Stage, UriDiag,
 };
 pub use protocol::{
-    build_load, decode, media_payload, method_uri, scrub_text,
-    seek_payload, select_track_payload, subscribe_payload, Decoded, MediaId, ServiceTrack,
-    TrackKind, UriEvent, SERVICE,
+    build_load, decode, media_payload, method_uri, scrub_text, seek_payload,
+    select_track_payload, set_subtitle_enable_payload, subscribe_payload, Decoded, MediaId,
+    ServiceTrack, SubtitleTrackInfo, TrackKind, UriEvent, SERVICE,
 };
 pub use window::{placement, ExportedWindow, Placement, SinkExportedWindow, CANVAS};
 
