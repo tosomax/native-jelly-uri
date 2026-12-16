@@ -1617,3 +1617,706 @@ mod tests {
         assert_eq!(map_snapshot_tracks(&empty_c, &empty_s), Ok(vec![]));
     }
 }
+
+#[cfg(test)]
+mod oracle_tests {
+    //! Exhaustive oracle for [`map_tracks`]: the implementation must agree with a
+    //! brute-force enumeration of the contract, not merely with hand-picked cases.
+    //!
+    //! # Specification (independent of the implementation)
+    //!
+    //! Written from the module doc above (v2 strict duplicates, v3 PID as corrected
+    //! in review) and `docs/uri-engine-plan.md` v2 point 3 / v3 point 1 -- the texts
+    //! that supersede the v1 plan. The oracle never calls `codec_class`,
+    //! `Descriptor::compatible`, or the Kuhn matcher: it enumerates every
+    //! assignment by permutation and counts. `Spec` below is ground truth for the
+    //! generated alphabet (field indices into the tables, not spellings), so the
+    //! implementation's spelling folding for AAC/DTS/AC3 is itself under test.
+    //!
+    //! A descriptor is `(codec, channels, lang)`. Two descriptors are
+    //! *compatible* when the codec agrees, channels agree or either side is `0`
+    //! ("unknown"), and languages agree or either side is `""` ("not stated").
+    //! The expected result is decided in this precedence order -- each step is a
+    //! documented rule, and order matters where rules overlap:
+    //!
+    //! 1. **PID phase, only when the stated-PID multisets coincide exactly and are
+    //!    non-empty.** A PID repeated on either side then cannot be paired
+    //!    injectively -> `NoMatch`. Otherwise tracks pair by equal PID; an
+    //!    accepted pair is still validated on codec class (must agree) and on
+    //!    channels (must agree where both sides state them), but **not** on
+    //!    language -- the v3-corrected rule above ("the PID is the identity;
+    //!    `verify_choice` checks the descriptor exactly afterwards"). A
+    //!    contradictory PID pair -> `NoMatch`, before anything else is considered.
+    //!    The PID-less remainder on both sides then goes through rule 2.
+    //! 2. **Descriptor phase** (the whole list whenever rule 1 does not fire):
+    //!    a normalized descriptor repeated within either side -> `Ambiguous`,
+    //!    always (v2: order is never evidence, even if no assignment exists --
+    //!    the refusal kind follows this bullet's "always"). Otherwise enumerate
+    //!    all bijections pairing compatible descriptors: none -> `NoMatch`, two
+    //!    or more -> `Ambiguous`, exactly one -> `Ok` with that bijection.
+    //!    Distinctness from the duplicate check is what makes two different
+    //!    bijections genuinely different (no identical descriptors to swap).
+    //!
+    //! Unequal lengths (`CountMismatch`) are outside this oracle: generation
+    //! always produces equal lengths, and the variant is pinned by the tests
+    //! above.
+    //!
+    //! # Generation (deterministic; no `rand`, no hash maps)
+    //!
+    //! Full alphabet `A`: codec {AAC, DTS, AC3} x channels {0, 2, 6} x
+    //! lang {"", ita, eng} x pid {None, Some(1), Some(2)} = 81 atoms. The full
+    //! cross product `(81^n)^2` is infeasible under the <1 s budget already at
+    //! n=2 (43M pairs), so the phases are:
+    //!
+    //! * n=1: **all** `81 x 81 = 6,561` container/service atom pairs.
+    //! * n=2: all pairs over a 10-atom representative set (100 x 100 = 10,000).
+    //!   The set still contains every field value, both wildcards, and both
+    //!   PIDs, so every pairwise interaction (duplicate descriptors, PID-set
+    //!   coincidence and its fallbacks, wildcard overlap, contradictions) occurs.
+    //! * n=3: all 1,000 representative containers x all 6 service permutations
+    //!   of the exact copy (6,000), plus all 6 permutations of a
+    //!   single-field-mutated copy for every second container (3,000).
+    //! * n=4: all 256 containers over a 4-atom set x all 24 service
+    //!   permutations of the exact copy (6,144). The 4 atoms are pairwise
+    //!   descriptor-incompatible, so `Ok` cases exist at n=4. The mutated
+    //!   derivation is dropped at n=4 only: mutation coverage lives at n=2
+    //!   (service atoms independent), n=3, and n=5, and n=4 permutations are
+    //!   the expensive axis under the 1 s budget.
+    //! * n=5: 1,024 seeded samples (fixed-seed LCG) over the full 81-atom
+    //!   alphabet, service side a shuffled exact or mutated copy.
+    //!
+    //! Mutation cycles exactly one field of the service copy's first atom
+    //! (codec, channels, language, or PID, rotating) before permuting, so the
+    //! mutated atom visits every service position; this manufactures
+    //! `NoMatch` and PID-contradiction cases the exact-copy phases cannot.
+    //!
+    //! Total: 32,729 cases, in five tests the harness runs in parallel.
+    //!
+    //! Excluded, deliberately: n=0 (pinned above); shuffled or duplicate
+    //! ordinals (rows are generated in ordinal order -- the ordinal-order
+    //! contract itself is pinned by `ordinal_order_governs_result_even_if_slice_shuffled`);
+    //! duplicate or negative service indices (a service `index` is a position,
+    //! hence injective; generation uses `7 + 10 * position`, never the position
+    //! itself); codec spellings outside AAC/DTS/AC3 and their prefix folding
+    //! (`codec_class_foldings` above); un-normalized languages (the alphabet is
+    //! already trimmed/lowercase); channel/PID values outside the tables.
+    //!
+    //! # Properties checked on every case
+    //!
+    //! `map_tracks` agrees with the oracle; on `Ok`, the result is a
+    //! permutation of the service indices with no duplicates and every
+    //! `result[i]` is compatible with `container[i]` under the phase that
+    //! produced it (descriptor compatibility, or the PID-pair rule of step 1
+    //! above). Idempotence -- a second call returns the same result -- is
+    //! checked on every n=1 case and on a deterministic stride thereafter
+    //! (every 4th case at n=2, every 16th at n=3/n=4, every 8th at n=5):
+    //! `map_tracks` is pure, and the dedicated repeat-call test above pins
+    //! the property itself, so the oracle does not pay double on the large
+    //! phases.
+    use super::*;
+
+    const CODEC_CONTAINER: [&str; 3] = ["aac", "dts", "ac3"];
+    const CODEC_SERVICE: [&str; 3] = ["AAC", "DTS", "AC3"];
+    const CHANNELS: [u32; 3] = [0, 2, 6];
+    const LANGS: [&str; 3] = ["", "ita", "eng"];
+    const PIDS: [Option<i64>; 3] = [None, Some(1), Some(2)];
+
+    /// One generated track as ground-truth indices into the tables above:
+    /// `codec`, `channels`, `lang`, `pid` are the codec class index, the
+    /// channel-count index, the language index, and the PID index.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Spec {
+        codec: usize,
+        channels: usize,
+        lang: usize,
+        pid: usize,
+    }
+
+    impl Spec {
+        fn new(codec: usize, channels: usize, lang: usize, pid: usize) -> Self {
+            Self {
+                codec,
+                channels,
+                lang,
+                pid,
+            }
+        }
+
+        fn channels_value(self) -> u32 {
+            CHANNELS[self.channels]
+        }
+
+        fn lang_str(self) -> &'static str {
+            LANGS[self.lang]
+        }
+
+        fn pid_value(self) -> Option<i64> {
+            PIDS[self.pid]
+        }
+
+        fn descriptor(self) -> (usize, u32, &'static str) {
+            (self.codec, self.channels_value(), self.lang_str())
+        }
+
+        fn label(self) -> String {
+            let lang = if self.lang_str().is_empty() {
+                "(empty)"
+            } else {
+                self.lang_str()
+            };
+            format!(
+                "{}:{}:{}:{:?}",
+                CODEC_SERVICE[self.codec],
+                self.channels_value(),
+                lang,
+                self.pid_value()
+            )
+        }
+    }
+
+    /// The full 81-atom alphabet, decoded most-significant-field first.
+    fn atom(a: usize) -> Spec {
+        assert!(a < 81, "atom index out of range: {a}");
+        Spec::new(a / 27, (a / 9) % 3, (a / 3) % 3, a % 3)
+    }
+
+    /// Ten representative atoms: (AAC,2,eng,-), (AAC,2,eng,P1), (AAC,2,ita,-),
+    /// (AAC,2,"",-), (AAC,6,eng,-), (AAC,0,eng,-), (AAC,0,"",-), (DTS,2,eng,-),
+    /// (AC3,0,"",P2), (DTS,6,ita,P1). Every field value, both wildcards, and
+    /// both PIDs appear; most atoms differ from the base in exactly one field.
+    fn rep10() -> [Spec; 10] {
+        [
+            Spec::new(0, 1, 2, 0),
+            Spec::new(0, 1, 2, 1),
+            Spec::new(0, 1, 1, 0),
+            Spec::new(0, 1, 0, 0),
+            Spec::new(0, 2, 2, 0),
+            Spec::new(0, 0, 2, 0),
+            Spec::new(0, 0, 0, 0),
+            Spec::new(1, 1, 2, 0),
+            Spec::new(2, 0, 0, 2),
+            Spec::new(1, 2, 1, 1),
+        ]
+    }
+
+    /// Four atoms, pairwise descriptor-incompatible (no cross-compat at all):
+    /// (AAC,2,eng,-), (DTS,2,ita,P1), (AC3,6,eng,-), (AAC,6,ita,P2).
+    fn rep4() -> [Spec; 4] {
+        [
+            Spec::new(0, 1, 2, 0),
+            Spec::new(1, 1, 1, 1),
+            Spec::new(2, 2, 2, 0),
+            Spec::new(0, 2, 1, 2),
+        ]
+    }
+
+    struct OraSvc {
+        index: i64,
+        spec: Spec,
+    }
+
+    impl ServiceTrackView for OraSvc {
+        fn index(&self) -> i64 {
+            self.index
+        }
+        fn codec(&self) -> &str {
+            CODEC_SERVICE[self.spec.codec]
+        }
+        fn channels(&self) -> u32 {
+            CHANNELS[self.spec.channels]
+        }
+        fn lang(&self) -> &str {
+            LANGS[self.spec.lang]
+        }
+        fn pid(&self) -> Option<i64> {
+            self.spec.pid_value()
+        }
+    }
+
+    fn oracle_compatible(c: Spec, s: Spec) -> bool {
+        c.codec == s.codec
+            && (c.channels_value() == 0
+                || s.channels_value() == 0
+                || c.channels_value() == s.channels_value())
+            && (c.lang_str().is_empty()
+                || s.lang_str().is_empty()
+                || c.lang_str() == s.lang_str())
+    }
+
+    fn has_duplicate_descriptor_spec(specs: &[Spec]) -> bool {
+        for i in 0..specs.len() {
+            for j in (i + 1)..specs.len() {
+                if specs[i].descriptor() == specs[j].descriptor() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_duplicate_pid_spec(specs: &[Spec]) -> bool {
+        for i in 0..specs.len() {
+            if let Some(pid) = specs[i].pid_value() {
+                for j in (i + 1)..specs.len() {
+                    if specs[j].pid_value() == Some(pid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Lexicographic next permutation; `false` when `v` was already descending.
+    fn next_permutation(v: &mut [usize]) -> bool {
+        if v.len() < 2 {
+            return false;
+        }
+        let mut i = v.len() - 2;
+        loop {
+            if v[i] < v[i + 1] {
+                break;
+            }
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+        }
+        let mut j = v.len() - 1;
+        while v[j] <= v[i] {
+            j -= 1;
+        }
+        v.swap(i, j);
+        v[i + 1..].reverse();
+        true
+    }
+
+    /// Do the stated-PID multisets coincide exactly (and non-empty)? This is
+    /// the gate for the PID phase; sorted vectors, never a hash map.
+    fn pid_phase_coincides(c: &[Spec], s: &[Spec]) -> bool {
+        let mut container_pids: Vec<i64> =
+            c.iter().filter_map(|x| x.pid_value()).collect();
+        let mut service_pids: Vec<i64> = s.iter().filter_map(|x| x.pid_value()).collect();
+        container_pids.sort_unstable();
+        service_pids.sort_unstable();
+        !container_pids.is_empty() && container_pids == service_pids
+    }
+
+    /// Backtracking enumeration of compatible bijections, rows in order:
+    /// records the first complete assignment and stops (returns `true`) as
+    /// soon as a second one is found. Pruning by compatibility is the only
+    /// shortcut taken -- every assignment the specification allows is
+    /// visited, unlike the implementation's augmenting-path matcher.
+    fn descriptor_search(
+        c: &[Spec],
+        s: &[Spec],
+        row: usize,
+        used: &mut [bool],
+        current: &mut Vec<usize>,
+        first: &mut Option<Vec<usize>>,
+    ) -> bool {
+        if row == c.len() {
+            // Descriptors are all distinct here (duplicate check in the
+            // caller), so a second assignment is genuinely inequivalent.
+            if first.is_some() {
+                return true;
+            }
+            *first = Some(current.clone());
+            return false;
+        }
+        for col in 0..s.len() {
+            if used[col] || !oracle_compatible(c[row], s[col]) {
+                continue;
+            }
+            used[col] = true;
+            current.push(col);
+            let stop = descriptor_search(c, s, row + 1, used, current, first);
+            current.pop();
+            used[col] = false;
+            if stop {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rule 2 of the module doc: duplicate descriptors -> `Ambiguous` before
+    /// matching; then brute-force every bijection over the compatibility
+    /// graph. Returns service positions in row order.
+    fn descriptor_oracle(c: &[Spec], s: &[Spec]) -> Result<Vec<usize>, TrackMapError> {
+        if has_duplicate_descriptor_spec(c) || has_duplicate_descriptor_spec(s) {
+            return Err(TrackMapError::Ambiguous);
+        }
+        let mut used = vec![false; s.len()];
+        let mut current: Vec<usize> = Vec::with_capacity(c.len());
+        let mut first: Option<Vec<usize>> = None;
+        let found_second = descriptor_search(c, s, 0, &mut used, &mut current, &mut first);
+        if found_second {
+            return Err(TrackMapError::Ambiguous);
+        }
+        match first {
+            Some(assignment) => Ok(assignment),
+            None => Err(TrackMapError::NoMatch),
+        }
+    }
+
+    /// The whole specification, as a positions permutation or a refusal.
+    fn oracle_expected(c: &[Spec], s: &[Spec]) -> Result<Vec<usize>, TrackMapError> {
+        assert_eq!(c.len(), s.len(), "oracle inputs are equal-length by generation");
+        if !pid_phase_coincides(c, s) {
+            return descriptor_oracle(c, s);
+        }
+        if has_duplicate_pid_spec(c) || has_duplicate_pid_spec(s) {
+            return Err(TrackMapError::NoMatch);
+        }
+        let n = c.len();
+        let mut assignment = vec![0usize; n];
+        for i in 0..n {
+            if let Some(pid) = c[i].pid_value() {
+                let mut found: Option<usize> = None;
+                for j in 0..n {
+                    if s[j].pid_value() == Some(pid) {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                let j = match found {
+                    Some(j) => j,
+                    None => return Err(TrackMapError::NoMatch),
+                };
+                // PID pair validation (v3 corrected): codec must agree;
+                // channels must agree where both sides state them; language
+                // is deliberately not checked here.
+                if c[i].codec != s[j].codec {
+                    return Err(TrackMapError::NoMatch);
+                }
+                let want_ch = c[i].channels_value();
+                let got_ch = s[j].channels_value();
+                if want_ch != 0 && got_ch != 0 && want_ch != got_ch {
+                    return Err(TrackMapError::NoMatch);
+                }
+                assignment[i] = j;
+            }
+        }
+        let container_rest: Vec<Spec> = c
+            .iter()
+            .copied()
+            .filter(|x| x.pid_value().is_none())
+            .collect();
+        let service_rest: Vec<Spec> = s
+            .iter()
+            .copied()
+            .filter(|x| x.pid_value().is_none())
+            .collect();
+        let rest_rows: Vec<usize> = (0..n).filter(|&i| c[i].pid_value().is_none()).collect();
+        let rest_cols: Vec<usize> = (0..n).filter(|&j| s[j].pid_value().is_none()).collect();
+        let rest_assignment = descriptor_oracle(&container_rest, &service_rest)?;
+        for (k, &row) in rest_rows.iter().enumerate() {
+            assignment[row] = rest_cols[rest_assignment[k]];
+        }
+        Ok(assignment)
+    }
+
+    fn fmt_specs(specs: &[Spec]) -> String {
+        let parts: Vec<String> = specs.iter().map(|x| x.label()).collect();
+        format!("[{}]", parts.join(", "))
+    }
+
+    #[derive(Default)]
+    struct Counts {
+        total: usize,
+        ok: usize,
+        ambiguous: usize,
+        no_match: usize,
+    }
+
+    impl Counts {
+        fn record(&mut self, result: &Result<Vec<i64>, TrackMapError>) {
+            self.total += 1;
+            match result {
+                Ok(_) => {
+                    self.ok += 1;
+                }
+                Err(TrackMapError::Ambiguous) => {
+                    self.ambiguous += 1;
+                }
+                Err(TrackMapError::NoMatch) => {
+                    self.no_match += 1;
+                }
+                Err(TrackMapError::CountMismatch) => {
+                    // Equal lengths by generation; the oracle never emits it.
+                }
+            }
+        }
+    }
+
+    /// The per-`Ok` properties: result is a permutation of the service
+    /// indices (hence duplicate-free) and each entry is compatible with its
+    /// container row under the phase that produced the mapping.
+    fn check_properties(c: &[Spec], s: &[Spec], service: &[OraSvc], result: &[i64]) {
+        let mut sorted_result: Vec<i64> = result.to_vec();
+        sorted_result.sort_unstable();
+        let mut sorted_service: Vec<i64> = service.iter().map(|x| x.index).collect();
+        sorted_service.sort_unstable();
+        assert_eq!(
+            sorted_result, sorted_service,
+            "result is not a permutation of the service indices \
+             container={} service={} result={:?}",
+            fmt_specs(c),
+            fmt_specs(s),
+            result
+        );
+        let pid_phase = pid_phase_coincides(c, s);
+        for (i, &idx) in result.iter().enumerate() {
+            let j = service
+                .iter()
+                .position(|track| track.index == idx)
+                .expect("result index must be listed by the service");
+            let pair_ok = if pid_phase && c[i].pid_value().is_some() {
+                // PID-paired row: same PID, codec agrees, channels agree
+                // where both stated; language is not part of this phase.
+                s[j].pid_value() == c[i].pid_value()
+                    && c[i].codec == s[j].codec
+                    && (c[i].channels_value() == 0
+                        || s[j].channels_value() == 0
+                        || c[i].channels_value() == s[j].channels_value())
+            } else {
+                oracle_compatible(c[i], s[j])
+            };
+            assert!(
+                pair_ok,
+                "result[{}]={} is not compatible with container row {} \
+                 container={} service={} result={:?}",
+                i,
+                idx,
+                i,
+                fmt_specs(c),
+                fmt_specs(s),
+                result
+            );
+        }
+    }
+
+    fn check_case(c: &[Spec], s: &[Spec], counts: &mut Counts, repeat: bool) {
+        let container: Vec<ContainerTrack> = c
+            .iter()
+            .enumerate()
+            .map(|(i, x)| ContainerTrack {
+                ordinal: i as i64,
+                pid: x.pid_value(),
+                codec: CODEC_CONTAINER[x.codec].to_string(),
+                channels: x.channels_value(),
+                lang: x.lang_str().to_string(),
+            })
+            .collect();
+        let service: Vec<OraSvc> = s
+            .iter()
+            .enumerate()
+            .map(|(j, x)| OraSvc {
+                index: 7 + 10 * (j as i64),
+                spec: *x,
+            })
+            .collect();
+        let expected: Result<Vec<i64>, TrackMapError> = oracle_expected(c, s)
+            .map(|perm| perm.iter().map(|&j| service[j].index).collect());
+        let got = map_tracks(&container, &service);
+        if repeat {
+            let got_again = map_tracks(&container, &service);
+            assert_eq!(
+                got, got_again,
+                "idempotence: repeated call differs \
+                 container={} service={}",
+                fmt_specs(c),
+                fmt_specs(s)
+            );
+        }
+        assert_eq!(
+            got, expected,
+            "oracle divergence: container={} service={} \
+             (specs are codec:channels:lang:pid; service index = 7 + 10*position)",
+            fmt_specs(c),
+            fmt_specs(s)
+        );
+        counts.record(&got);
+        if let Ok(result) = &got {
+            check_properties(c, s, &service, result);
+        }
+    }
+
+    /// The `counter`-th length-`n` sequence over `alphabet`, least
+    /// significant digit first (position 0 varies fastest).
+    fn sequence_from_counter(alphabet: &[Spec], counter: usize, n: usize) -> Vec<Spec> {
+        let mut out = Vec::with_capacity(n);
+        let mut x = counter;
+        for _ in 0..n {
+            out.push(alphabet[x % alphabet.len()]);
+            x /= alphabet.len();
+        }
+        out
+    }
+
+    /// Every permutation of the service list, by position -- including
+    /// duplicates when atoms repeat, which is what "all permutations" costs.
+    fn permutations_of(specs: &[Spec]) -> Vec<Vec<Spec>> {
+        let mut idx: Vec<usize> = (0..specs.len()).collect();
+        let mut out: Vec<Vec<Spec>> = Vec::new();
+        loop {
+            out.push(idx.iter().map(|&j| specs[j]).collect());
+            if !next_permutation(&mut idx) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Cycle one field (0 codec, 1 channels, 2 lang, 3 pid) to its next value.
+    fn mutate(spec: Spec, field: usize) -> Spec {
+        let mut mutated = spec;
+        match field % 4 {
+            0 => {
+                mutated.codec = (mutated.codec + 1) % 3;
+            }
+            1 => {
+                mutated.channels = (mutated.channels + 1) % 3;
+            }
+            2 => {
+                mutated.lang = (mutated.lang + 1) % 3;
+            }
+            _ => {
+                mutated.pid = (mutated.pid + 1) % 3;
+            }
+        }
+        mutated
+    }
+
+    fn mutated_copy(specs: &[Spec], field: usize) -> Vec<Spec> {
+        let mut copy = specs.to_vec();
+        if let Some(first) = copy.first_mut() {
+            *first = mutate(*first, field);
+        }
+        copy
+    }
+
+    /// Fixed-seed LCG (Knuth MMIX constants): the n=5 sample is reproducible
+    /// bit-for-bit and needs no `rand` dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_below(&mut self, bound: usize) -> usize {
+            assert!(bound > 0, "bound must be positive");
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % (bound as u64)) as usize
+        }
+    }
+
+    #[test]
+    fn oracle_n1_full_alphabet_cross_product() {
+        let mut counts = Counts::default();
+        for a in 0..81 {
+            let container = [atom(a)];
+            for b in 0..81 {
+                let service = [atom(b)];
+                check_case(&container, &service, &mut counts, true);
+            }
+        }
+        assert_eq!(counts.total, 81 * 81);
+        // One row: no duplicate descriptor and at most one assignment, so
+        // `Ambiguous` is unreachable; both other outcomes occur.
+        assert_eq!(counts.ambiguous, 0);
+        assert!(counts.ok > 0, "n=1 must produce Ok cases");
+        assert!(counts.no_match > 0, "n=1 must produce NoMatch cases");
+    }
+
+    #[test]
+    fn oracle_n2_representative_cross_product() {
+        let reps = rep10();
+        let sequences = reps.len() * reps.len();
+        let mut counts = Counts::default();
+        let mut case_no = 0usize;
+        for ci in 0..sequences {
+            let container = sequence_from_counter(&reps, ci, 2);
+            for si in 0..sequences {
+                let service = sequence_from_counter(&reps, si, 2);
+                check_case(&container, &service, &mut counts, case_no % 4 == 0);
+                case_no += 1;
+            }
+        }
+        assert_eq!(counts.total, 100 * 100);
+        assert!(counts.ok > 0, "n=2 must produce Ok cases");
+        assert!(counts.ambiguous > 0, "n=2 must produce Ambiguous cases");
+        assert!(counts.no_match > 0, "n=2 must produce NoMatch cases");
+    }
+
+    #[test]
+    fn oracle_n3_all_service_permutations_exact_and_mutated() {
+        let reps = rep10();
+        let mut counts = Counts::default();
+        let mut case_no = 0usize;
+        for ci in 0..1000usize {
+            let container = sequence_from_counter(&reps, ci, 3);
+            for service in permutations_of(&container) {
+                check_case(&container, &service, &mut counts, case_no % 16 == 0);
+                case_no += 1;
+            }
+            // Mutated derivation for every second container, field rotating
+            // over all four fields: ci=240 (even) is the container
+            // [AAC:2:eng:-, AAC:6:eng:-, AAC:2:ita:-] with field (240/2)%4=0,
+            // a codec mutation whose first row matches no service track --
+            // a NoMatch case that needs no duplicate descriptor to trigger.
+            if ci % 2 == 0 {
+                let derived = mutated_copy(&container, (ci / 2) % 4);
+                for service in permutations_of(&derived) {
+                    check_case(&container, &service, &mut counts, case_no % 16 == 0);
+                    case_no += 1;
+                }
+            }
+        }
+        assert_eq!(counts.total, 1000 * 6 + 500 * 6);
+        assert!(counts.ok > 0, "n=3 must produce Ok cases");
+        assert!(counts.ambiguous > 0, "n=3 must produce Ambiguous cases");
+        assert!(counts.no_match > 0, "n=3 must produce NoMatch cases");
+    }
+
+    #[test]
+    fn oracle_n4_all_service_permutations_exact_copy() {
+        let reps = rep4();
+        let mut counts = Counts::default();
+        let mut case_no = 0usize;
+        for ci in 0..256usize {
+            let container = sequence_from_counter(&reps, ci, 4);
+            for service in permutations_of(&container) {
+                check_case(&container, &service, &mut counts, case_no % 16 == 0);
+                case_no += 1;
+            }
+        }
+        assert_eq!(counts.total, 256 * 24);
+        assert!(counts.ok > 0, "n=4 must produce Ok cases");
+        assert!(counts.ambiguous > 0, "n=4 must produce Ambiguous cases");
+        assert!(counts.no_match > 0, "n=4 must produce NoMatch cases");
+    }
+
+    #[test]
+    fn oracle_n5_seeded_sample_full_alphabet() {
+        let mut rng = Lcg(0x9E3779B97F4A7C15);
+        let mut counts = Counts::default();
+        for sample in 0..1024usize {
+            let container: Vec<Spec> =
+                (0..5).map(|_| atom(rng.next_below(81))).collect();
+            let mut service = if sample % 2 == 0 {
+                container.clone()
+            } else {
+                mutated_copy(&container, (sample / 2) % 4)
+            };
+            // Fisher-Yates with the same seeded stream: one shuffle per case.
+            for i in (1..service.len()).rev() {
+                let j = rng.next_below(i + 1);
+                service.swap(i, j);
+            }
+            check_case(&container, &service, &mut counts, sample % 8 == 0);
+        }
+        assert_eq!(counts.total, 1024);
+    }
+}
