@@ -402,10 +402,13 @@ fn error_context(ps: &crate::route::PlaybackSession) -> PlaybackErrorContext {
 /// The status the report's `http` class is read from. A resolve the server did not answer has no
 /// engine, so the stream's status (`dg_http_status`) belongs to an earlier playback, if any; the
 /// PlaybackInfo reply's own status stands instead, and 0 (`none`) when there was no reply at all.
+/// The same holds for a resolve that failed inside the app (`Internal`): no engine ran, so no
+/// stream status of THIS playback exists to quote — 0, never the previous playback's leftover.
 fn http_status(ps: &crate::route::PlaybackSession) -> i32 {
     match crate::route::play_resolution_failure(ps) {
         Some(crate::route::ResolveFailure::Server(why)) => why.status().unwrap_or(0),
-        _ => super::SHARED.dg_http_status.load(Relaxed),
+        Some(crate::route::ResolveFailure::Internal) => 0,
+        None => super::SHARED.dg_http_status.load(Relaxed),
     }
 }
 
@@ -921,6 +924,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// Finding #58 wiring regression: `failed_line` is only half the fix — the call site must
+    /// feed it THIS failure's status. A PlaybackInfo the server answered 503 (or did not answer
+    /// at all, or a resolve that failed inside the app) never started an engine, so the only
+    /// `dg_http_status` in the process belongs to an EARLIER playback. The event-log line must
+    /// carry 503 / `none`, never that stale status — the pure `failed_line` test above passes
+    /// on the broken tree too, this one drives `tick` end to end and fails there.
+    #[test]
+    fn a_failed_resolve_logs_its_own_http_status_not_the_previous_playbacks() {
+        use super::super::shared::PlaybackState as S;
+        let _g = nj_base::testlock::serial();
+        crate::player::claim_hold::clear();
+        let cases = [
+            (
+                crate::route::ResolveFailure::Server(crate::catalog::NoAnswer::Status(503)),
+                "kind=playback_info_failed started=no http=503",
+            ),
+            (
+                crate::route::ResolveFailure::Server(crate::catalog::NoAnswer::NoResponse),
+                "kind=playback_info_failed started=no http=none",
+            ),
+            (
+                crate::route::ResolveFailure::Internal,
+                "playback failed kind=unspecified started=no http=none",
+            ),
+        ];
+        for (failure, want) in cases {
+            let mut ps = crate::route::PlaybackSession::default();
+            crate::route::set_resolve_failed_for_test(&mut ps, failure);
+            crate::route::reset_player_control_for_test(&ps);
+            crate::player::SHARED.reset_session();
+            // The previous playback's stream status, still standing in SHARED.
+            crate::player::SHARED.dg_http_status.store(404, Relaxed);
+            crate::player::SHARED.seeking.store(false, Relaxed);
+            crate::player::SHARED.start_queued.store(false, Relaxed);
+            SAW_START.store(false, Relaxed);
+            SAW_FAIL.store(false, Relaxed);
+            REQUESTED_MS.store(now_ms(), Relaxed);
+            LAST.store(S::Resolving as u8, Relaxed);
+            let before = std::fs::metadata(nj_base::eventlog::events_log())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            tick(&ps);
+            let tail = std::fs::read(nj_base::eventlog::events_log())
+                .ok()
+                .filter(|b| b.len() as u64 >= before)
+                .map(|b| String::from_utf8_lossy(&b[before as usize..]).into_owned())
+                .unwrap_or_default();
+            assert!(tail.contains(want), "the failure line names this resolve's status: {tail:?}");
+            assert!(
+                !tail.contains("http=404"),
+                "the stale previous-playback status must not be quoted: {tail:?}"
+            );
+        }
+        // Restore the process state other tests share.
+        crate::player::SHARED.reset_session();
+        LAST.store(S::Idle as u8, Relaxed);
+        SAW_START.store(false, Relaxed);
+        SAW_FAIL.store(false, Relaxed);
+    }
 
     /// PR #104 review: `ATTEMPT_CONNECTION` packs the server slot, link code and ip code into one
     /// `u32` so `requested`/`emit` publish/observe them with a single store/load. Every field must
