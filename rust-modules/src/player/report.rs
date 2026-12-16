@@ -662,7 +662,7 @@ pub(crate) fn tick(ps: &crate::route::PlaybackSession) {
             super::log(&failed_line(
                 shape.kind.code(),
                 SAW_START.load(Relaxed),
-                super::SHARED.dg_http_status.load(Relaxed),
+                http_status(ps),
                 now_ms() - REQUESTED_MS.load(Relaxed),
             ));
             let trace = finish_trace(TraceEvent::Failed { kind });
