@@ -29,7 +29,8 @@ invariants below, in this order.
 2. **No local compilation.** This lane builds only in GitHub Actions
    (`gh workflow run ci.yml --repo tosomax/native-jelly-uri --ref <branch>`). A local
    `cargo`/`make` result is not evidence for or against a URI change; CI on the exact
-   committed tree is.
+   committed tree is. (A lane rule for URI work — it does not contradict the general
+   `make check` guidance for the rest of the tree.)
 3. **Device evidence over inference.** Behaviour claims about the TV pipeline need a device
    observation (event log, TV system log, receiver display, viewer confirmation) with set,
    firmware and build named. A static reading is labelled as such and stays "deduced" in
@@ -62,14 +63,27 @@ invariants below, in this order.
   timing luck. Tests that touch shared globals (`SEEK_LANDED`, installed sources) hold
   `nj_base::testlock::serial()`.
 - **Subtitles: two honest paths, never a silent third.**
-  - Embedded **text the TV exposes** (`sourceInfo.subtitleTrackInfo`, track number +
-    compatible language): drawn natively by the pipeline — `selectTrack type=text` +
-    `setSubtitleEnable true`, hidden with `false` on switch-off. No fetch, no app styling.
-  - Embedded **text the TV does not expose** (empty/unmatched list, refused command) and
-    **PGS**: fetched by the app (bounded worker) and drawn by the app renderer — libass for
-    text, the bitmap overlay from raw PGS bytes (`player::uri::pgs`). VobSub/DVB are not
-    carried in URI and decline to feed. A refused native select falls back to the app path;
-    only a subtitle that cannot be obtained at all takes `subtitle-unobtainable`.
+  - Embedded **text the TV exposes**: drawn natively by the pipeline — no fetch, no app
+    styling. The recognition heuristic is exact and narrow: a `sourceInfo.subtitleTrackInfo`
+    entry whose `trackNum` **equals `desired_sub_idx`** (the app render ordinal at pick
+    time — *not* a container stream index in general; the equality was measured on one
+    captured file), whose type is empty or `text`, and whose language is canonically
+    compatible (`native_text_lang_ok`: codes fold via `lang_matches`, a codeless track is
+    matched by `languageName`, a language unknown on both sides is accepted, an explicit
+    mismatch or an unmapped known name refuses). Activation waits for `Playing` +
+    `sourceInfo` (or its timeout); every activation/switch sends `selectTrack type=text`
+    then `setSubtitleEnable true`, and switching away hides with `false`. Limits to keep
+    in review: duplicate same-language tracks cannot be told apart by language — the
+    ordinal equality is the only key, so if the app ordinal and the TV numbering ever
+    diverge (mixed bitmap/text lists, forced-flag variants) the match is simply absent
+    and the designed fallback is the app overlay, never a widened guess; widening the
+    heuristic needs new device evidence.
+  - Embedded **text the TV does not expose** (empty/unmatched `subtitleTrackInfo`, refused
+    native command) and **PGS**: fetched by the app (bounded worker) and drawn by the app
+    renderer — libass for text, the bitmap overlay from raw PGS bytes (`player::uri::pgs`).
+    VobSub/DVB are not carried in URI and decline to feed. A refused native select falls
+    back to the app path; only a subtitle that cannot be obtained at all takes
+    `subtitle-unobtainable`.
 - **Audio mapping is by identity, not by position.** Container order and the service's
   track order differ (measured on device). Map container ↔ service tracks by descriptor
   (codec class/channels/language) and PID where both sides have one; ambiguous duplicate
@@ -86,9 +100,13 @@ invariants below, in this order.
 - App event log (primary): `ssh root@<tv> 'sh -s' < tools/tv-log.sh` — filtered to the
   `uri#N:` attempt lines plus `player:`/`audio:`/`devcaps:` context. Every URI claim in a
   review should be quotable from one attempt's lines (T2 `open` → T15 `expectation`).
-- TV system log (pipeline verdicts the app cannot see, e.g. `NL_DOLBYVISION_INFO` in
-  `/var/log/messages` via `starfish-media-pipeline`): the authority for "what the panel
-  actually showed", and the only source that can retire a "would show …" claim.
+- TV system log (pipeline verdicts the app cannot see, e.g. `NL_DOLBYVISION_INFO` and
+  `videoInfo.hdrType` in `/var/log/messages` via `starfish-media-pipeline`): the
+  **pipeline's** verdict — what stream/profile it decided to play as. That is not a panel
+  reading: panel state is the `settingsservice` read (`dimension.dynamicRange` /
+  `pictureMode`) or a photo/viewer confirmation. Never close a "what the panel showed"
+  claim with the pipeline line alone, nor a pipeline claim with the panel read — name
+  which instrument measured what (the split `docs/dolby-vision.md` §6a keeps).
 - Full recipes and log paths per flavour: `docs/debugging-on-device.md`.
 
 ## References

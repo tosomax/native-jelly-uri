@@ -190,9 +190,15 @@ difference we are buying.
 - **PGS is the app overlay:** the raw PGS bytes are fetched (bounded, on a worker) and installed
   as a `player::uri::pgs` source decoded through the existing bitmap path over the TV picture,
   so the play stays on the TV pipeline. VobSub/DVB are not carried in URI and decline to feed.
-- Embedded cues are extracted by demuxing **only the subtitle stream** with the bundled FFmpeg, from
-  the same file the TV is fetching. This is a second connection; if the server refuses it, the play
-  hands off to feed rather than playing without the subtitle the viewer asked for.
+- Embedded cues are **not** ordinarily extracted by a local FFmpeg demux of the media file
+  (supersedes the earlier "demux only the subtitle stream" line): the ordinary transports are
+  the two bullets above — native TV text where `subtitleTrackInfo` exposes the track, else the
+  Jellyfin subtitle endpoint fetched on a bounded worker (PGS raw bytes ride the same worker
+  into the app overlay). `cues::plan` never plans a local demux (`allow_local_demux` stays off
+  in this lane, and a `LocalDemux` source would be declined as unobtainable); it remains an
+  explicit-flag last resort in `player::uri::cues`, not a URI-lane path. If the endpoint
+  refuses the asked-for subtitle, the play hands off to feed (`subtitle-unobtainable`) rather
+  than playing without it.
 - Time: `UriClock` (service `currentTime` interpolated with the monotonic clock, frozen on pause,
   re-anchored after `seekDone` + the first `currentTime`). The renderer keeps its current interface:
   it asks for the playhead and for seek targets, so only the source of those two facts changes.
