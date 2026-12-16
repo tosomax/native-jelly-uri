@@ -9,8 +9,9 @@ it endangers, how the session recovers, and the test that pins it. It extends th
 > **Revival note (2026-12-16):** this register was written on 2026-12-12 and revived onto
 > `main` at #40 (upstream v0.13.0 included) by the cleanup PR that absorbs old PR #10, together
 > with old #8 (the `map_tracks` oracle in `tracks.rs`) and old #9 (the `devcaps` tri-state trust
-> and M1 markers line). The test names in the table and the checklist below are the pin names as
-> written then; the current tree pins the same rows under descriptive names, for example
+> and M1 markers line), then aligned below with #41's G5 measures. The test names in the table
+> and the checklist below are historical pin names as written then, not current test fn names;
+> the current tree pins the same rows under descriptive names, for example
 > `handoff_permission_is_a_linear_token` and `register_timeout_hands_off_once_at_no_position`
 > (rows 1–2), `load_timeout_hands_off_once` and `audio_info_deadline_hands_off` (rows 7, 9),
 > `select_refusal_carries_code_200_in_t7` and `audio_mismatch_when_sourceinfo_disagrees`
@@ -18,12 +19,19 @@ it endangers, how the session recovers, and the test that pins it. It extends th
 > `release_is_confirmed_before_destroy` / `teardown_always_unloads` (row 21), mostly in
 > `rust-modules/src/player/uri/session.rs` and `uri_route_tests.rs`. Features measured since
 > the register was written and now part of these rows' surface: the startup resume seek
-> (play first, then seek; row 16/19 area), the PGS bitmap overlay carried by the URI lane
-> (row 22 area), and native TV text tracks (row 22 area, #40). Dolby Vision P7/P8 in URI is
-> **not** closed by this register landing: per `docs/dolby-vision.md` the P7-to-8.1 conversion
-> is host-verified and DV picture is measured in the feed, while P8 single-layer and converted
-> P7 acceptance in URI on the webOS 25 set remain open measures — row 24's
-> expect-never-claim rule is exactly the posture until they close.
+> (play first, then seek; row 16/19 area); the URI subtitle paths of row 22 split in two —
+> exposed TV text (`subtitleTrackInfo`, T7 `kind=text`) takes no fetch, and a refused native
+> select falls back to the app-overlay fetch instead of handing off, while PGS bitmaps are
+> the app overlay, taken by the bounded worker fetch and handed off on refusal (class 5 in
+> `docs/uri-diagnostics.md`). Dolby Vision in URI, per `docs/dolby-vision.md` as measured on
+> the G5 (webOS 25, build 0.13.0, 2026-12-15/16): a P7 **as-authored** TV-player play is
+> measured as Dolby Vision (`NL_DOLBYVISION_INFO` profile 7, `hdrType:"DolbyVision"`,
+> viewer-confirmed DV with AVR DTS:X); P8 single-layer in URI is measured only for its
+> declaration (`profileId=8`, trackType single) and a successful TV-player play — no
+> `NL_DOLBYVISION_INFO` P8 line was captured, so the panel's DV state for P8-in-URI is **not**
+> measured; and P7 converted to 8.1 in URI remains to measure (P0b), as does the P8 panel
+> read (P0a). Row 24's expect-never-claim rule therefore still governs the unmeasured legs:
+> "P7/P8 in URI" is neither wholly open nor wholly closed.
 
 ## The register
 

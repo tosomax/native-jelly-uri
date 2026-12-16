@@ -124,7 +124,11 @@ fn copy_text<'a>(subject: Subject, status: &'a str, direct_play: DirectPlayMode)
     if forced { return Cow::Borrowed(nj_platform::i18n::msg::settings_playback_force_note()); }
     // The TV-player picker's detail ends with the live patch line (R3): a fact
     // about this television right now, never a gate on the switch (the opt-in is
-    // the whole of the safety story — plan v2 §gates).
+    // the whole of the safety story — plan v2 §gates). The bare yes/no here is
+    // the documented R3 fragment (docs/uri-diagnostics.md): the boolean
+    // projection renders an Unknown detection (unreadable gstcool.conf, or
+    // pre-probe) as `no`; the tri-state answer is `dts_restore_detection()`,
+    // logged by devcaps — this fragment is a display projection, not a verdict.
     if let Subject::Picker(PickerKind::UriEngine) = subject {
         return Cow::Owned(format!("{}\n\naudio: dts_restore detected={}",
             PickerKind::UriEngine.copy(),
