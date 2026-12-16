@@ -102,7 +102,7 @@ line; the same facts never appear under two verbs.
 | T4 | `uri#N: window <placed\|unconfirmed> step=<create\|place\|rv0> src=<WxH> rv=<int>` | exported window created/placed and placement outcome |
 | T5 | `uri#N: load <ok\|refused> [ms=<n>] [code=<int>\|denied]` | when `loadCompleted` is processed (in the load reply or on the subscription) |
 | T6 | `uri#N: map <ok\|declined> tracks=<n> [order=<a>b,<c>d,…] [reason=<ambiguous\|count-mismatch\|no-match>] [dup=<class/ch>]` | `map_tracks` outcome |
-| T7 | `uri#N: select <sent\|skipped\|refused\|unconfirmed> kind=<audio\|text> index=<n> [stream=<sid>] [code=<int>] [reason=<already-selected\|same-descriptor>]` | one `selectTrack` outcome (`kind=text` is the TV pipeline drawing an embedded text track itself after `setSubtitleEnable`; no `trackSelected` confirmation follows it, and a refused text select falls back to the app overlay instead of handing off) |
+| T7 | `uri#N: select <sent\|skipped\|refused\|unconfirmed> kind=<audio\|text> index=<n> [stream=<sid>] [code=<int>] [reason=<already-selected\|same-descriptor>]` | one `selectTrack` outcome (`kind=text` is the TV pipeline drawing an embedded text track itself after `setSubtitleEnable`, once `sourceInfo.subtitleTrackInfo` has exposed that track as text; no `trackSelected` confirmation follows it, and a refused text select — or a track the pipeline does not expose — falls back to the app overlay fetch instead of handing off. PGS never speaks `kind=text`: it is the app overlay, fetched by a bounded worker and decoded by `player::uri::pgs`) |
 | T8 | `uri#N: audio <confirmed\|mismatch\|absent> index=<n> want=<class/ch> got=<class/ch\|none> via=<audioinfo\|trackselected>` | post-select verification (never trust the index alone) |
 | T9 | `uri#N: subtitle <ok\|refused> src=<server\|file> fmt=<srt\|ass\|vtt\|pgs\|vobsub> code=<httpNNN\|int> ms=<n>` | cue fetch outcome (endpoint, or demux last-resort) |
 | T10 | `uri#N: play <ok\|unsolicited\|unconfirmed> ms=<n> pos=<ms\|none>` | `playing` event compared against our `play`; `pos` = first `currentTime` |
@@ -191,7 +191,7 @@ failure mode with no line of its own is the design bug this section exists to pr
 | 2. load refused | `uri#N: load refused code=104\|601\|denied` | 104 = AVProxy (windowId absent/late); `denied` = rung refused — the sibling T3 says `named` or `anon` exhausted |
 | 3. ambiguous track | `uri#N: map declined reason=ambiguous dup=<class/ch>` | two identical descriptors (or no PID): declined by design, never by "declaration order" |
 | 4. selectTrack refused | `uri#N: select refused kind=audio index=<n> code=200` | the service will not take that index → the map was wrong or the track is not portable; soft variant: `audio mismatch want=dts got=ac3` (ack arrived, truth contradicted) |
-| 5. subtitle unobtainable | `uri#N: subtitle refused src=server fmt=ass code=http404` | the endpoint does not serve the embedded track (measure, do not assume): handoff `subtitle-unobtainable`; never a play that silently drops the asked-for subtitle |
+| 5. subtitle unobtainable | `uri#N: subtitle refused src=server fmt=ass code=http404` | the app-overlay fetch does not serve the embedded track (measure, do not assume) and no native path was exposed: handoff `subtitle-unobtainable`; never a play that silently drops the asked-for subtitle. A text track the TV pipeline exposes via `subtitleTrackInfo` does not take this fetch at all (T7 `kind=text`); PGS takes the worker fetch and the same handoff on refusal |
 | 6. muted bitstream | **no negative line exists** — see below | |
 
 ### Class 6 — the undetectable failure (R7), diagnosed by documented exclusion
@@ -293,7 +293,7 @@ Token → user phrase (the tests in §11 require this table to stay in sync; phr
 | `patch=n` (Settings, R3) | **TODO — not implemented:** no localized Settings sentence exists. The TV-player picker detail appends only bare `audio: dts_restore detected=yes/no`; there is no "not detected — the TV will do what it always did" line in any locale, and without a working patch a DTS track can play silently in the TV player (the switch copy says so). |
 | `firmware-unproven` | Info only: "This TV software hasn't been tested with the TV's player." |
 | `origin-untrusted` | Settings only (R8): "The server address can't be trusted by the TV's player." |
-| `dolby-vision` | Info only: "The app plays this file; on this TV its Dolby Vision may show only the base layer." |
+| `dolby-vision` | Info only: "The app plays this file; on this TV its Dolby Vision may show only the base layer." (Frozen policy wording. Measured afterwards on the G5, webOS 25, 2026-12-15/16: a P7 TV-player play logged Dolby Vision in the pipeline — the sentence above is the decline copy, not a measured outcome on that set; see `docs/dolby-vision.md`.) |
 | `rate` / `enhancement` / `not-direct-play` / `container` | Info only, no on-screen line (identical outcome). |
 | `map-ambiguous` | "Two audio tracks look identical to the TV — the app is picking up instead." |
 | `select-refused` (200) | "The TV rejected that audio track. The app is picking up instead." |
