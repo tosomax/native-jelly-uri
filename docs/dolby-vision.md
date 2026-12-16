@@ -21,9 +21,9 @@ still pending is `Unknown` and follows the unsupported column.
 
 | Source | Confirmed supported | Unsupported / unknown |
 |---|---|---|
-| **P8 single-layer, CCID 1/2/4** | declare + direct play (measured in feed on the 49SM9000, webOS 4.10.2; on the G5 in URI: to measure) | no node; direct-play the HDR10/SDR/HLG base |
+| **P8 single-layer, CCID 1/2/4** | declare + direct play (measured in feed on the 49SM9000, webOS 4.10.2; on the G5 in URI, 2026-12-15/16, build 0.13.0: declaration and TV-player play measured — `dv: capability=supported presentation=declare profile=8 bl_compat=1`, `sourceInfo.DolbyHdrInfo profileId=8 trackType=single`, play ok; no `NL_DOLBYVISION_INFO` line for this P8 play was captured, so the panel's DV state for P8-in-URI on the G5 is **not** measured by that log route) | no node; direct-play the HDR10/SDR/HLG base |
 | **P5** | declare + direct play | refuse direct play and video copy; request a video re-encode |
-| **Eligible HEVC P7, EL present, CCID 6** | convert to 8.1; declare profile 8 single (conversion host-verified; DV picture measured in feed only, on the C1, webOS 6.5.3; acceptance in URI open) | convert; use HDR10 base only on an HDR10-capable panel |
+| **Eligible HEVC P7, EL present, CCID 6** | convert to 8.1; declare profile 8 single (conversion host-verified; DV picture measured in feed on the C1, webOS 6.5.3; and in URI on the G5, webOS 25, 2026-12-15/16, build 0.13.0 — a P7 MKV played by the TV player logged `NL_DOLBYVISION_INFO` with `is_stream_play_as_dolby_vision:true`, `dolby_vision_profile:7`, `hdrType:"DolbyVision"`, and the viewer confirmed the TV signalling Dolby Vision with the AVR on DTS:X; see "Choosing a player" below) | convert; use HDR10 base only on an HDR10-capable panel |
 | **AV1 P10 single-layer** | declare profile 10 when an AV1 decoder is present; scoped P10.0 device check passed | no node; compatible base only |
 | **Other enhancement layer** | refuse → transcode | refuse → transcode |
 | **Non-DV / insufficient metadata** | existing behavior | existing behavior |
@@ -68,14 +68,31 @@ unchanged for anyone who never touches it):
   read and the sound path can pass DTS:X; on the feed the picture is Dolby Vision with the
   DTS core. Converting a Profile 7 file to Profile 8.1 in the library is the way to have both
   at once.
-- **Profile 7 as it stands**: pick one, because the file cannot give both here. In the app's
-  player the picture is Dolby Vision (converted as above) and the sound is the DTS core only.
-  In the TV's player the picture is the HDR10 base layer and DTS:X can reach a receiver.
+- **Profile 7 as it stands**: pick one, because the file cannot give both here — that was the
+  policy's premise, from a static reading that the TV's demuxer would carry only the base layer.
+  In the app's player the picture is Dolby Vision (converted as above) and the sound is the DTS
+  core only. In the TV's player the picture was expected to be the HDR10 base layer, with DTS:X
+  reaching a receiver.
 - The loss is named where it happens: the Info gate line on a declined Profile 7 play says
   Dolby Vision plays in the app's player and the TV player would show HDR10; a live TV play
   chosen by the policy carries the HDR10 picture note. Profile 8 files are unaffected by the
   choice — they follow the demuxer/firmware evidence exactly as before.
   (`docs/uri-engine-plan.md`, "Dolby Vision Profile 7: a choice, not a wall".)
+
+**Measured on the G5 afterwards (2026-12-15/16, webOS 25, build 0.13.0) — the premise above
+does not hold on that set.** An HEVC Profile 7 MKV (bl_compat=6, el=1) played by the TV player
+(URI lane) logged, in the TV's own `/var/log/messages`:
+`starfish-media-pipeline NL_DOLBYVISION_INFO {"is_platform_support_dolby_vision":true,"is_stream_play_as_dolby_vision":true,"dolby_vision_profile":7,…,"container":"mkv","vdec":"HEVC main-10 5.1","error_code":0}`,
+with `videoInfo.hdrType:"DolbyVision"`, and the viewer confirmed the TV signalling Dolby Vision
+while the AVR showed DTS:X — Dolby Vision *and* DTS:X in one TV-player play, no library
+conversion. So on the G5 the "TV player would show HDR10" sentence is superseded by the
+measurement for a live TV play; it remains the frozen policy's wording (the gate, the Info
+strings and their tests are unchanged by this correction — changing the copy or the default
+choice is a product decision, not a docs cleanup, and is flagged as follow-up). What is
+measured is the G5/webOS 25 pipeline for that file; other firmwares and panels keep the
+earlier evidence. For Profile 8 in URI on the G5 only the declaration and a successful
+TV-player play are measured (above); no `NL_DOLBYVISION_INFO` P8 line was captured, so no
+panel-state claim is made for P8-in-URI from that log.
 
 The minimal-feature converter adds 13 registry packages (84 total in both ARM feature
 graphs, up from 71 including subtitle charset support). The package budgets are 87,
@@ -503,6 +520,19 @@ chain rather than of Dolby Vision alone: **the Profile 7 refusal is confirmed by
 landing on HDR10 under the policy that applied then, which no amount of reading our own log could have
 shown. A log line proves what we sent; `dimension.dynamicRange` proves what the panel did with it.
 
+**URI lane, LG G5 (webOS 25), 2026-12-15/16, build 0.13.0 — measured afterwards.** A P7 MKV
+(bl_compat=6, el=1) played by the TV player was *not* refused and did *not* land on HDR10 on
+this set: the TV's `starfish-media-pipeline` logged `NL_DOLBYVISION_INFO` with
+`is_stream_play_as_dolby_vision:true` and `dolby_vision_profile:7` (`error_code:0`), `videoInfo`
+read `hdrType:"DolbyVision"`, and the viewer confirmed the TV signalling Dolby Vision with the
+AVR on DTS:X. That is the pipeline's own verdict for the URI play, not a panel-mode read through
+`dimension` — a distinct instrument, named as such. A P8 file (bl_compat=1) in the same session
+measured only the app side (`dv: capability=supported presentation=declare profile=8
+bl_compat=1`; `sourceInfo.DolbyHdrInfo profileId=8 trackType=single`; TV-player play ok): no
+`NL_DOLBYVISION_INFO` P8 line was captured, so P8-in-URI panel state on the G5 stays unmeasured
+by that route. The historical table above is unchanged — it records the 49SM9000 feed refusal
+under the policy that applied then.
+
 **Why this belongs beside §5's silent instruments.** §5 is about instruments that cannot see the
 thing they are pointed at. This is the opposite failure and worth naming as its own: an instrument
 that existed the whole time, answered the question in one call, and was never asked — while the
@@ -515,6 +545,11 @@ human at the panel, check whether the platform already publishes it.
   scoped real-Jellyfin DV/HDR10 panel-mode and native-seek checks passed on webOS 6.5.3
   ([C1 record](verification/2026-10-30-dovi-profile7.md)); broader throughput acceptance remains open.
   Full enhancement-layer reconstruction and feeding a true dual-layer pipeline remain unexamined.
+  In URI, a P7 MKV played by the TV player on the G5 (webOS 25, 2026-12-15/16) was measured as
+  Dolby Vision by the pipeline (`NL_DOLBYVISION_INFO`, `hdrType:"DolbyVision"`) with DTS:X at
+  the AVR — the earlier static prediction (plain HDR10 on URI) is superseded for that set and
+  file, and only for it. Whether the frozen DV-policy copy/default should change on such sets
+  is an open product decision; the gate and Info strings still carry the older premise.
 - **Cross-firmware configd access.** An unforced query from this app returned supported for DV
   and HDR on the connected webOS 6.5.3 set on 2026-10-30. That observation does not establish
   anonymous-registration access on every firmware or hardware model.
@@ -548,6 +583,14 @@ LG's complete `immersive=ATMOS` path is harmless on every non-Atmos SKU.
   `dolbyHdrCinemaBright` — 49SM9000PLA, webOS 4.10.2 (§6a table).
 - P7 refused under the pre-conversion policy landing on HDR10 (`hdr` / `hdrVivid`) —
   49SM9000PLA, webOS 4.10.2 (§6a table, historical).
+- P7 (bl_compat=6, el=1) MKV played by the TV player in URI: pipeline `NL_DOLBYVISION_INFO`
+  `is_stream_play_as_dolby_vision:true`, `dolby_vision_profile:7`, `error_code:0`;
+  `videoInfo.hdrType:"DolbyVision"`; viewer-confirmed Dolby Vision signalling with AVR DTS:X —
+  LG G5, webOS 25, build 0.13.0 (2026-12-15/16).
+- P8 (bl_compat=1) in URI: app-side declaration and TV-player play only
+  (`presentation=declare profile=8 bl_compat=1`; `DolbyHdrInfo profileId=8 trackType=single`) —
+  LG G5, webOS 25, build 0.13.0 (2026-12-15/16). No `NL_DOLBYVISION_INFO` P8 line captured;
+  panel state by that route is not measured.
 - P7 → 8.1 conversion bytes against dovi_tool's mode-2 oracle — host fixtures, no set.
   The resulting DV picture and panel-mode/native-seek checks — feed, C1, webOS 6.5.3
   (2026-10-30).
@@ -559,8 +602,9 @@ LG's complete `immersive=ATMOS` path is harmless on every non-Atmos SKU.
 **Deduced** (static reading, not measured on the set named):
 
 - A P7 admitted on URI would play as plain HDR10, silently losing the DV — static reading
-  of webOS 10.3. Not measured on the G5 (webOS 25); the missing proof is one P7 admitted
-  behind a trigger, with a photo of what the panel actually showed.
+  of webOS 10.3. **Superseded on the G5 (webOS 25) by the measurement above** (2026-12-15/16):
+  that P7 TV-player play logged Dolby Vision in the pipeline. The reading may still describe
+  other firmwares/panels; it is no longer a claim about the G5.
 - MKV Dolby Vision is carried only from webOS 10.3, where `matroskademux` first parses
   the block additions — static reading behind the preflight gate.
 - IDR-only first-picture behaviour on webOS 5.5.0 and 6.5.3 — read out of the firmware
@@ -568,5 +612,9 @@ LG's complete `immersive=ATMOS` path is harmless on every non-Atmos SKU.
 
 **To measure** (LG G5, webOS 25):
 
-- P0a: P8 single-layer in URI on the G5 — panel state/photo.
-- P0b: P7 converted to 8.1 in URI on the G5 — panel state/photo.
+- P0a: P8 single-layer in URI on the G5 — panel state/photo. Declaration and TV-player play are
+  measured (2026-12-15/16); a captured `NL_DOLBYVISION_INFO` line or panel read for P8-in-URI
+  is still outstanding.
+- P0b: P7 converted to 8.1 in URI on the G5 — panel state/photo. (A P7 *as-authored* TV-player
+  play is measured as Dolby Vision, above; the converted-8.1-in-URI play is a different file
+  and remains to measure.)

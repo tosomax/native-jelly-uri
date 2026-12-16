@@ -4566,6 +4566,13 @@ pub(crate) fn clear_play_verdict_for_test(ps: &mut PlaybackSession) {
 pub(crate) fn refuse_for_test(ps: &mut PlaybackSession, verdict: PlayVerdict) {
     ps.play_verdict = Some(verdict);
 }
+/// Test-only: leave `ps` exactly as a failed resolve lands it — `resolve_failed` installed, no
+/// URL and no engine. For asserting what a report that never got a stream says (its HTTP status
+/// is the resolve's own, never a previous playback's `dg_http_status`).
+#[cfg(test)]
+pub(crate) fn set_resolve_failed_for_test(ps: &mut PlaybackSession, failure: ResolveFailure) {
+    ps.resolve_failed = Some(failure);
+}
 /// Test-only: leave `ps` as a refusing [`apply_plan`] does after the SERVER refused a transcode —
 /// the verdict installed, the attempted route's contract and the source file's codecs recorded,
 /// and still no URL and no encoder session.
