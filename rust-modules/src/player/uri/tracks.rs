@@ -1661,6 +1661,14 @@ mod oracle_tests {
     //! always produces equal lengths, and the variant is pinned by the tests
     //! above.
     //!
+    //! Scope note (revival of PR #8 onto `main` #40, which added
+    //! `map_snapshot_tracks` in #39): this oracle pins [`map_tracks`] only,
+    //! whose semantics the snapshot refactor left unchanged. The snapshot
+    //! sibling canonicalizes language through `metadata::lang_key` and pairs
+    //! duplicated descriptors by stable occurrence under exact-multiset
+    //! equality, so its duplicate outcomes differ by design; it is pinned by
+    //! the `snapshot_*` tests above and deliberately out of scope here.
+    //!
     //! # Generation (deterministic; no `rand`, no hash maps)
     //!
     //! Full alphabet `A`: codec {AAC, DTS, AC3} x channels {0, 2, 6} x

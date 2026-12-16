@@ -6,6 +6,25 @@ it endangers, how the session recovers, and the test that pins it. It extends th
 `docs/uri-engine-plan.md` (v2, v3 and v5 included) and cites the `uri:` line shapes defined in
 `docs/uri-diagnostics.md`, so every row here is observable in one pasted pill.
 
+> **Revival note (2026-12-16):** this register was written on 2026-12-12 and revived onto
+> `main` at #40 (upstream v0.13.0 included) by the cleanup PR that absorbs old PR #10, together
+> with old #8 (the `map_tracks` oracle in `tracks.rs`) and old #9 (the `devcaps` tri-state trust
+> and M1 markers line). The test names in the table and the checklist below are the pin names as
+> written then; the current tree pins the same rows under descriptive names, for example
+> `handoff_permission_is_a_linear_token` and `register_timeout_hands_off_once_at_no_position`
+> (rows 1–2), `load_timeout_hands_off_once` and `audio_info_deadline_hands_off` (rows 7, 9),
+> `select_refusal_carries_code_200_in_t7` and `audio_mismatch_when_sourceinfo_disagrees`
+> (rows 13–14), `a_stale_epoch_cannot_publish` in `clock.rs` (row 20), and
+> `release_is_confirmed_before_destroy` / `teardown_always_unloads` (row 21), mostly in
+> `rust-modules/src/player/uri/session.rs` and `uri_route_tests.rs`. Features measured since
+> the register was written and now part of these rows' surface: the startup resume seek
+> (play first, then seek; row 16/19 area), the PGS bitmap overlay carried by the URI lane
+> (row 22 area), and native TV text tracks (row 22 area, #40). Dolby Vision P7/P8 in URI is
+> **not** closed by this register landing: per `docs/dolby-vision.md` the P7-to-8.1 conversion
+> is host-verified and DV picture is measured in the feed, while P8 single-layer and converted
+> P7 acceptance in URI on the webOS 25 set remain open measures — row 24's
+> expect-never-claim rule is exactly the posture until they close.
+
 ## The register
 
 Rows are terse by design. `T1`–`T15`, `D16` and `D17` are the line shapes of
