@@ -1063,6 +1063,7 @@ mod tests {
 
     #[test]
     fn seek_walks_past_a_normal_state_complete_set_to_the_epoch_start() {
+        let _serial = nj_base::testlock::serial();
         let mut raw = Vec::new();
         cue_set(&mut raw, 1 * SEC_TICKS); // epoch start (state 0x80)
         normal_complete_set(&mut raw, 2 * SEC_TICKS); // complete, state 0x00
