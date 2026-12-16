@@ -18,7 +18,12 @@
 //!   surface: a live TV play of a Profile 7 file the viewer's Dolby Vision
 //!   policy sent to the TV's player names the HDR10 picture it shows
 //!   ([`dv_hdr10_line_for`]), because the badge alone ("Player: TV") would
-//!   let the Dolby Vision loss pass silently. A selected subtitle that is already unobtainable
+//!   let the Dolby Vision loss pass silently. That wording is the frozen
+//!   policy's premise, not a measured outcome on every set: on the LG G5
+//!   (webOS 25, measured 2026-12-15/16) such a TV-player play logged Dolby
+//!   Vision in the pipeline (`NL_DOLBYVISION_INFO`, `hdrType:"DolbyVision"`).
+//!   The string and the gate are unchanged here; measured-evidence notes
+//!   live in `docs/dolby-vision.md`. A selected subtitle that is already unobtainable
 //!   *before* the play starts declines to the feed at the choice point
 //!   (`prepare_uri_subtitles`) with no spent mark and no gate failure, so it
 //!   shows NO line. Opt-in off stays silent, exactly as a play behaved

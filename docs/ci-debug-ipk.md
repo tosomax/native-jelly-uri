@@ -70,9 +70,14 @@ sha256sum ./debug-ipk-out/*.ipk   # checksum locale, per confronto/consegna
 
 Sì, come pacchetto sideload per il proprio apparecchio. Run di verifica:
 <https://github.com/tosomax/native-jelly-uri/actions/runs/49017889099>
-(successo, artifact `debug-ipk` da ~21 MB scaricato e ispezionato):
+(successo, artifact `debug-ipk` da ~21 MB scaricato e ispezionato). Nota sulla
+versione: quel run (2026-12-12, head `00a87c3c`) aveva `pkg/appinfo.json` a
+`0.12.0`, quindi l'artifact ispezionato era il `debug_0.12.0`; il nome segue
+sempre la versione in `pkg/appinfo.json` **al momento del run** — un run
+corrente (appinfo `0.13.0`) produce `com.sostk.nativejelly.debug_0.13.0_arm.ipk`:
 
-- nome `com.sostk.nativejelly.debug_0.12.0_arm.ipk`, layout `ar` valido
+- nome `com.sostk.nativejelly.debug_<versione>_arm.ipk` (in quel run:
+  `com.sostk.nativejelly.debug_0.12.0_arm.ipk`), layout `ar` valido
   (`debian-binary`, `control.tar.gz`, `data.tar.gz`);
 - `control`: `Package: com.sostk.nativejelly.debug`, `Architecture: arm`
   — id distinto dallo stable, quindi convive con l'installazione release;

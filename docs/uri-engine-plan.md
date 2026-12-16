@@ -179,12 +179,26 @@ difference we are buying.
 
 ## Subtitles
 
-- Cues come from the app, never from the TV: the selected Jellyfin stream is fetched as text
-  (ASS/SRT/VTT via the server's subtitle endpoint) and goes through the existing libass path;
-  image subtitles (PGS/VOBSUB) go through the existing bitmap path.
-- Embedded cues are extracted by demuxing **only the subtitle stream** with the bundled FFmpeg, from
-  the same file the TV is fetching. This is a second connection; if the server refuses it, the play
-  hands off to feed rather than playing without the subtitle the viewer asked for.
+- **Embedded text drawn by the TV itself (measured on the G5, webOS 25, build 0.13.0):** when
+  `sourceInfo.subtitleTrackInfo` exposes the selected embedded track as a text track, the TV
+  pipeline renders it natively (`selectTrack type=text` + `setSubtitleEnable`, `kind=text` in
+  the diagnostics) and no cue fetch happens — at the cost of the app's styling. Only when the
+  pipeline does not expose it (empty/unmatched `subtitleTrackInfo`, or a refused native
+  command) does the app fall back to fetching the selected Jellyfin stream as text
+  (ASS/SRT/VTT via the server's subtitle endpoint, bounded worker fetch) through the existing
+  libass path. Sidecar text picks always take the app path.
+- **PGS is the app overlay:** the raw PGS bytes are fetched (bounded, on a worker) and installed
+  as a `player::uri::pgs` source decoded through the existing bitmap path over the TV picture,
+  so the play stays on the TV pipeline. VobSub/DVB are not carried in URI and decline to feed.
+- Embedded cues are **not** ordinarily extracted by a local FFmpeg demux of the media file
+  (supersedes the earlier "demux only the subtitle stream" line): the ordinary transports are
+  the two bullets above — native TV text where `subtitleTrackInfo` exposes the track, else the
+  Jellyfin subtitle endpoint fetched on a bounded worker (PGS raw bytes ride the same worker
+  into the app overlay). `cues::plan` never plans a local demux (`allow_local_demux` stays off
+  in this lane, and a `LocalDemux` source would be declined as unobtainable); it remains an
+  explicit-flag last resort in `player::uri::cues`, not a URI-lane path. If the endpoint
+  refuses the asked-for subtitle, the play hands off to feed (`subtitle-unobtainable`) rather
+  than playing without it.
 - Time: `UriClock` (service `currentTime` interpolated with the monotonic clock, frozen on pause,
   re-anchored after `seekDone` + the first `currentTime`). The renderer keeps its current interface:
   it asks for the playhead and for seek targets, so only the source of those two facts changes.
@@ -228,8 +242,8 @@ lane, so the gate below is a **policy the viewer chooses**, behind the TV-player
   setting here.
 - **Profile 7, as the file stands in the library**: choose one. The app's player (the default,
   today's behaviour) converts it to 8.1 and shows Dolby Vision, but the sound a receiver gets
-  there is the file's DTS core only — no DTS:X. The TV's player shows the HDR10 base layer
-  instead, and can pass DTS:X to a receiver.
+  there is the file's DTS core only — no DTS:X. The TV's player was expected to show the HDR10
+  base layer instead, and can pass DTS:X to a receiver.
 - The choice is per profile (`Settings → Playback → Dolby Vision: app player | TV player`),
   persisted like the other preferences, and **frozen at the resolve** beside the TV-player
   opt-in: flipping it mid-play re-prices the next play, never this one.
@@ -237,6 +251,17 @@ lane, so the gate below is a **policy the viewer chooses**, behind the TV-player
   keeping Dolby Vision ("the TV player would show HDR10"), and a live TV play chosen by the
   policy names its HDR10 picture. The decline log line stays in the closed vocabulary
   (`uri: declined (dolby-vision)`).
+
+**Measured on the G5 afterwards (webOS 25, build 0.13.0, 2026-12-15/16):** a P7 MKV
+(bl_compat=6, el=1) played by the TV player logged `NL_DOLBYVISION_INFO` with
+`is_stream_play_as_dolby_vision:true` / `dolby_vision_profile:7` and `hdrType:"DolbyVision"`,
+with the viewer confirming Dolby Vision at the TV and DTS:X at the AVR — so on that set the
+TV-player play gave both, unconverted. The "would show HDR10" premise is a static reading
+(webOS 10.3) that this measurement supersedes **for the G5**; the frozen policy, its Info copy
+and its tests still carry the older wording (see `docs/dolby-vision.md`, "Choosing a player").
+Changing the copy or the default on measured sets is a follow-up product decision, not done
+here. For P8 in URI on the G5, declaration + TV-player play are measured; no
+`NL_DOLBYVISION_INFO` P8 line was captured, so no panel-state claim is made for P8 from it.
 
 This supersedes the "a Profile 7 file stays on feed" rule in the v2 corrections (§5) for a viewer
 who chose the TV's player; for the default (app player) nothing changed.
@@ -477,7 +502,7 @@ explained in Settings, not as a per-play error.
 | S2 | Series with subtitles: long pause, BACK, resume next day, next episode | subtitles in sync, correct resume, episode 2 with no extra taps | burnt progress, a 30 s spinner, silently lost subtitles |
 | S3 | Skip intro, three seeks, language switch while playing | landing ±1.5 s, bar never backwards, ≤2 s of silence at the switch, position kept | restart from 0, a "verified" wrong track, a jumping bar |
 | S4 | LAN unplugged 5 s / server down | one `handed off`, feed resumes ~2 s back, badge plus reason | double audio, URI↔feed bouncing, black silent screen |
-| S5 | Patch off, or Dolby Vision P7 file | DV P7: the frozen DV policy decides — app player (default): normal feed play, truthful Info gate line naming the HDR10 the TV would have shown; TV player: TV play with the HDR10 Info note. Patch off alone: the player still follows the gates (the patch is not a gate) and DTS may play silently — the switch copy warns; the TV-player picker detail shows bare `audio: dts_restore detected=no` and no explanatory sentence (R3 TODO) | a lying badge, a crash, believing passthrough is there |
+| S5 | Patch off, or Dolby Vision P7 file | DV P7: the frozen DV policy decides — app player (default): normal feed play with the Info gate line (its "would show HDR10" wording is the policy's static premise; on the G5, webOS 25, measured 2026-12-15/16, a TV-player P7 play logged Dolby Vision — see "Dolby Vision Profile 7" above); TV player: TV play with the HDR10 Info note (same caveat). Patch off alone: the player still follows the gates (the patch is not a gate) and DTS may play silently — the switch copy warns; the TV-player picker detail shows bare `audio: dts_restore detected=no` and no explanatory sentence (R3 TODO) | a lying badge, a crash, believing passthrough is there |
 
 **Three defects that would make the owner abandon the feature**: (1) a failure not diagnosable in
 five seconds on screen; (2) having to reason per file because preflight refuses the obvious; (3)
@@ -558,6 +583,16 @@ the exported window at all.
 the cues in the band below; hand embedded text tracks to the service (`selectTrack` + subtitle
 enable, losing our styling, position and the confirmed "Off" case); a separate subtitle window (type 1
 unverified, the sink accepts only VIDEO); and last, hand off to feed.
+
+**E3, measured update (G5, webOS 25, build 0.13.0, 2026-12-15/16):** the E1/E2 overlay held —
+HUD and app-drawn cues composite over the TV picture, and shipped PGS rides that overlay
+(`player::uri::pgs`, bounded worker fetch). Embedded text that `subtitleTrackInfo` exposes is
+drawn natively by the pipeline (`selectTrack type=text` + `setSubtitleEnable`) as the primary
+path, not a fallback; the Jellyfin-endpoint app rendering is the fallback for tracks the
+pipeline does not expose or refuses, and the single `subtitle-unobtainable` handoff remains the
+last resort when the asked-for subtitle cannot be obtained at all. VobSub/DVB still decline to
+feed. This supersedes the "Cues come from the app, never from the TV" line in §Subtitles above
+for embedded text tracks the TV exposes.
 
 **E4. E0 — the probe that costs nothing.** The exported window already exists in the feed path on
 webOS 25, so the overlay order and our own cue rendering can be validated **today**, without the URI
